@@ -108,24 +108,40 @@ impl Render for TabMotionSliders {
         let accent = cx.theme().ring;
         let effect = self.effect;
         let controls = cx.entity().downgrade();
-        let row = |label: &'static str, percentage: u16, state: &Entity<SliderState>| {
-            div()
-                .flex()
-                .flex_col()
-                .gap(ui::space::SM)
-                .child(
-                    div()
-                        .flex()
-                        .justify_between()
-                        .child(label)
-                        .child(format!("{percentage}%")),
-                )
-                .child(Slider::new(state).w_full().accessibility_label(label))
+        let row = |label: &'static str,
+                   description: &'static str,
+                   percentage: u16,
+                   state: &Entity<SliderState>,
+                   cx: &App| {
+            ui::setting_row(
+                cx,
+                label,
+                description,
+                div()
+                    .w(px(208.))
+                    .max_w_full()
+                    .flex()
+                    .items_center()
+                    .gap(ui::space::SM)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Slider::new(state).w_full().accessibility_label(label)),
+                    )
+                    .child(
+                        div()
+                            .w(px(44.))
+                            .text_right()
+                            .caption_text()
+                            .child(format!("{percentage}%")),
+                    ),
+            )
         };
         div()
             .flex()
             .flex_col()
-            .gap(ui::density(cx).section_gap())
+            .gap(ui::space::XS)
             .child(
                 div()
                     .flex()
@@ -183,37 +199,33 @@ impl Render for TabMotionSliders {
                         ),
                     ),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(ui::space::XS)
-                    .child(div().field_label().child("Effect"))
-                    .child(
-                        connections_smoke::track(div(), "tab animation effect", 0, cx).child(
-                            ui::button("tab-motion-effect")
-                                .outline()
-                                .label(effect.label())
-                                .icon(Icon::new(IconName::ChevronDown))
-                                .accessibility_label(format!("Effect, {}", effect.label()))
-                                .dropdown_menu(move |mut menu, _, _| {
-                                    for option in TabAnimation::ALL {
-                                        let controls = controls.clone();
-                                        menu = menu.item(
-                                            PopupMenuItem::new(option.label())
-                                                .checked(effect == option)
-                                                .on_click(move |_, _, cx| {
-                                                    let _ = controls.update(cx, |view, cx| {
-                                                        view.select_effect(option, cx)
-                                                    });
-                                                }),
-                                        );
-                                    }
-                                    menu
-                                }),
-                        ),
-                    ),
-            )
+            .child(ui::setting_row(
+                cx,
+                "Effect",
+                "Preview an effect, then select Apply to save your changes.",
+                connections_smoke::track(div(), "tab animation effect", 0, cx).child(
+                    ui::button("tab-motion-effect")
+                        .outline()
+                        .label(effect.label())
+                        .icon(Icon::new(IconName::ChevronDown))
+                        .accessibility_label(format!("Effect, {}", effect.label()))
+                        .dropdown_menu(move |mut menu, _, _| {
+                            for option in TabAnimation::ALL {
+                                let controls = controls.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(option.label())
+                                        .checked(effect == option)
+                                        .on_click(move |_, _, cx| {
+                                            let _ = controls.update(cx, |view, cx| {
+                                                view.select_effect(option, cx)
+                                            });
+                                        }),
+                                );
+                            }
+                            menu
+                        }),
+                ),
+            ))
             .child(
                 div()
                     .h(px(28.))
@@ -247,7 +259,19 @@ impl Render for TabMotionSliders {
                         }
                     }),
             )
-            .child(row("Size", settings.size, &self.size))
-            .child(row("Speed", settings.speed, &self.speed))
+            .child(row(
+                "Size",
+                "Adjust the size of the active tab effect.",
+                settings.size,
+                &self.size,
+                cx,
+            ))
+            .child(row(
+                "Speed",
+                "Control how quickly the effect moves.",
+                settings.speed,
+                &self.speed,
+                cx,
+            ))
     }
 }

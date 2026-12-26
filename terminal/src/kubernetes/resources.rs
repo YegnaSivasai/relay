@@ -130,7 +130,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.kubernetes_explorer_open = !self.kubernetes_explorer_open;
+        // Live logs can cover an already-open explorer. Reveal it on the first click.
+        self.kubernetes_explorer_open =
+            self.kube_logs.take().is_some() || !self.kubernetes_explorer_open;
         if self.kubernetes_explorer_open && self.kubernetes_explorer.is_none() {
             self.kubernetes_explorer = Some(Explorer {
                 resource: Resource::default(),
@@ -217,7 +219,7 @@ impl Workspace {
                 )
         };
         Some(
-            div()
+            broadcast::plain_rows::track(div(), broadcast::plain_rows::Part::ResourcePanel, cx)
                 .flex_none()
                 .px(ui::density(cx).page())
                 .py(ui::density(cx).control_gap())

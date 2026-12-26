@@ -271,7 +271,7 @@ impl Workspace {
                     .flex_col()
                     .gap(ui::space::SM)
                     .w_full()
-                    .max_w(px(560.)),
+                    .min_w_0(),
                 cx,
             );
             columns = columns.child(
@@ -310,7 +310,6 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let muted = cx.theme().muted_foreground;
-        let border = cx.theme().border;
         let body = div()
             .id("connection-details")
             .flex_1()
@@ -356,8 +355,7 @@ impl Workspace {
             div()
                 .flex()
                 .flex_col()
-                .gap(ui::density(cx).section_gap())
-                .max_w(px(600.))
+                .gap(ui::space::XS)
                 .when(show_back, |body| {
                     body.child(
                         ui::button("back-to-connection-list")
@@ -439,26 +437,26 @@ impl Workspace {
                                 ),
                         ),
                 )
-                .child(div().flex().flex_col().children(fields.into_iter().map(
-                    |(label, value)| {
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(ui::space::SM)
-                            .py(ui::density(cx).control_gap())
-                            .border_t_1()
-                            .border_color(border)
-                            .child(
-                                div()
-                                    .w(px(94.))
-                                    .flex_none()
-                                    .body_text(cx)
-                                    .text_color(muted)
-                                    .child(label),
-                            )
-                            .child(div().min_w_0().flex_1().child(value))
-                    },
-                ))),
+                .when(!fields.is_empty(), |body| {
+                    body.child(ui::preference_heading("Connection details", cx))
+                })
+                .children(fields.into_iter().map(|(label, value)| {
+                    let description = match label {
+                        "Host" => "The server address used for this connection.",
+                        "Username" => "The account used to sign in.",
+                        "Baud rate" => "The serial line speed in bits per second.",
+                        "Port" if matches!(&profile.transport, Transport::Serial { .. }) => {
+                            "The serial device on this computer."
+                        }
+                        _ => "The destination port on the server.",
+                    };
+                    ui::setting_row(
+                        cx,
+                        label,
+                        description,
+                        div().min_w_0().max_w_full().body_text(cx).child(value),
+                    )
+                })),
         )
     }
 

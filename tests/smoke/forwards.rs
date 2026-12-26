@@ -54,7 +54,14 @@ pub(crate) async fn check_plain_rows(
             previous
         })
     })?;
-    let result = plain_rows::verify_responsive(cx, Some(kube)).await;
+    let result = async {
+        plain_rows::verify_responsive(cx, Some(kube)).await?;
+        if kube {
+            picker::picker_smoke::verify(workspace, cx).await?;
+        }
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
     cx.update(|_, cx| {
         workspace.update(cx, |view, cx| {
             let manager = view

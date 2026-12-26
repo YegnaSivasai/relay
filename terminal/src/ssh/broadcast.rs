@@ -310,54 +310,64 @@ impl Workspace {
                             })),
                     ),
             )
-            .child(
-                div()
-                    .id("broadcast-targets")
-                    .flex()
-                    .flex_wrap()
-                    .gap(ui::space::SM)
-                    .max_h(px(108.))
-                    .overflow_y_scroll()
-                    .when(targets.is_empty(), |list| {
-                        list.child(
-                            ui::empty_state(cx).child("Open an SSH session to add a target."),
-                        )
-                    })
-                    .children(targets.into_iter().enumerate().map(|(index, target)| {
-                        let checked = panel.selected.contains(&target.id);
-                        ui::checkbox(("broadcast-target", index))
-                            .small()
-                            .label(target.label)
-                            .checked(checked)
-                            .disabled(running || (!checked && selected >= TARGET_LIMIT))
-                            .on_click(cx.listener(move |workspace, checked, _, cx| {
-                                if let Some(panel) = &mut workspace.broadcast {
-                                    if *checked {
-                                        panel.selected.insert(target.id);
-                                    } else {
-                                        panel.selected.remove(&target.id);
+            .child(ui::preference_heading("Broadcast", cx))
+            .child(ui::setting_row(
+                cx,
+                "SSH sessions",
+                "Choose the sessions that will receive the same command.",
+                ui::workspace_controls(cx).child(
+                    div()
+                        .id("broadcast-targets")
+                        .w_full()
+                        .justify_end()
+                        .flex()
+                        .flex_wrap()
+                        .gap(ui::space::SM)
+                        .max_h(px(108.))
+                        .overflow_y_scroll()
+                        .when(targets.is_empty(), |list| {
+                            list.child(
+                                ui::empty_state(cx).child("Open an SSH session to add a target."),
+                            )
+                        })
+                        .children(targets.into_iter().enumerate().map(|(index, target)| {
+                            let checked = panel.selected.contains(&target.id);
+                            ui::checkbox(("broadcast-target", index))
+                                .small()
+                                .label(target.label)
+                                .checked(checked)
+                                .disabled(running || (!checked && selected >= TARGET_LIMIT))
+                                .on_click(cx.listener(move |workspace, checked, _, cx| {
+                                    if let Some(panel) = &mut workspace.broadcast {
+                                        if *checked {
+                                            panel.selected.insert(target.id);
+                                        } else {
+                                            panel.selected.remove(&target.id);
+                                        }
+                                        cx.notify();
                                     }
-                                    cx.notify();
-                                }
-                            }))
-                    })),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(ui::space::SM)
+                                }))
+                        })),
+                ),
+            ))
+            .child(ui::setting_row(
+                cx,
+                "Command",
+                "Press Enter to run on every selected session.",
+                ui::workspace_controls(cx)
                     .child(
                         div()
                             .flex_1()
-                            .min_w_0()
+                            .min_w(px(180.))
+                            .max_w_full()
                             .child(ui::input(&panel.command).aria_label("SSH broadcast command")),
                     )
-                    .child(div().body_text(cx).child(format!(
-                        "{selected}/{TARGET_LIMIT} selected - {}",
-                        if running { "Running" } else { "Enter to run" }
+                    .child(ui::helper(cx).child(format!(
+                        "{selected}/{TARGET_LIMIT} selected{}",
+                        if running { " · Running" } else { "" }
                     ))),
-            )
+            ))
+            .child(ui::preference_heading("Session output", cx))
             .children(panel.notice.map(|notice| ui::error_text(cx).child(notice)))
             .child(
                 plain_rows::track(outputs, plain_rows::Part::BroadcastColumns, cx)

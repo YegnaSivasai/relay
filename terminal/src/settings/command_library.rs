@@ -157,15 +157,19 @@ impl CommandLibrary {
             .flex()
             .flex_col()
             .gap(ui::space::SM)
-            .child(ui::input(&self.editor).aria_label(if existing {
-                "Edit command"
-            } else {
-                "New command"
-            }))
+            .child(ui::preference_heading("My commands", cx))
+            .child(ui::preference_field(
+                cx,
+                if existing {
+                    "Edit command"
+                } else {
+                    "New command"
+                },
+                "Use double braces around a parameter, for example {{container}}.",
+                &self.editor,
+            ))
             .child(
-                div()
-                    .flex()
-                    .gap(ui::space::SM)
+                ui::preference_actions(cx)
                     .child(
                         ui::button("command-library-save")
                             .primary()
@@ -227,13 +231,14 @@ impl CommandLibrary {
             .flex()
             .flex_col()
             .gap(ui::space::SM)
+            .child(ui::preference_heading("Command preview", cx))
             .children(self.fields.iter().map(|(name, input)| {
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(ui::space::XS)
-                    .child(name.clone())
-                    .child(ui::input(input).aria_label(name.clone()))
+                ui::setting_row(
+                    cx,
+                    name.clone(),
+                    "Enter a value to substitute in the command.",
+                    ui::preference_control(ui::input(input).aria_label(name.clone())),
+                )
             }))
             .child(plain_rows::track(
                 div()
@@ -249,10 +254,7 @@ impl CommandLibrary {
                     .map(|error| ui::helper(cx).child(error.to_string())),
             )
             .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap(ui::space::SM)
+                ui::preference_actions(cx)
                     .child(
                         ui::button("command-library-run")
                             .primary()
@@ -351,15 +353,20 @@ impl Render for CommandLibrary {
         div()
             .flex()
             .flex_col()
-            .gap(ui::density(cx).section_gap())
-            .child(
+            .gap(ui::space::XS)
+            .child(ui::preference_heading("Browse commands", cx))
+            .child(ui::setting_row(
+                cx,
+                "Search commands",
+                "Filter by command name or template.",
+                ui::preference_control(ui::search(&self.search, "Search commands")),
+            ))
+            .child(ui::setting_row(
+                cx,
+                "Group",
+                "Limit the list to a group or choose My commands to manage saved entries.",
                 ui::toolbar(cx)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(160.))
-                            .child(ui::search(&self.search, "Search commands")),
-                    )
+                    .justify_end()
                     .child(self.group_picker(cx))
                     .child(
                         ui::button("command-library-new")
@@ -369,7 +376,8 @@ impl Render for CommandLibrary {
                                 view.begin_edit(Edit::New, window, cx);
                             })),
                     ),
-            )
+            ))
+            .child(ui::preference_heading("Commands", cx).mt(ui::space::SM))
             .child(
                 div()
                     .max_h(px(340.))
@@ -383,8 +391,7 @@ impl Render for CommandLibrary {
                             .items_center()
                             .justify_between()
                             .gap(ui::space::SM)
-                            .px(ui::space::SM)
-                            .py(ui::space::XS)
+                            .py(ui::density(cx).control_gap())
                             .cursor_pointer()
                             .hover(|style| style.bg(cx.theme().secondary_hover))
                             .when(selected, |row| row.bg(cx.theme().secondary))
@@ -431,7 +438,7 @@ impl Render for CommandLibrary {
                     .id("command-library-list")
                     .overflow_y_scroll(),
             )
-            .children(details)
+            .children(details.map(|panel| panel.mt(ui::density(cx).section_gap())))
             .children(
                 self.status
                     .clone()

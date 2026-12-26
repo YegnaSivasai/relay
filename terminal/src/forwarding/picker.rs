@@ -212,13 +212,13 @@ impl Workspace {
                 .outline()
                 .label(label)
                 .icon(Icon::new(IconName::ChevronDown))
-                .dropdown_menu(move |mut menu, _, _| {
+                .dropdown_menu(move |mut menu, _, cx| {
                     match &values {
                         Ok(names) if !names.is_empty() => {
                             for name in names {
                                 let name = name.clone();
                                 let workspace = workspace.clone();
-                                menu = menu.item(PopupMenuItem::new(name.clone()).on_click(
+                                menu = menu.item(dropdown_smoke::menu_item(&name, cx).on_click(
                                     move |_, window, cx| {
                                         let _ = workspace.update(cx, |workspace, cx| {
                                             workspace
@@ -248,7 +248,7 @@ impl Workspace {
                 })
         };
         [
-            div()
+            plain_rows::track(div(), Part::ContextPicker, cx)
                 .flex()
                 .items_center()
                 .gap(ui::space::XS)
@@ -264,7 +264,7 @@ impl Workspace {
                         .child(ui::input(&manager.context).aria_label("Kubernetes context")),
                 )
                 .into_any_element(),
-            div()
+            plain_rows::track(div(), Part::NamespacePicker, cx)
                 .flex()
                 .items_center()
                 .gap(ui::space::XS)
@@ -316,7 +316,7 @@ impl Workspace {
         let remote = manager.remote.clone();
         let selected = remote.read(cx).value();
         let ports = ports.to_vec();
-        div()
+        plain_rows::track(div(), Part::DestinationPicker, cx)
             .flex()
             .items_center()
             .gap(ui::space::XS)
@@ -326,12 +326,12 @@ impl Workspace {
                     .outline()
                     .label("Service ports")
                     .icon(Icon::new(IconName::ChevronDown))
-                    .dropdown_menu(move |mut menu, _, _| {
+                    .dropdown_menu(move |mut menu, _, cx| {
                         for port in &ports {
                             let port = port.to_string();
                             let remote = remote.clone();
                             menu = menu.item(
-                                PopupMenuItem::new(port.clone())
+                                dropdown_smoke::menu_item(&port, cx)
                                     .checked(selected.as_str() == port)
                                     .on_click(move |_, window, cx| {
                                         remote.update(cx, |input, cx| {
@@ -405,6 +405,9 @@ impl Workspace {
         cx.notify();
     }
 }
+
+#[path = "../../../tests/smoke/forward_picker.rs"]
+pub(super) mod picker_smoke;
 
 #[cfg(test)]
 #[path = "../../../tests/unit/forward_picker.rs"]

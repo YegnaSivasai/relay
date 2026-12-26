@@ -15,7 +15,7 @@ pub(crate) mod space {
 pub(crate) const CONTROL_RADIUS: Pixels = px(4.);
 pub(crate) const PANEL_RADIUS: Pixels = px(8.);
 pub(crate) const SEARCH_ICON: Pixels = px(16.);
-pub(crate) const SETTINGS_CONTENT: Pixels = px(680.);
+pub(crate) const WORKSPACE_CONTROLS_WIDTH: Pixels = px(680.);
 pub(crate) const CODE_FONT: &str = "Cascadia Mono";
 pub(crate) const COMPACT_HEIGHT: Pixels = space::XL;
 

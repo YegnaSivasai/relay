@@ -44,12 +44,19 @@ impl TabWaveProbe {
 
 #[derive(Default)]
 struct KubernetesCompareProbe {
+    highlighted_views: Cell<Option<[bool; 2]>>,
     settings: Cell<Option<Point<Pixels>>>,
     toolbar_timing: RefCell<Option<String>>,
     grid_rows: RefCell<Vec<Bounds<Pixels>>>,
     grid_columns: RefCell<HashMap<usize, Vec<Bounds<Pixels>>>>,
     command_submissions: Cell<usize>,
     run_bar: Cell<bool>,
+}
+
+pub(super) fn record_kubernetes_highlights(resources: bool, logs: bool, cx: &App) {
+    if let Some(probe) = cx.try_global::<KubernetesCompareProbe>() {
+        probe.highlighted_views.set(Some([resources, logs]));
+    }
 }
 
 pub(super) fn record_kubernetes_command_submission(cx: &App) {
@@ -592,6 +599,60 @@ fn check_kubernetes_compare(workspace: Entity<Workspace>, window: &mut Window, c
         .detach_and_log_err(cx);
 }
 
+async fn check_kubernetes_view_switches(
+    workspace: &Entity<Workspace>,
+    cx: &mut AsyncWindowContext,
+) -> anyhow::Result<()> {
+    // With no selected contexts, opening Live logs cannot start pod discovery.
+    let selected = cx.update(|_, cx| {
+        workspace.update(cx, |view, cx| {
+            plain_rows::begin(cx);
+            cx.notify();
+            std::mem::take(&mut view.kubernetes_selected)
+        })
+    })?;
+    painted(cx).await?;
+    for (button, label, expected) in [
+        (0, "Resources", [true, false]),
+        (1, "Live logs", [false, true]),
+        (0, "Resources again", [true, false]),
+        (0, "Close Resources", [false, false]),
+    ] {
+        cx.update(|window, cx| {
+            let position = plain_rows::kubernetes_view_controls(cx)?[button];
+            // Require fresh geometry and highlight observations after every click.
+            plain_rows::begin(cx);
+            cx.global::<KubernetesCompareProbe>()
+                .highlighted_views
+                .set(None);
+            click_kubernetes_control(position, window, cx);
+            Ok::<_, anyhow::Error>(())
+        })??;
+        painted(cx).await?;
+        cx.update(|_, cx| {
+            let highlights = cx.global::<KubernetesCompareProbe>().highlighted_views.get();
+            let panels = plain_rows::kubernetes_panels(cx);
+            anyhow::ensure!(
+                highlights == Some(expected) && panels == expected,
+                "After clicking {label}, expected [Resources, Live logs] = {expected:?}, highlights {highlights:?}, panels {panels:?}"
+            );
+            Ok::<_, anyhow::Error>(())
+        })??;
+        if expected == [false, true] {
+            kubernetes::logs::picker_smoke::verify(workspace, cx).await?;
+        }
+    }
+    cx.update(|_, cx| {
+        workspace.update(cx, |view, cx| {
+            view.kubernetes_selected = selected;
+            cx.notify();
+        })
+    })?;
+    painted(cx).await?;
+    println!("GPUI Kubernetes Resources and Live logs highlights followed the visible panel");
+    Ok(())
+}
+
 async fn verify_kubernetes_comparison(
     workspace: &Entity<Workspace>,
     cx: &mut AsyncWindowContext,
@@ -599,6 +660,7 @@ async fn verify_kubernetes_comparison(
     // Exercise horizontal overflow even on desktops wider than the CI runner.
     let height = cx.update(|window, _| window.viewport_size().height)?;
     resize_and_paint(cx, size(WIDE_WIDTH, height)).await?;
+    check_kubernetes_view_switches(workspace, cx).await?;
     let fixture = tempfile::tempdir()?;
     let path = fixture.path().join("kubernetes-view.json");
     cx.update(|_, cx| {
@@ -888,7 +950,7 @@ fn drag_first_column(first: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
     );
 }
 
-fn click_kubernetes_control(position: Point<Pixels>, window: &mut Window, cx: &mut App) {
+pub(crate) fn click_kubernetes_control(position: Point<Pixels>, window: &mut Window, cx: &mut App) {
     window.dispatch_event(
         PlatformInput::MouseMove(MouseMoveEvent {
             position,
@@ -1966,7 +2028,11 @@ async fn drag_overflow_tab(
     if auto_scroll {
         // No wheel events or programmatic scrolling: hold the pointer still
         // until the destination can be hit outside both edge zones.
-        let deadline = Instant::now() + Duration::from_secs(5);
+        // Slow Windows runners can make steady progress at only a few frames
+        // per second. Fail quickly on a stall and bound the entire gesture.
+        let started = Instant::now();
+        let mut last_progress = started;
+        let mut best_offset = initial_offset;
         loop {
             painted(cx).await?;
             let (strip, offset, position) = cx.update(|_, cx| {
@@ -1980,12 +2046,16 @@ async fn drag_overflow_tab(
                     tab.center() + scroll.offset(),
                 ))
             })??;
-            let progressed = if destination > source {
-                offset < initial_offset
+            let advanced = if destination > source {
+                offset < best_offset
             } else {
-                offset > initial_offset
+                offset > best_offset
             };
-            if progressed
+            if advanced {
+                best_offset = offset;
+                last_progress = Instant::now();
+            }
+            if best_offset != initial_offset
                 && position.x > strip.left() + px(32.)
                 && position.x < strip.right() - px(32.)
             {
@@ -1993,8 +2063,11 @@ async fn drag_overflow_tab(
                 break;
             }
             anyhow::ensure!(
-                Instant::now() < deadline,
-                "Edge drag {source} -> {destination} failed to reveal target: offset {initial_offset:?} -> {offset:?}, target {position:?}, strip {strip:?}"
+                last_progress.elapsed() < Duration::from_secs(5)
+                    && started.elapsed() < Duration::from_secs(20),
+                "Edge drag {source} -> {destination} failed to reveal target after {:?} (idle {:?}): offset {initial_offset:?} -> {offset:?}, target {position:?}, strip {strip:?}",
+                started.elapsed(),
+                last_progress.elapsed()
             );
         }
         move_held_tab(cx, end).await?;

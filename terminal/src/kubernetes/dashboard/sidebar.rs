@@ -157,6 +157,7 @@ impl Workspace {
             .min_h_0()
             .p(ui::space::SM)
             .gap(ui::space::SM)
+            .child(ui::preference_heading("Clusters", cx))
             .children(
                 self.kubernetes_filter
                     .as_ref()

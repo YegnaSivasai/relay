@@ -138,9 +138,15 @@ impl Toolbox {
     }
 
     fn network_panel(&self, cx: &mut Context<Self>) -> Div {
-        ui::stack(cx)
-            .child(ui::field("Host name or address", &self.host))
-            .child(div().flex().gap(ui::space::SM).children(
+        ui::preference_stack()
+            .child(ui::preference_heading("Target", cx))
+            .child(ui::preference_field(
+                cx,
+                "Host name or address",
+                "Check reachability with Ping or trace the route to this host.",
+                &self.host,
+            ))
+            .child(ui::preference_actions(cx).children(
                 [(false, "Ping"), (true, "Traceroute")].map(|(trace, label)| {
                     ui::button(label)
                         .outline()
@@ -159,90 +165,100 @@ impl Toolbox {
     }
 
     fn subnet_panel(&self, cx: &mut Context<Self>) -> Div {
-        ui::stack(cx)
-            .child(ui::field("Address with prefix or netmask", &self.subnet))
-            .child(ui::field("Membership address (optional)", &self.member))
-            .child(ui::field("Split prefix (optional)", &self.split))
+        ui::preference_stack()
+            .child(ui::preference_heading("IPv4 network", cx))
+            .child(ui::preference_field(
+                cx,
+                "Address with prefix or netmask",
+                "Enter an IPv4 network such as 192.168.1.0/24.",
+                &self.subnet,
+            ))
+            .child(ui::preference_field(
+                cx,
+                "Membership address (optional)",
+                "Check whether an IPv4 address belongs to this network.",
+                &self.member,
+            ))
+            .child(ui::preference_field(
+                cx,
+                "Split prefix (optional)",
+                "Use a longer prefix to divide the network into smaller subnets.",
+                &self.split,
+            ))
             .child(
-                ui::button("calculate-subnet")
-                    .primary()
-                    .label("Calculate")
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        let result =
-                            Subnet::parse(&view.subnet.read(cx).value()).and_then(|subnet| {
-                                subnet.describe(
-                                    &view.member.read(cx).value(),
-                                    &view.split.read(cx).value(),
-                                )
-                            });
-                        view.result(Tool::Subnet, result, cx);
-                    })),
+                ui::preference_actions(cx).child(
+                    ui::button("calculate-subnet")
+                        .primary()
+                        .label("Calculate")
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            let result =
+                                Subnet::parse(&view.subnet.read(cx).value()).and_then(|subnet| {
+                                    subnet.describe(
+                                        &view.member.read(cx).value(),
+                                        &view.split.read(cx).value(),
+                                    )
+                                });
+                            view.result(Tool::Subnet, result, cx);
+                        })),
+                ),
             )
     }
 
     fn api_panel(&self, cx: &mut Context<Self>) -> Div {
         let entity = cx.entity().downgrade();
-        ui::stack(cx)
+        ui::preference_stack()
+            .child(ui::preference_heading("HTTP request", cx))
+            .child(ui::setting_row(
+                cx,
+                "Method",
+                "Choose the HTTP method for this request.",
+                ui::button("api-method")
+                    .outline()
+                    .label(self.method)
+                    .dropdown_menu(move |menu, _, _| {
+                        METHODS.into_iter().fold(menu, |menu, method| {
+                            let entity = entity.clone();
+                            menu.item(PopupMenuItem::new(method).on_click(move |_, _, cx| {
+                                let _ = entity.update(cx, |view, cx| {
+                                    view.method = method;
+                                    cx.notify();
+                                });
+                            }))
+                        })
+                    }),
+            ))
+            .child(ui::preference_field(
+                cx,
+                "Request URL",
+                "Enter the complete URL, including http:// or https://.",
+                &self.url,
+            ))
+            .child(ui::setting_row(
+                cx,
+                "Headers",
+                "Enter one header per line, such as Accept: application/json.",
+                ui::preference_control(Textarea::new(&self.headers).aria_label("Request headers")),
+            ))
+            .child(ui::setting_row(
+                cx,
+                "Request body",
+                "Enter the data to send with the request.",
+                ui::preference_control(Textarea::new(&self.body).aria_label("Request body")),
+            ))
+            .child(ui::setting_row(
+                cx,
+                "Follow redirects",
+                "Continue to the new URL when the server redirects the request.",
+                ui::switch("api-redirects")
+                    .checked(self.redirects)
+                    .accessibility_label("Follow redirects")
+                    .on_change(cx.listener(|view, enabled: &bool, _, cx| {
+                        view.redirects = *enabled;
+                        cx.notify();
+                    })),
+            ))
             .child(
-                div()
-                    .flex()
-                    .gap(ui::space::SM)
-                    .items_center()
-                    .child(
-                        ui::button("api-method")
-                            .outline()
-                            .label(self.method)
-                            .dropdown_menu(move |menu, _, _| {
-                                METHODS.into_iter().fold(menu, |menu, method| {
-                                    let entity = entity.clone();
-                                    menu.item(PopupMenuItem::new(method).on_click(
-                                        move |_, _, cx| {
-                                            let _ = entity.update(cx, |view, cx| {
-                                                view.method = method;
-                                                cx.notify();
-                                            });
-                                        },
-                                    ))
-                                })
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(ui::input(&self.url).aria_label("Request URL")),
-                    ),
-            )
-            .child(
-                div()
-                    .child("Headers, one per line")
-                    .child(Textarea::new(&self.headers).aria_label("Request headers")),
-            )
-            .child(
-                div()
-                    .child("Request body")
-                    .child(Textarea::new(&self.body).aria_label("Request body")),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(ui::space::SM)
-                    .child("Follow redirects")
-                    .child(
-                        ui::switch("api-redirects")
-                            .checked(self.redirects)
-                            .accessibility_label("Follow redirects")
-                            .on_change(cx.listener(|view, enabled: &bool, _, cx| {
-                                view.redirects = *enabled;
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap(ui::space::SM)
+                ui::preference_actions(cx)
                     .child(
                         ui::button("api-send")
                             .primary()
@@ -271,16 +287,17 @@ impl Toolbox {
     }
 
     fn cron_panel(&self, cx: &mut Context<Self>) -> Div {
-        ui::stack(cx)
-            .child(ui::field(
-                "Schedule (minute, hour, day, month, weekday)",
+        ui::preference_stack()
+            .child(ui::preference_heading("Schedule", cx))
+            .child(ui::preference_field(
+                cx,
+                "Cron expression",
+                "Enter minute, hour, day, month and weekday, or choose a preset.",
                 &self.schedule,
             ))
             .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap(ui::space::XS)
+                ui::toolbar(cx)
+                    .justify_end()
                     .children(CRON_PRESETS.map(|(label, schedule)| {
                         ui::button(label)
                             .outline()
@@ -293,11 +310,14 @@ impl Toolbox {
                             }))
                     })),
             )
-            .child(ui::field("Command", &self.command))
+            .child(ui::preference_field(
+                cx,
+                "Command",
+                "Enter the command to include in the copied crontab line.",
+                &self.command,
+            ))
             .child(
-                div()
-                    .flex()
-                    .gap(ui::space::SM)
+                ui::preference_actions(cx)
                     .child(
                         ui::button("cron-preview")
                             .primary()
@@ -362,12 +382,18 @@ impl Render for Toolbox {
                 let copied = result.clone();
                 panel
                     .child(
-                        ui::button("copy-toolbox-result")
-                            .ghost()
-                            .label("Copy result")
-                            .on_click(move |_, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(copied.to_string()))
-                            }),
+                        ui::page_header(cx)
+                            .child(ui::preference_heading("Result", cx).flex_1())
+                            .child(
+                                ui::button("copy-toolbox-result")
+                                    .ghost()
+                                    .label("Copy result")
+                                    .on_click(move |_, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            copied.to_string(),
+                                        ))
+                                    }),
+                            ),
                     )
                     .child(plain_rows::track(
                         ui::code_output(cx).child(result),

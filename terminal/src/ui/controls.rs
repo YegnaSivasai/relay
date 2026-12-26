@@ -1,7 +1,7 @@
 //! Native controls own the theme's focus, disabled, hover, selection and error states.
 use super::{RelayStyle, density, space, tokens};
 use gpui_kit::{
-    App, Div, ElementId, Entity, ParentElement, Styled,
+    App, Div, ElementId, Entity, IntoElement, ParentElement, Styled,
     component::{
         ActiveTheme, Icon, IconName, Sizable, Size,
         button::Button,
@@ -9,7 +9,7 @@ use gpui_kit::{
         input::{Input, InputState},
         switch::Switch,
     },
-    div,
+    div, px,
 };
 
 // Native sizing keeps input padding, placeholder baselines and button geometry
@@ -106,10 +106,90 @@ pub(crate) fn page_header(cx: &App) -> Div {
     toolbar(cx).justify_between()
 }
 
-pub(crate) fn setting_row(cx: &App) -> Div {
+pub(crate) fn preference_stack() -> Div {
+    div().flex().flex_col().gap(space::XS)
+}
+
+pub(crate) fn preference_heading(title: &'static str, cx: &App) -> Div {
+    div()
+        .caption_text()
+        .font_family(tokens::CODE_FONT)
+        .text_color(cx.theme().muted_foreground)
+        .pb(space::SM)
+        .border_b_1()
+        .border_color(cx.theme().border)
+        .child(title)
+}
+
+pub(crate) fn preference_control(control: impl IntoElement) -> Div {
+    div().w(px(320.)).max_w_full().min_w_0().child(control)
+}
+
+pub(crate) fn preference_field(
+    cx: &App,
+    label: &'static str,
+    description: &'static str,
+    state: &Entity<InputState>,
+) -> Div {
+    setting_row(
+        cx,
+        label,
+        description,
+        preference_control(input(state).aria_label(label)),
+    )
+}
+
+pub(crate) fn preference_actions(cx: &App) -> Div {
+    toolbar(cx).justify_end().pt(space::SM)
+}
+
+/// Keep related pickers and actions together, allowing them to wrap on small screens.
+pub(crate) fn workspace_controls(cx: &App) -> Div {
     toolbar(cx)
-        .justify_between()
-        .min_h(density(cx).row_height())
+        .w(tokens::WORKSPACE_CONTROLS_WIDTH)
+        .max_w_full()
+        .justify_end()
+}
+
+pub(crate) fn setting_row(
+    cx: &App,
+    label: impl IntoElement,
+    description: &'static str,
+    control: impl IntoElement,
+) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .flex_wrap()
+        .gap(space::SM)
+        .py(density(cx).panel())
+        .border_b_1()
+        .border_color(cx.theme().border)
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(168.))
+                .max_w_full()
+                .flex()
+                .flex_col()
+                .gap(space::XS)
+                .child(div().body_text(cx).child(label))
+                .child(
+                    div()
+                        .caption_text()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(description),
+                ),
+        )
+        .child(
+            div()
+                .ml_auto()
+                .max_w_full()
+                .min_w_0()
+                .flex()
+                .justify_end()
+                .child(control),
+        )
 }
 
 pub(crate) fn code_output(cx: &App) -> Div {

@@ -228,57 +228,46 @@ fn report(result: gpui_kit::Result<()>, window: &mut Window, cx: &mut App) {
 }
 
 fn toggle(
-    cx: &App,
     label: &'static str,
     checked: bool,
     change: impl Fn(bool, &mut App) -> gpui_kit::Result<()> + 'static,
-) -> Div {
-    ui::setting_row(cx)
-        .child(div().body_text(cx).child(label))
-        .child(
-            ui::switch(label)
-                .checked(checked)
-                .accessibility_label(label)
-                .on_change(move |enabled, window, cx| {
-                    let result = change(*enabled, cx);
-                    report(result, window, cx);
-                }),
-        )
+) -> impl IntoElement {
+    ui::switch(label)
+        .checked(checked)
+        .accessibility_label(label)
+        .on_change(move |enabled, window, cx| {
+            let result = change(*enabled, cx);
+            report(result, window, cx);
+        })
 }
 
 fn choices<T: Clone + PartialEq + 'static>(
-    cx: &App,
     label: &'static str,
     selected: T,
     title: impl Into<SharedString>,
     options: Vec<(T, SharedString)>,
     apply: impl Fn(T, &mut Window, &mut App) + 'static,
-) -> Div {
+) -> impl IntoElement {
     let apply = Rc::new(apply);
-    ui::setting_row(cx)
-        .child(div().body_text(cx).child(label))
-        .child(
-            ui::button(label)
-                .outline()
-                .label(title)
-                .accessibility_label(label)
-                .icon(Icon::new(IconName::ChevronDown))
-                .dropdown_menu(move |mut menu, _, _| {
-                    for (value, name) in &options {
-                        let current = *value == selected;
-                        let value = value.clone();
-                        let apply = apply.clone();
-                        menu =
-                            menu.item(PopupMenuItem::new(name.clone()).checked(current).on_click(
-                                move |_, window, cx| {
-                                    apply(value.clone(), window, cx);
-                                    cx.refresh_windows();
-                                },
-                            ));
-                    }
-                    menu.scrollable(true)
-                }),
-        )
+    ui::button(label)
+        .outline()
+        .label(title)
+        .accessibility_label(label)
+        .icon(Icon::new(IconName::ChevronDown))
+        .dropdown_menu(move |mut menu, _, _| {
+            for (value, name) in &options {
+                let current = *value == selected;
+                let value = value.clone();
+                let apply = apply.clone();
+                menu = menu.item(PopupMenuItem::new(name.clone()).checked(current).on_click(
+                    move |_, window, cx| {
+                        apply(value.clone(), window, cx);
+                        cx.refresh_windows();
+                    },
+                ));
+            }
+            menu.scrollable(true)
+        })
 }
 
 impl Workspace {
@@ -370,8 +359,9 @@ impl Workspace {
         let search = state.search.clone();
         let query = search.read(cx).value().trim().to_lowercase();
         let scroll = state.scroll.clone();
-        let option = |label: &'static str, element: AnyElement, cx: &App| {
-            tab.read(cx).option(label, element, cx)
+        let option = |label, description, element: AnyElement, cx: &App| {
+            tab.read(cx)
+                .option(label, ui::setting_row(cx, label, description, element), cx)
         };
         let viewport_width = window.viewport_size().width;
         let narrow = viewport_width < px(720.);
@@ -396,8 +386,8 @@ impl Workspace {
                 .border_b_1()
                 .border_color(border)
                 .child(search_box())
+                .child(div().body_text(cx).child("Category"))
                 .child(choices(
-                    cx,
                     "Category",
                     category,
                     category.label(),
@@ -421,9 +411,8 @@ impl Workspace {
                 .bg(cx.theme().secondary.opacity(0.30))
                 .flex()
                 .flex_col()
-                .gap(ui::space::XS)
                 .p(ui::density(cx).panel())
-                .child(div().pb(ui::density(cx).panel()).child(search_box()))
+                .child(div().pb(ui::density(cx).page()).child(search_box()))
                 .children(Category::ALL.into_iter().enumerate().map(|(index, item)| {
                     let tab = tab.clone();
                     ui::button(("settings-category", index))
@@ -456,14 +445,12 @@ impl Workspace {
             Category::Appearance => {
                 use appearance::TerminalTheme;
                 let theme = *cx.global::<TerminalTheme>();
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(ui::density(cx).section_gap())
+                ui::preference_stack()
+                    .child(ui::preference_heading("Interface", cx))
                     .child(option(
                         "Theme",
+                        "Choose the colors used by Relay and the terminal.",
                         (choices(
-                            cx,
                             "Theme",
                             theme,
                             theme.label(),
@@ -482,8 +469,8 @@ impl Workspace {
                     ))
                     .child(option(
                         "Compact mode",
+                        "Reduce spacing between rows while keeping the same text size.",
                         toggle(
-                            cx,
                             "Compact mode",
                             ui::density(cx) == ui::Density::Compact,
                             |enabled, cx| {
@@ -495,9 +482,11 @@ impl Workspace {
                         .into_any_element(),
                         cx,
                     ))
+                    .child(ui::preference_heading("Motion", cx).mt(ui::density(cx).section_gap()))
                     .child(option(
                         "Reduce motion",
-                        (toggle(cx, "Reduce motion", cx.reduce_motion(), |enabled, cx| {
+                        "Limit animations and make transitions instant.",
+                        (toggle("Reduce motion", cx.reduce_motion(), |enabled, cx| {
                             save_preference(preferences::MOTION_PREFERENCE, &enabled)?;
                             cx.set_reduce_motion(enabled);
                             Ok(())
@@ -505,20 +494,11 @@ impl Workspace {
                         .into_any_element(),
                         cx,
                     ))
-                    .child(option(
-                        "Active tab animation",
-                        (div()
-                            .border_t_1()
-                            .border_color(border)
-                            .pt(ui::density(cx).section_gap())
-                            .flex()
-                            .flex_col()
-                            .gap(ui::density(cx).panel())
-                            .child(div().section_heading(cx).child("Active tab animation"))
-                            .child(motion))
-                        .into_any_element(),
-                        cx,
-                    ))
+                    .child(
+                        ui::preference_heading("Active tab animation", cx)
+                            .mt(ui::density(cx).section_gap()),
+                    )
+                    .child(tab.read(cx).option("Active tab animation", motion, cx))
             }
             Category::Terminal => self.terminal_settings(tab, cx),
             Category::Connections => {
@@ -535,14 +515,23 @@ impl Workspace {
                             .border_1()
                             .border_color(cx.theme().ring)
                     })
-                    .child(self.connection_panel(
-                        if highlighted {
-                            available - px(2.)
-                        } else {
-                            available
-                        },
-                        cx,
-                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_h_0()
+                            .gap(ui::space::SM)
+                            .child(ui::preference_heading("Connection profiles", cx))
+                            .child(self.connection_panel(
+                                if highlighted {
+                                    available - px(2.)
+                                } else {
+                                    available
+                                },
+                                cx,
+                            )),
+                    )
             }
             Category::Broadcast
             | Category::SshTunnels
@@ -552,14 +541,12 @@ impl Workspace {
             }
             Category::CommandLibrary => div().child(tab.read(cx).command_library.clone()),
             Category::Tool(_) => div().child(tab.read(cx).toolbox.clone()),
-            Category::SessionLogs => div()
-                .flex()
-                .flex_col()
-                .gap(ui::density(cx).section_gap())
+            Category::SessionLogs => ui::preference_stack()
+                .child(ui::preference_heading("Recording", cx))
                 .child(option(
                     "Record new sessions",
+                    "Save a log when a new terminal session starts.",
                     (toggle(
-                        cx,
                         "Record new sessions",
                         session_log::enabled().unwrap_or(false),
                         |enabled, _| session_log::set_enabled(enabled),
@@ -569,9 +556,10 @@ impl Workspace {
                 ))
                 .child(option(
                     "Open session logs",
+                    "Browse recorded sessions in File Explorer.",
                     (ui::button("settings-session-logs")
                         .outline()
-                        .label("Open session logs")
+                        .label("Open folder")
                         .on_click(|_, window, cx| {
                             let result = session_log::directory().and_then(|path| {
                                 std::fs::create_dir_all(&path)?;
@@ -586,19 +574,21 @@ impl Workspace {
                     cx,
                 )),
             Category::Windows => {
-                let panel = div();
+                let panel = ui::preference_stack();
                 #[cfg(windows)]
-                let panel = panel.child(option(
-                    "Open with Relay in File Explorer",
-                    toggle(
-                        cx,
+                let panel = panel
+                    .child(ui::preference_heading("File Explorer", cx))
+                    .child(option(
                         "Open with Relay in File Explorer",
-                        super::explorer::enabled().unwrap_or(false),
-                        |enabled, _| Ok(super::explorer::set_enabled(enabled)?),
-                    )
-                    .into_any_element(),
-                    cx,
-                ));
+                        "Add Open with Relay to the folder context menu.",
+                        toggle(
+                            "Open with Relay in File Explorer",
+                            super::explorer::enabled().unwrap_or(false),
+                            |enabled, _| Ok(super::explorer::set_enabled(enabled)?),
+                        )
+                        .into_any_element(),
+                        cx,
+                    ));
                 panel
             }
         };
@@ -685,9 +675,7 @@ impl Workspace {
                                 .flex_col()
                                 .gap(ui::density(cx).section_gap())
                                 .when(connections, |content| content.flex_1().min_h_0())
-                                .when(!connections, |content| {
-                                    content.max_w(ui::tokens::SETTINGS_CONTENT).flex_none()
-                                })
+                                .when(!connections, |content| content.flex_none())
                                 .child(div().page_heading(cx).child(category.label()))
                                 .child(panel)
                                 .map(|page| {
@@ -704,8 +692,9 @@ impl Workspace {
     }
 
     fn terminal_settings(&self, tab: &Entity<SettingsTab>, cx: &mut Context<Self>) -> Div {
-        let option = |label: &'static str, element: AnyElement, cx: &App| {
-            tab.read(cx).option(label, element, cx)
+        let option = |label, description, element: AnyElement, cx: &App| {
+            tab.read(cx)
+                .option(label, ui::setting_row(cx, label, description, element), cx)
         };
         use terminal_font::{TerminalFont, TerminalLayout, TerminalTypography};
         let typography = TerminalTypography::current(cx);
@@ -719,14 +708,12 @@ impl Workspace {
                 .map(|(_, profile)| (Some(profile.id), profile.name.into())),
         );
         let workspace = cx.entity().downgrade();
-        div()
-            .flex()
-            .flex_col()
-            .gap(ui::density(cx).section_gap())
+        ui::preference_stack()
+            .child(ui::preference_heading("Text", cx))
             .child(option(
                 "Font",
+                "Choose the typeface for terminal text.",
                 (choices(
-                    cx,
                     "Font",
                     typography.choice,
                     typography.choice.family(),
@@ -753,8 +740,8 @@ impl Workspace {
             ))
             .child(option(
                 "Font size",
+                "Set the size of terminal text in pixels.",
                 (choices(
-                    cx,
                     "Font size",
                     typography.font_size,
                     format!("{} px", typography.font_size),
@@ -766,10 +753,11 @@ impl Workspace {
                 .into_any_element(),
                 cx,
             ))
+            .child(ui::preference_heading("Layout", cx).mt(ui::density(cx).section_gap()))
             .child(option(
                 "Line spacing",
+                "Add space between lines in the terminal.",
                 (choices(
-                    cx,
                     "Line spacing",
                     layout.line_spacing,
                     format!("{} px", layout.line_spacing),
@@ -789,8 +777,8 @@ impl Workspace {
             ))
             .child(option(
                 "Padding",
+                "Set the space between terminal text and the pane edges.",
                 (choices(
-                    cx,
                     "Padding",
                     layout.padding,
                     format!("{} px", layout.padding),
@@ -808,10 +796,11 @@ impl Workspace {
                 .into_any_element(),
                 cx,
             ))
+            .child(ui::preference_heading("Startup", cx).mt(ui::density(cx).section_gap()))
             .child(option(
                 "Default profile",
+                "Choose the profile Relay opens at startup.",
                 (choices(
-                    cx,
                     "Default profile",
                     startup,
                     title,

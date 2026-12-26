@@ -49,6 +49,9 @@ impl Workspace {
                 }
                 menu
             });
+        let logs_active = self.kube_logs.is_some();
+        let resources_active = self.kubernetes_explorer_open && !logs_active;
+        workspace_smoke::record_kubernetes_highlights(resources_active, logs_active, cx);
         let toolbar = ui::toolbar(cx)
             .px(ui::density(cx).page())
             .py(ui::density(cx).control_gap())
@@ -57,7 +60,7 @@ impl Workspace {
                 ui::button("kube-explorer")
                     .ghost()
                     .label("Resources")
-                    .when(self.kubernetes_explorer_open, |button| button.primary())
+                    .when(resources_active, |button| button.primary())
                     .on_click(cx.listener(|workspace, _, window, cx| {
                         workspace.toggle_kubernetes_explorer(window, cx)
                     })),
@@ -66,7 +69,7 @@ impl Workspace {
                 ui::button("kube-live-logs")
                     .ghost()
                     .label("Live logs")
-                    .when(self.kube_logs.is_some(), |button| button.primary())
+                    .when(logs_active, |button| button.primary())
                     .on_click(cx.listener(|view, _, window, cx| view.toggle_live_logs(window, cx))),
             )
             .children(self.kubernetes_input.as_ref().map(|input| {

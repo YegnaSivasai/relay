@@ -430,114 +430,120 @@ impl Workspace {
         let manager = self
             .forward_manager(kube)
             .expect("Forward manager initialized on open");
-        ui::page(cx)
-            .child(
-                ui::page_header(cx)
-                    .child(div().page_heading(cx).child(title(kube)))
-                    .child(
-                        ui::button("close-forwards")
-                            .ghost()
-                            .label("Back to terminal")
-                            .on_click(cx.listener(move |workspace, _, window, cx| {
-                                workspace.toggle_forwards(kube, window, cx)
-                            })),
+        let mut page = ui::page(cx).id("forward-page").overflow_y_scroll().child(
+            ui::page_header(cx)
+                .child(div().page_heading(cx).child(title(kube)))
+                .child(
+                    ui::button("close-forwards")
+                        .ghost()
+                        .label("Back to terminal")
+                        .on_click(cx.listener(move |workspace, _, window, cx| {
+                            workspace.toggle_forwards(kube, window, cx)
+                        })),
+                ),
+        );
+        if kube {
+            let controls = ui::toolbar(cx)
+                .children(self.forward_kubernetes_picker(manager, cx))
+                .child(div().w(FIELD_WIDTH).child(
+                    ui::input(&manager.destination).aria_label(
+                        "Kubernetes resource (pod/name, service/name or deployment/name)",
                     ),
-            )
-            .when(kube, |panel| {
-                panel
-                    .child(
-                        ui::toolbar(cx)
-                            .children(self.forward_kubernetes_picker(manager, cx))
-                            .child(div().w(FIELD_WIDTH).child(ui::input(&manager.destination)
-                                .aria_label("Kubernetes resource (pod/name, service/name or deployment/name)")))
-                            .map(|row| plain_rows::track(row, Part::KubernetesResourceRow, cx)),
-                    )
-                    .child(
-                        ui::toolbar(cx)
-                            .child(div().w(FIELD_WIDTH).child(ui::input(&manager.local).aria_label("Local port")))
-                            .child(self.forward_destination_port(manager, cx))
-                            .child(Self::forward_start_button(true, false, cx))
-                            .map(|row| plain_rows::track(row, Part::KubernetesPortRow, cx)),
-                    )
-                    .child(ui::helper(cx)
-                        .child("Use pod/name, service/name, or deployment/name. Binds to 127.0.0.1."))
-            })
-            .when(!kube, |panel| panel.child(self.ssh_tunnel_form(manager, cx)))
-            .children(
-                manager
-                    .error
-                    .as_ref()
-                    .map(|error| div().text_color(cx.theme().danger).child(error.clone())),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h_0()
-                    .gap(ui::space::SM)
-                    .child(
-                        ui::column_heading(cx)
-                            .child(div().flex_1().child(if kube { "Forward" } else { "Tunnel" }))
-                            .child(div().w(STATUS_WIDTH).child("Status"))
-                            .map(|row| plain_rows::track(row, Part::ForwardHeading, cx)),
-                    )
-                    .when(manager.rows.is_empty(), |list| {
-                        list.child(
-                            ui::helper(cx)
-                                .child(if kube { "No managed forwards" } else { "No tunnels yet" }),
+                ))
+                .child(
+                    div()
+                        .w(FIELD_WIDTH)
+                        .child(ui::input(&manager.local).aria_label("Local port")),
+                )
+                .child(self.forward_destination_port(manager, cx))
+                .child(Self::forward_start_button(true, false, cx))
+                .map(|row| plain_rows::track(row, Part::KubernetesForwardRow, cx));
+            page = page
+                .child(ui::preference_heading("New port forward", cx))
+                .child(controls);
+        } else {
+            page = page.child(self.ssh_tunnel_form(manager, cx));
+        }
+        page.children(
+            manager
+                .error
+                .as_ref()
+                .map(|error| div().text_color(cx.theme().danger).child(error.clone())),
+        )
+        .child(ui::preference_heading(
+            if kube { "Port forwards" } else { "Tunnels" },
+            cx,
+        ))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_none()
+                .gap(ui::space::SM)
+                .child(
+                    ui::column_heading(cx)
+                        .child(
+                            div()
+                                .flex_1()
+                                .child(if kube { "Forward" } else { "Tunnel" }),
                         )
-                    })
-                    .children(manager.rows.iter().rev().enumerate().map(|(index, row)| {
-                        let id = row.id;
-                        let status = match &row.status {
-                            Status::Starting => "Starting".into(),
-                            Status::Active => "Active".into(),
-                            Status::Stopping => "Stopping".into(),
-                            Status::Stopped => "Stopped".into(),
-                            Status::Failed(error) => format!("Failed: {error}"),
-                        };
-                        let endpoint = if kube {
-                            format!("127.0.0.1:{} → {}", row.port, row.title)
-                        } else {
-                            row.title.clone()
-                        };
-                        let actions = div()
-                            .flex()
-                            .items_center()
-                            .gap(ui::space::SM)
-                            .w(STATUS_WIDTH)
-                            .child(div().flex_1().min_w_0().child(status))
-                            .children(row.stop.as_ref().map(|_| {
-                                smoke::track_button(div(), smoke::ButtonKind::Stop(id), cx).child(
-                                    ui::button(("stop-forward", id))
-                                        .ghost()
-                                        .label("Stop")
-                                        .disabled(matches!(row.status, Status::Stopping))
-                                        .on_click(cx.listener(move |view, _, _, cx| {
-                                            if let Some(row) =
-                                                view.forward_manager_mut(kube).and_then(|m| {
-                                                    m.rows.iter_mut().find(|r| r.id == id)
-                                                })
-                                                && let Some(stop) = &row.stop
-                                            {
-                                                let _ = stop.send(());
-                                                row.status = Status::Stopping;
-                                                cx.notify();
-                                            }
-                                        })),
-                                )
-                            }));
-                        ui::list_row(cx)
-                            .child(div().flex_1().min_w_0().child(endpoint))
-                            .child(plain_rows::track(actions, Part::ForwardActions(index), cx))
-                            .map(|row| plain_rows::track(row, Part::ForwardRow(index), cx))
+                        .child(div().w(STATUS_WIDTH).child("Status"))
+                        .map(|row| plain_rows::track(row, Part::ForwardHeading, cx)),
+                )
+                .when(manager.rows.is_empty(), |list| {
+                    list.child(ui::helper(cx).child(if kube {
+                        "No managed forwards"
+                    } else {
+                        "No tunnels yet"
                     }))
-                    .map(|list| plain_rows::track(list, Part::ForwardList, cx))
-                    .id("forward-list")
-                    .overflow_y_scroll(),
-            )
-            .into_any_element()
+                })
+                .children(manager.rows.iter().rev().enumerate().map(|(index, row)| {
+                    let id = row.id;
+                    let status = match &row.status {
+                        Status::Starting => "Starting".into(),
+                        Status::Active => "Active".into(),
+                        Status::Stopping => "Stopping".into(),
+                        Status::Stopped => "Stopped".into(),
+                        Status::Failed(error) => format!("Failed: {error}"),
+                    };
+                    let endpoint = if kube {
+                        format!("127.0.0.1:{} → {}", row.port, row.title)
+                    } else {
+                        row.title.clone()
+                    };
+                    let actions = div()
+                        .flex()
+                        .items_center()
+                        .gap(ui::space::SM)
+                        .w(STATUS_WIDTH)
+                        .child(div().flex_1().min_w_0().child(status))
+                        .children(row.stop.as_ref().map(|_| {
+                            smoke::track_button(div(), smoke::ButtonKind::Stop(id), cx).child(
+                                ui::button(("stop-forward", id))
+                                    .ghost()
+                                    .label("Stop")
+                                    .disabled(matches!(row.status, Status::Stopping))
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        if let Some(row) = view
+                                            .forward_manager_mut(kube)
+                                            .and_then(|m| m.rows.iter_mut().find(|r| r.id == id))
+                                            && let Some(stop) = &row.stop
+                                        {
+                                            let _ = stop.send(());
+                                            row.status = Status::Stopping;
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                        }));
+                    ui::list_row(cx)
+                        .child(div().flex_1().min_w_0().child(endpoint))
+                        .child(plain_rows::track(actions, Part::ForwardActions(index), cx))
+                        .map(|row| plain_rows::track(row, Part::ForwardRow(index), cx))
+                }))
+                .map(|list| plain_rows::track(list, Part::ForwardList, cx)),
+        )
+        .into_any_element()
     }
     fn forward_start_button(kube: bool, disabled: bool, cx: &mut Context<Self>) -> Div {
         smoke::track_button(div(), smoke::ButtonKind::Start, cx).child(
@@ -579,24 +585,18 @@ impl Workspace {
         } else {
             "Destination from the server"
         };
-        div()
-            .flex()
-            .flex_col()
-            .gap(ui::density(cx).section_gap())
-            .child(ui::helper(cx).child(match mode {
-                TunnelMode::Local => "Forward a local loopback port to a destination reachable from the SSH server.",
-                TunnelMode::Dynamic => "Use the local loopback port as a SOCKS5 proxy through the SSH server.",
-                TunnelMode::Remote => "Forward a loopback port on the SSH server to a destination reachable from this computer.",
-                TunnelMode::RemoteNetwork => "Request a server-network listener. Server policy controls which clients can reach it.",
-            }))
-            .child(div().flex().flex_col().gap(ui::space::XS).child(div().field_label().child("SSH session"))
-                .child(ui::button("forward-ssh-target").outline().label(server_label)
-                    .disabled(targets.is_empty())
-                    .dropdown_menu(move |menu, _, _| {
-                        targets.iter().fold(menu, |menu, target| {
-                            let id = target.id;
-                            let workspace = workspace.clone();
-                            menu.item(PopupMenuItem::new(target.label.clone()).on_click(move |_, _, cx| {
+        let session = ui::button("forward-ssh-target")
+            .outline()
+            .label(server_label)
+            .disabled(targets.is_empty())
+            .dropdown_menu(move |menu, _, _| {
+                targets
+                    .iter()
+                    .fold(menu, |menu, target| {
+                        let id = target.id;
+                        let workspace = workspace.clone();
+                        menu.item(PopupMenuItem::new(target.label.clone()).on_click(
+                            move |_, _, cx| {
                                 let _ = workspace.update(cx, |view, cx| {
                                     if let Some(manager) = &mut view.forwards {
                                         manager.ssh = Some(id);
@@ -604,34 +604,99 @@ impl Workspace {
                                         cx.notify();
                                     }
                                 });
-                            }))
-                        }).scrollable(true)
-                    })))
-            .child(div().flex().flex_wrap().items_end().gap(ui::space::SM)
-                .child(div().flex().flex_col().gap(ui::space::XS).child(div().field_label().child("Tunnel type"))
-                    .child(smoke::track_button(div(), smoke::ButtonKind::Mode, cx)
-                    .child(ui::button("ssh-tunnel-mode").outline().label(mode.label())
-                        .dropdown_menu(move |menu, _, _| {
-                            TunnelMode::ALL.into_iter().fold(menu, |menu, option| {
-                                let workspace = mode_target.clone();
-                                menu.item(PopupMenuItem::new(option.label()).checked(mode == option)
-                                    .on_click(move |_, _, cx| {
-                                        let _ = workspace.update(cx, |view, cx| {
-                                            if let Some(manager) = &mut view.forwards {
-                                                manager.tunnel_mode = option;
-                                                manager.error = None;
-                                                cx.notify();
-                                            }
-                                        });
-                                    }))
-                            })
-                        }))))
-                .child(Self::ssh_tunnel_field(listen_label, &manager.local, px(142.)))
-                .when(mode != TunnelMode::Dynamic, |form| form
-                    .child(Self::ssh_tunnel_field(destination_label, &manager.destination, px(212.)))
-                    .child(Self::ssh_tunnel_field("Destination port", &manager.remote, px(142.))))
-                .child(Self::forward_start_button(false, !has_selection, cx))
-                .map(|fields| plain_rows::track(fields, Part::TunnelFields, cx)))
+                            },
+                        ))
+                    })
+                    .scrollable(true)
+            });
+        let help = match mode {
+            TunnelMode::Local => {
+                "Forward a local loopback port to a destination reachable from the SSH server."
+            }
+            TunnelMode::Dynamic => {
+                "Use the local loopback port as a SOCKS5 proxy through the SSH server."
+            }
+            TunnelMode::Remote => {
+                "Forward a loopback port on the SSH server to a destination reachable from this computer."
+            }
+            TunnelMode::RemoteNetwork => {
+                "Request a server-network listener. Server policy controls which clients can reach it."
+            }
+        };
+        let fields = ui::toolbar(cx)
+            .w(px(800.))
+            .max_w_full()
+            .justify_end()
+            .items_end()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(ui::space::XS)
+                    .child(div().field_label().child("Tunnel type"))
+                    .child(
+                        smoke::track_button(div(), smoke::ButtonKind::Mode, cx).child(
+                            ui::button("ssh-tunnel-mode")
+                                .outline()
+                                .label(mode.label())
+                                .dropdown_menu(move |menu, _, _| {
+                                    TunnelMode::ALL.into_iter().fold(menu, |menu, option| {
+                                        let workspace = mode_target.clone();
+                                        menu.item(
+                                            PopupMenuItem::new(option.label())
+                                                .checked(mode == option)
+                                                .on_click(move |_, _, cx| {
+                                                    let _ = workspace.update(cx, |view, cx| {
+                                                        if let Some(manager) = &mut view.forwards {
+                                                            manager.tunnel_mode = option;
+                                                            manager.error = None;
+                                                            cx.notify();
+                                                        }
+                                                    });
+                                                }),
+                                        )
+                                    })
+                                }),
+                        ),
+                    ),
+            )
+            .child(Self::ssh_tunnel_field(
+                listen_label,
+                &manager.local,
+                px(142.),
+            ))
+            .when(mode != TunnelMode::Dynamic, |form| {
+                form.child(Self::ssh_tunnel_field(
+                    destination_label,
+                    &manager.destination,
+                    px(212.),
+                ))
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_end()
+                    .gap(ui::density(cx).control_gap())
+                    .max_w_full()
+                    .when(mode != TunnelMode::Dynamic, |actions| {
+                        actions.child(Self::ssh_tunnel_field(
+                            "Destination port",
+                            &manager.remote,
+                            px(142.),
+                        ))
+                    })
+                    .child(Self::forward_start_button(false, !has_selection, cx)),
+            )
+            .map(|fields| plain_rows::track(fields, Part::TunnelFields, cx));
+        ui::preference_stack()
+            .child(ui::preference_heading("New tunnel", cx))
+            .child(ui::setting_row(
+                cx,
+                "SSH session",
+                "Choose the connected server that will carry this tunnel.",
+                session,
+            ))
+            .child(ui::setting_row(cx, "Tunnel endpoints", help, fields))
             .map(|form| plain_rows::track(form, Part::TunnelForm, cx))
     }
 

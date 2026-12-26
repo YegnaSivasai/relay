@@ -8,6 +8,7 @@ struct DraggedTab {
     id: EntityId,
     title: String,
     scroll: ScrollHandle,
+    last_scroll: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -46,13 +47,26 @@ impl Render for DraggedTab {
         // when the pointer stays still, without a timer surviving the drop.
         let strip = self.scroll.bounds();
         let cursor = window.mouse_position();
-        if strip.contains(&cursor) {
-            let edge = px(32.).min(strip.size.width * 0.5);
+        let edge = px(32.).min(strip.size.width * 0.5);
+        let pressure = if strip.contains(&cursor) {
             let left = (edge - (cursor.x - strip.left())).max(px(0.));
             let right = (edge - (strip.right() - cursor.x)).max(px(0.));
+            left - right
+        } else {
+            px(0.)
+        };
+        let last = self.last_scroll.take();
+        if pressure != px(0.) {
+            // Preserve the original speed at 60 Hz. Slow frames can catch up,
+            // but a single frame must not skip the visible drop zone.
+            let now = Instant::now();
+            let elapsed = last.map_or(1. / 60., |time| now.duration_since(time).as_secs_f32());
+            let limit = (strip.size.width - edge * 2.).max(px(0.)).min(px(80.));
+            let step = (pressure * (30. * elapsed)).clamp(-limit, limit);
             let mut offset = self.scroll.offset();
-            let next = (offset.x + (left - right) * 0.5).clamp(-self.scroll.max_offset().x, px(0.));
+            let next = (offset.x + step).clamp(-self.scroll.max_offset().x, px(0.));
             if next != offset.x {
+                self.last_scroll = Some(now);
                 offset.x = next;
                 self.scroll.set_offset(offset);
                 window.on_next_frame(|window, _| window.refresh());
@@ -303,6 +317,7 @@ impl Workspace {
                                 id,
                                 title: tab.title().to_owned(),
                                 scroll: self.tab_scroll.clone(),
+                                last_scroll: None,
                             },
                             |drag, _, _, cx| cx.new(|_| drag.clone()),
                         )
