@@ -97,8 +97,7 @@ impl TabMotionSliders {
     }
 
     fn select_effect(&mut self, effect: TabAnimation, cx: &mut Context<Self>) {
-        self.effect = effect;
-        cx.notify();
+        ui::update_if_changed(&mut self.effect, effect, || cx.notify());
     }
 }
 

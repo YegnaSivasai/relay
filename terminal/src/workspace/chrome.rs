@@ -23,8 +23,16 @@ pub(crate) struct TabReorder {
     started: Instant,
 }
 
+fn update_hover<T: Copy + Eq>(target: &mut Option<T>, id: T, hovered: bool) -> bool {
+    if hovered == (*target == Some(id)) {
+        return false;
+    }
+    *target = hovered.then_some(id);
+    true
+}
+
 impl TabReorder {
-    const DURATION: Duration = Duration::from_millis(180);
+    const DURATION: Duration = Duration::from_millis(150);
 
     fn remaining(&self) -> f32 {
         (1. - self.started.elapsed().as_secs_f32() / Self::DURATION.as_secs_f32())
@@ -33,12 +41,9 @@ impl TabReorder {
     }
 }
 
-fn animation_phase(started: Instant, duration: Duration, window: &Window) -> Option<f32> {
-    let progress = started.elapsed().as_secs_f32() / duration.as_secs_f32();
-    (progress < 1.).then(|| {
-        window.request_animation_frame();
-        progress
-    })
+fn animation_phase(started: Instant, duration: Duration, now: Instant) -> Option<f32> {
+    let elapsed = now.saturating_duration_since(started);
+    (elapsed < duration).then(|| elapsed.as_secs_f32() / duration.as_secs_f32())
 }
 
 impl Render for DraggedTab {
@@ -161,24 +166,23 @@ impl Workspace {
 
         let tab_animation = *cx.global::<TabAnimation>();
         let tab_motion = *cx.global::<TabMotionSettings>();
-        let animate_tab = window.is_window_active() && TabAnimation::motion_allowed(cx);
+        let frame_time = Instant::now();
+        let window_active = window.is_window_active();
+        let animate_tab = window_active && TabAnimation::motion_allowed(cx);
         let animate_effect =
-            window.is_window_active() && !cx.reduce_motion() && tab_animation != TabAnimation::Off;
+            window_active && !cx.reduce_motion() && tab_animation != TabAnimation::Off;
         let reordering = self
             .tab_reorder
             .as_ref()
             .filter(|_| animate_tab)
             .and_then(|reorder| {
                 let remaining = reorder.remaining();
-                (remaining > 0.).then(|| {
-                    window.request_animation_frame();
-                    (reorder, remaining)
-                })
+                (remaining > 0.).then_some((reorder, remaining))
             });
         let ripple = self
             .new_tab_ripple
             .filter(|_| animate_tab)
-            .and_then(|started| animation_phase(started, Duration::from_millis(330), window));
+            .and_then(|started| animation_phase(started, Duration::from_millis(240), frame_time));
         let mut tabs = div()
             .id("shared-tabs")
             .role(Role::TabList)
@@ -191,6 +195,7 @@ impl Workspace {
             .overflow_x_scroll()
             .track_scroll(&self.tab_scroll);
         let hover_target = self.tab_hover.target.filter(|_| reordering.is_none());
+        let mut needs_frame = reordering.is_some() || ripple.is_some();
         let mut hover_index = None;
         for (index, tab) in self.tabs.iter().enumerate() {
             let id = tab.id();
@@ -211,7 +216,10 @@ impl Workspace {
             let reconnect = terminal
                 .filter(|_| animate_tab && !disconnected)
                 .and_then(TerminalView::ssh_reconnected_at)
-                .and_then(|started| animation_phase(started, Duration::from_millis(500), window));
+                .and_then(|started| {
+                    animation_phase(started, Duration::from_millis(500), frame_time)
+                });
+            needs_frame |= reconnect.is_some();
             let offset = reordering
                 .and_then(|(reorder, remaining)| {
                     reorder.offsets.get(&id).map(|offset| *offset * remaining)
@@ -249,13 +257,11 @@ impl Workspace {
                         .tab_index(0)
                         .on_hover(cx.listener(move |workspace, hovered: &bool, _, cx| {
                             let hover = &mut workspace.tab_hover;
-                            if *hovered {
-                                hover.target = Some(id);
-                                hover.transition =
-                                    hover.painted.get().map(|from| (from, Instant::now()));
-                                cx.notify();
-                            } else if hover.target == Some(id) {
-                                hover.target = None;
+                            if update_hover(&mut hover.target, id, *hovered) {
+                                if *hovered {
+                                    hover.transition =
+                                        hover.painted.get().map(|from| (from, Instant::now()));
+                                }
                                 cx.notify();
                             }
                         }))
@@ -376,6 +382,9 @@ impl Workspace {
                 ),
             );
         }
+        if needs_frame {
+            window.request_animation_frame();
+        }
         if let Some(index) = hover_index {
             let scroll = self.tab_scroll.clone();
             let transition = self.tab_hover.transition.filter(|_| animate_tab);
@@ -391,7 +400,7 @@ impl Workspace {
                         let strip = scroll.bounds();
                         let target = (tab.left() - strip.left(), tab.size.width);
                         let (left, width) = if let Some(((left, width), started)) = transition {
-                            let progress = (started.elapsed().as_secs_f32() / 0.15).min(1.);
+                            let progress = (started.elapsed().as_secs_f32() / 0.11).min(1.);
                             if progress < 1. {
                                 window.request_animation_frame();
                             }
@@ -547,3 +556,7 @@ impl Workspace {
         )
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/tab_redraw.rs"]
+mod redraw_tests;

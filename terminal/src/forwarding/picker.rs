@@ -319,7 +319,6 @@ impl Workspace {
             return input.into_any_element();
         }
         let remote = manager.remote.clone();
-        let selected = remote.read(cx).value();
         let ports = ports.to_vec();
         plain_rows::track(div(), Part::DestinationPicker, cx)
             .flex()
@@ -332,6 +331,7 @@ impl Workspace {
                     .label("Service ports")
                     .icon(Icon::new(IconName::ChevronDown))
                     .dropdown_menu(move |mut menu, _, cx| {
+                        let selected = remote.read(cx).value();
                         for port in &ports {
                             let port = port.to_string();
                             let remote = remote.clone();
@@ -339,10 +339,11 @@ impl Workspace {
                                 dropdown_smoke::menu_item(&port, cx)
                                     .checked(selected.as_str() == port)
                                     .on_click(move |_, window, cx| {
-                                        remote.update(cx, |input, cx| {
-                                            input.set_value(port.clone(), window, cx)
-                                        });
-                                        cx.refresh_windows();
+                                        if remote.read(cx).value().as_str() != port {
+                                            remote.update(cx, |input, cx| {
+                                                input.set_value(port.clone(), window, cx);
+                                            });
+                                        }
                                     }),
                             );
                         }

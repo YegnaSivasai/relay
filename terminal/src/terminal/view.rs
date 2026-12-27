@@ -750,8 +750,7 @@ impl TerminalView {
         self.selection = selection;
         let range = self.selected_range();
         self.grid.update(cx, |grid, cx| {
-            grid.selection = range;
-            cx.notify();
+            ui::update_if_changed(&mut grid.selection, range, || cx.notify());
         });
     }
 
@@ -1632,8 +1631,9 @@ impl Render for TerminalView {
                         .checked(prompt.remember)
                         .on_click(cx.listener(|view, checked, _, cx| {
                             if let Some(prompt) = &mut view.ssh_prompt {
-                                prompt.remember = *checked;
-                                cx.notify();
+                                ui::update_if_changed(&mut prompt.remember, *checked, || {
+                                    cx.notify()
+                                });
                             }
                         })),
                 );
@@ -1692,6 +1692,8 @@ impl Render for TerminalView {
             && let Some(browser) = &self.sftp
         {
             let max_width = window.viewport_size().width * 0.55;
+            let min_width = px(245.).min(max_width);
+            let max_width = px(640.).min(max_width);
             let width = self.sftp_width.min(max_width);
             let terminal = cx.entity_id();
             row = row
@@ -1699,10 +1701,9 @@ impl Render for TerminalView {
                     cx.listener(move |view, event: &DragMoveEvent<SftpResize>, _, cx| {
                         let drag = event.drag(cx);
                         if drag.terminal == terminal {
-                            view.sftp_width = (drag.width + drag.start_x.get()
-                                - event.event.position.x)
-                                .clamp(px(245.).min(max_width), px(640.).min(max_width));
-                            cx.notify();
+                            let next = (drag.width + drag.start_x.get() - event.event.position.x)
+                                .clamp(min_width, max_width);
+                            ui::update_if_changed(&mut view.sftp_width, next, || cx.notify());
                         }
                     }),
                 )
@@ -1739,12 +1740,11 @@ impl Render for TerminalView {
                                             "right" => -px(16.),
                                             _ => return,
                                         };
-                                        view.sftp_width = (width + delta).clamp(
-                                            px(245.).min(max_width),
-                                            px(640.).min(max_width),
-                                        );
                                         cx.stop_propagation();
-                                        cx.notify();
+                                        let next = (width + delta).clamp(min_width, max_width);
+                                        ui::update_if_changed(&mut view.sftp_width, next, || {
+                                            cx.notify()
+                                        });
                                     },
                                 ))
                                 .absolute()
