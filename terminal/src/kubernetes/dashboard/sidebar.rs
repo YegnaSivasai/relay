@@ -3,6 +3,14 @@
 use crate::ui::RelayStyle as _;
 use crate::*;
 
+fn set_cluster_selected(selected: &mut HashSet<String>, context: &str, checked: bool) -> bool {
+    if checked {
+        selected.insert(context.to_owned())
+    } else {
+        selected.remove(context)
+    }
+}
+
 impl Workspace {
     pub(super) fn kubernetes_sidebar(
         &self,
@@ -98,14 +106,13 @@ impl Workspace {
                                         .label(context.clone())
                                         .checked(selected)
                                         .on_click(cx.listener(move |workspace, checked, _, cx| {
-                                            if *checked {
-                                                workspace
-                                                    .kubernetes_selected
-                                                    .insert(target.clone());
-                                            } else {
-                                                workspace.kubernetes_selected.remove(&target);
+                                            if set_cluster_selected(
+                                                &mut workspace.kubernetes_selected,
+                                                &target,
+                                                *checked,
+                                            ) {
+                                                cx.notify();
                                             }
-                                            cx.notify();
                                         })),
                                 ),
                             )
@@ -264,3 +271,7 @@ impl Workspace {
         (sidebar, selected_count > 0 && !running)
     }
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/cluster_redraw.rs"]
+mod redraw_tests;

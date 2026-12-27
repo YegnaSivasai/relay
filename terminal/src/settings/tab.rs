@@ -279,8 +279,9 @@ fn choices<T: Clone + PartialEq + 'static>(
                 let apply = apply.clone();
                 menu = menu.item(PopupMenuItem::new(name.clone()).checked(current).on_click(
                     move |_, window, cx| {
-                        apply(value.clone(), window, cx);
-                        cx.refresh_windows();
+                        if !current {
+                            apply(value.clone(), window, cx);
+                        }
                     },
                 ));
             }

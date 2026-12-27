@@ -57,3 +57,15 @@ pub(crate) fn matches_filter(name: &str, lowercase_query: &str, folded: &mut Str
         name.to_lowercase().contains(lowercase_query)
     }
 }
+
+/// Notify the view only when an event actually changes its displayed value.
+pub(crate) fn update_if_changed<T: PartialEq>(current: &mut T, next: T, notify: impl FnOnce()) {
+    if *current != next {
+        *current = next;
+        notify();
+    }
+}
+
+#[cfg(test)]
+#[path = "../../../tests/unit/redraw.rs"]
+mod redraw_tests;
