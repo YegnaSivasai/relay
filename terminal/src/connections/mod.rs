@@ -41,13 +41,18 @@ pub(crate) fn grouped_profiles<'a>(
         .map(|folder| (folder.label().to_owned(), Vec::new()))
         .chain(saved.folders.iter().map(|name| (name.clone(), Vec::new())))
         .collect();
+    // Keep display order and the first matching folder even for duplicate labels.
+    let mut positions = std::collections::HashMap::with_capacity(groups.len());
+    for (name, rows) in &mut groups {
+        positions.entry(name.as_str()).or_insert(rows);
+    }
     for (managed, profile) in profiles {
         let folder = managed
             .then(|| saved.folder_for(&profile.id))
             .flatten()
             .unwrap_or_else(|| ProfileFolder::of(profile).label());
-        if let Some((_, entries)) = groups.iter_mut().find(|(name, _)| name == folder) {
-            entries.push((managed, profile));
+        if let Some(rows) = positions.get_mut(folder) {
+            rows.push((managed, profile));
         }
     }
     groups.retain(|(name, rows)| {

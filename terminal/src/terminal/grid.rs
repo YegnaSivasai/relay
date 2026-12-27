@@ -276,6 +276,35 @@ fn paint_grid(
     });
 }
 
+type RowContent<'a> = (&'a [DisplayCell], Option<std::ops::RangeInclusive<usize>>);
+
+fn row_content(
+    cells: &[DisplayCell],
+    default_background: u32,
+    first: usize,
+    selection: Option<(usize, usize)>,
+) -> Option<RowContent<'_>> {
+    // Keep selection visible on terminal content without coloring its empty padding.
+    // The selection range itself still includes blank lines when copied.
+    // The grid fill already covers trailing blank cells in the default color.
+    let last = cells.iter().rposition(|cell| {
+        cell.character != ' '
+            || cell.combining[0] != '\0'
+            || cell.background != default_background
+            || cell.flags.contains(CellFlags::UNDERLINE)
+    })?;
+    let cells = &cells[..=last];
+    let selection = selection.and_then(|(start, end)| {
+        if end < first || start > first + last {
+            return None;
+        }
+        let start = start.saturating_sub(first);
+        let end = (end - first).min(last);
+        Some(start..=end)
+    });
+    Some((cells, selection))
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "Pass the row's borrowed paint inputs directly"
@@ -294,20 +323,9 @@ fn paint_row(
     selection_colors: Option<(u32, u32)>,
 ) {
     let cell_size = typography.cell;
-    // Keep selection visible on terminal content without coloring its empty padding.
-    // The selection range itself still includes blank lines when copied.
-    let selection = selection.filter(|&(start, end)| start < first + cells.len() && end >= first);
-    let selection = selection.and_then(|(start, end)| {
-        let text_end = cells.iter().rposition(|cell| {
-            cell.character != ' '
-                || cell.combining[0] != '\0'
-                || cell.background != default_background
-                || cell.flags.contains(CellFlags::UNDERLINE)
-        })?;
-        let start = start.saturating_sub(first);
-        let end = (end - first).min(text_end);
-        (start <= end).then_some(start..=end)
-    });
+    let Some((cells, selection)) = row_content(cells, default_background, first, selection) else {
+        return;
+    };
     let is_selected = |column: usize| {
         selection
             .as_ref()
@@ -422,3 +440,7 @@ fn has_visible_text(cell: DisplayCell) -> bool {
             || cell.combining[0] != '\0'
             || cell.flags.contains(CellFlags::UNDERLINE))
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/terminal_grid.rs"]
+mod tests;

@@ -93,18 +93,18 @@ pub(crate) fn terminal_target(
             {
                 let handle = panel.focus_handle(cx);
                 if handle.contains_focused(window, cx) {
-                    focused = Some((node.id(), id, handle.clone()));
+                    focused = Some((node.id(), id, handle));
+                } else if remembered == Some(&handle) {
+                    previous = Some((node.id(), id, handle));
+                } else if first.is_none() {
+                    first = Some((node.id(), id, handle));
                 }
-                if remembered == Some(&handle) {
-                    previous = Some((node.id(), id, handle.clone()));
-                }
-                first.get_or_insert((node.id(), id, handle));
             }
         });
     focused.or(previous).or(first)
 }
 
-pub(crate) fn legacy_workspace(dock: DockAreaState, default: &str) -> SavedWorkspace {
+pub(crate) fn legacy_workspace(mut dock: DockAreaState, default: &str) -> SavedWorkspace {
     pub(crate) fn profile(state: &PanelState) -> Option<&str> {
         match &state.info {
             PanelInfo::Panel(value) => value.as_str(),
@@ -123,20 +123,18 @@ pub(crate) fn legacy_workspace(dock: DockAreaState, default: &str) -> SavedWorks
     }
 
     if let PanelInfo::Tabs { active_index } = dock.center.info {
-        let tabs = dock
-            .center
-            .children
-            .iter()
+        // Clone only the empty layout shell, never the other tabs' panel trees.
+        let panels = std::mem::take(&mut dock.center.children);
+        dock.center.info = PanelInfo::tabs(0);
+        let tabs = panels
+            .into_iter()
             .map(|panel| {
-                let mut center = dock.center.clone();
-                center.children = vec![panel.clone()];
-                center.info = PanelInfo::tabs(0);
+                let profile = profile(&panel).unwrap_or(default).to_owned();
+                let mut layout = dock.clone();
+                layout.center.children.push(panel);
                 SavedTab {
-                    profile: profile(panel).unwrap_or(default).into(),
-                    dock: Some(DockAreaState {
-                        center,
-                        ..dock.clone()
-                    }),
+                    profile,
+                    dock: Some(layout),
                 }
             })
             .collect();
@@ -146,7 +144,6 @@ pub(crate) fn legacy_workspace(dock: DockAreaState, default: &str) -> SavedWorks
         }
     } else {
         let key = profile(&dock.center).unwrap_or(default).to_owned();
-        let mut dock = dock;
         split_legacy_groups(&mut dock.center);
         SavedWorkspace {
             active: 0,
@@ -158,14 +155,27 @@ pub(crate) fn legacy_workspace(dock: DockAreaState, default: &str) -> SavedWorks
     }
 }
 
+// Only tabs crossed by the dragged tab shift by one position.
+fn active_after_move(active: usize, source: usize, destination: usize) -> usize {
+    if active == source {
+        destination
+    } else if source < active && active <= destination {
+        active - 1
+    } else if destination <= active && active < source {
+        active + 1
+    } else {
+        active
+    }
+}
+
 impl Workspace {
     pub(crate) fn save(&mut self, cx: &mut Context<Self>) {
-        let Some(path) = self.layout_path.clone() else {
-            return;
-        };
         if self.saving {
             return;
         }
+        let Some(path) = self.layout_path.clone() else {
+            return;
+        };
         let state = self.snapshot(cx);
         self.saving = true;
         cx.notify();
@@ -187,28 +197,27 @@ impl Workspace {
     }
 
     pub(crate) fn snapshot(&self, cx: &App) -> SavedWorkspace {
-        let tabs: Vec<_> = self
-            .tabs
-            .iter()
-            .filter_map(|tab| match tab {
-                WorkspaceTab::Terminal(tab) => Some(SavedTab {
+        let mut tabs = Vec::with_capacity(self.tabs.len());
+        let mut before_active = 0;
+        for (index, tab) in self.tabs.iter().enumerate() {
+            let saved = match tab {
+                WorkspaceTab::Terminal(tab) => SavedTab {
                     profile: tab.profile.id.clone(),
                     dock: Some(tab.dock.read(cx).dump(cx)),
-                }),
-                WorkspaceTab::Kubernetes(_) => Some(SavedTab {
+                },
+                WorkspaceTab::Kubernetes(_) => SavedTab {
                     profile: KUBERNETES_TAB_PROFILE.into(),
                     dock: None,
-                }),
+                },
                 WorkspaceTab::Broadcast(_)
                 | WorkspaceTab::Forwards(..)
-                | WorkspaceTab::Settings(_) => None,
-            })
-            .collect();
-        // Tool tabs are skipped, so count only the saved tabs before the active one.
-        let before_active = self.tabs[..self.active.min(self.tabs.len())]
-            .iter()
-            .filter(|tab| !tab.is_tool())
-            .count();
+                | WorkspaceTab::Settings(_) => continue,
+            };
+            if index < self.active {
+                before_active += 1;
+            }
+            tabs.push(saved);
+        }
         SavedWorkspace {
             active: before_active.min(tabs.len().saturating_sub(1)),
             tabs,
@@ -377,14 +386,9 @@ impl Workspace {
             return;
         }
         self.animate_tab_reorder(source, destination, cx);
-        let active = self.tabs[self.active].id();
         let tab = self.tabs.remove(source);
         self.tabs.insert(destination, tab);
-        self.active = self
-            .tabs
-            .iter()
-            .position(|tab| tab.id() == active)
-            .unwrap_or(0);
+        self.active = active_after_move(self.active, source, destination);
         self.reveal_active_tab();
         cx.notify();
     }
@@ -630,3 +634,7 @@ impl Workspace {
         cx.notify();
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/tab_reorder.rs"]
+mod reorder_tests;

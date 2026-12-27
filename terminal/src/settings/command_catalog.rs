@@ -89,6 +89,9 @@ pub(super) fn matches(entry: &Entry, query: &str, group: Option<&str>) -> bool {
     if group.is_some_and(|group| entry.group != group) {
         return false;
     }
+    if query.trim().is_empty() {
+        return true;
+    }
     let searchable = format!("{} {} {}", entry.name, entry.template, entry.group).to_lowercase();
     query
         .to_lowercase()
@@ -154,6 +157,12 @@ pub(super) fn expand<'a>(
         "Expanded command exceeds the input limit"
     );
     Ok(expanded.into_owned())
+}
+
+pub(super) fn payload_fits(command: &str) -> bool {
+    // Check the padded Base64 length without allocating an encoded preview.
+    let bytes = command.encode_utf16().count() * 2;
+    bytes.div_ceil(3) * 4 <= 30_000
 }
 
 pub(super) fn powershell_payload(command: &str) -> String {

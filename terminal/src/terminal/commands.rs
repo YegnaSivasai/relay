@@ -410,14 +410,14 @@ impl Commands {
     ) -> impl Iterator<Item = (&'a String, bool)> {
         self.saved
             .iter()
+            .filter(move |s| s.starts_with(prefix))
             .map(|s| (s, true))
             .chain(
                 recent
                     .iter()
-                    .filter(|s| !self.saved.contains(s))
+                    .filter(move |s| s.starts_with(prefix) && !self.saved.contains(s))
                     .map(|s| (s, false)),
             )
-            .filter(move |(s, _)| s.starts_with(prefix))
     }
 }
 

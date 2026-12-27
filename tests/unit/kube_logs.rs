@@ -150,3 +150,36 @@ async fn stopping_one_follow_process_leaves_the_other_running() -> anyhow::Resul
     worker_b.join().expect("second worker")?;
     Ok(())
 }
+
+#[test]
+fn kube_logs_filters_controls_and_only_reports_changes_once() {
+    let mut tail = Tail::default();
+    assert!(tail.updated().is_none());
+    tail.append(b"one\r\n\x00\t");
+    tail.append(&[0xe7, 0x95]);
+    tail.append(&[0x8c, 0xff, 0x1b]);
+    assert_eq!(tail.updated().as_deref(), Some("one\n\t界\u{fffd}"));
+    assert!(tail.updated().is_none());
+    tail.append(b"\nnext");
+    assert_eq!(tail.updated().as_deref(), Some("one\n\t界\u{fffd}\nnext"));
+}
+
+#[test]
+fn kube_logs_truncation_handles_split_utf8_at_the_buffer_boundary() {
+    let mut tail = Tail::default();
+    tail.append("界".as_bytes());
+    tail.append(&vec![b'a'; TAIL_BYTES - 3]);
+    assert!(
+        !tail
+            .updated()
+            .unwrap()
+            .starts_with("[Earlier output discarded]")
+    );
+    tail.append(b"bc");
+    let output = tail.updated().unwrap();
+    let body = output.strip_prefix("[Earlier output discarded]\n").unwrap();
+    assert!(body.starts_with('\u{fffd}'));
+    assert!(body.ends_with("abc"));
+    assert_eq!(body.chars().count(), TAIL_BYTES);
+    assert!(tail.updated().is_none());
+}

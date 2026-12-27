@@ -106,3 +106,28 @@ fn command_library_keeps_saved_commands_when_an_edit_is_rejected() {
     );
     assert_eq!(crate::read_json::<Vec<String>>(&path).unwrap(), original);
 }
+
+#[test]
+fn command_library_preview_matches_encoded_powershell_limit() {
+    for (character, count) in [("a", 11_250), ("界", 11_250), ("🚀", 5_625)] {
+        let exact = character.repeat(count);
+        let over = format!("{exact}x");
+        assert_eq!(powershell_payload(&exact).len(), 30_000);
+        assert!(super::payload_fits(&exact));
+        assert!(!super::payload_fits(&over));
+        assert!(powershell_payload(&over).len() > 30_000);
+    }
+    for sample in ["", "x", "xy", "xyz", "abc🚀"] {
+        assert!(super::payload_fits(sample));
+    }
+}
+
+#[test]
+fn command_library_blank_search_still_respects_group() {
+    let saved = ["echo hello".to_owned()];
+    let filtered: Vec<_> = entries(&saved)
+        .filter(|entry| matches(entry, "  \t ", Some(MY_COMMANDS)))
+        .collect();
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].template, saved[0]);
+}

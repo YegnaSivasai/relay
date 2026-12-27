@@ -34,11 +34,14 @@ fn profile_directory(root: &Path, id: &str) -> PathBuf {
             }
         })
         .collect();
-    let key: String = Sha256::digest(id.as_bytes())[..12]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    root.join(format!("profile-{label}-{key}"))
+    let digest = Sha256::digest(id.as_bytes());
+    let mut folder = format!("profile-{label}-");
+    folder.reserve(24);
+    for byte in &digest[..12] {
+        use std::fmt::Write as _;
+        write!(&mut folder, "{byte:02x}").expect("writing to a string cannot fail");
+    }
+    root.join(folder)
 }
 
 pub fn create(profile: &Profile) -> io::Result<File> {
@@ -153,7 +156,8 @@ fn create_at(
         .collect();
     let label = label.trim_matches([' ', '.']);
     let label = if label.is_empty() { "Session" } else { label };
-    let display_name: String = name.chars().filter(|c| !c.is_control()).collect();
+    let mut display_name = name.to_owned();
+    display_name.retain(|c| !c.is_control());
     // Reserve the final path exclusively so two Relay processes can record the same profile.
     for number in 1..=u32::MAX {
         let path = directory.join(format!("{timestamp} - {label} - {number:03}.txt"));

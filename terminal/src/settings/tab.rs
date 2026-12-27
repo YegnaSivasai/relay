@@ -161,15 +161,22 @@ const OPTIONS: &[(Category, &str, &str)] = &[
 ];
 
 fn matching_options(query: &str) -> impl Iterator<Item = (Category, &'static str)> + '_ {
-    OPTIONS
-        .iter()
-        .filter_map(move |&(category, label, keywords)| {
-            let text = format!("{} {label} {keywords}", category.label()).to_lowercase();
-            query
-                .split_whitespace()
-                .all(|word| text.contains(word))
-                .then_some((category, label))
-        })
+    static INDEX: std::sync::LazyLock<Vec<(Category, &'static str, String)>> =
+        std::sync::LazyLock::new(|| {
+            OPTIONS
+                .iter()
+                .map(|&(category, label, keywords)| {
+                    let text = format!("{} {label} {keywords}", category.label()).to_lowercase();
+                    (category, label, text)
+                })
+                .collect()
+        });
+    INDEX.iter().filter_map(move |(category, label, text)| {
+        query
+            .split_whitespace()
+            .all(|word| text.contains(word))
+            .then_some((*category, *label))
+    })
 }
 
 impl SettingsTab {
@@ -225,6 +232,17 @@ fn report(result: gpui_kit::Result<()>, window: &mut Window, cx: &mut App) {
         );
     }
     cx.refresh_windows();
+}
+
+fn preference(
+    tab: &Entity<SettingsTab>,
+    label: &'static str,
+    description: &'static str,
+    control: impl IntoElement,
+    cx: &App,
+) -> Div {
+    let row = ui::setting_row(cx, label, description, control);
+    tab.read(cx).option(label, row, cx)
 }
 
 fn toggle(
@@ -355,14 +373,11 @@ impl Workspace {
         let state = tab.read(cx);
         let category = state.category;
         let focus = state.focus.clone();
+        let jump = state.jump;
         let motion = state.motion.clone();
         let search = state.search.clone();
         let query = search.read(cx).value().trim().to_lowercase();
         let scroll = state.scroll.clone();
-        let option = |label, description, element: AnyElement, cx: &App| {
-            tab.read(cx)
-                .option(label, ui::setting_row(cx, label, description, element), cx)
-        };
         let viewport_width = window.viewport_size().width;
         let narrow = viewport_width < px(720.);
         let min_sidebar = px(preferences::SETTINGS_SIDEBAR_MIN);
@@ -447,10 +462,11 @@ impl Workspace {
                 let theme = *cx.global::<TerminalTheme>();
                 ui::preference_stack()
                     .child(ui::preference_heading("Interface", cx))
-                    .child(option(
+                    .child(preference(
+                        tab,
                         "Theme",
                         "Choose the colors used by Relay and the terminal.",
-                        (choices(
+                        choices(
                             "Theme",
                             theme,
                             theme.label(),
@@ -463,11 +479,11 @@ impl Workspace {
                                     .map(|()| appearance::apply_theme(theme, cx));
                                 report(result, window, cx);
                             },
-                        ))
-                        .into_any_element(),
+                        ),
                         cx,
                     ))
-                    .child(option(
+                    .child(preference(
+                        tab,
                         "Compact mode",
                         "Reduce spacing between rows while keeping the same text size.",
                         toggle(
@@ -478,20 +494,19 @@ impl Workspace {
                                 cx.set_global(ui::Density::from_compact(enabled));
                                 Ok(())
                             },
-                        )
-                        .into_any_element(),
+                        ),
                         cx,
                     ))
                     .child(ui::preference_heading("Motion", cx).mt(ui::density(cx).section_gap()))
-                    .child(option(
+                    .child(preference(
+                        tab,
                         "Reduce motion",
                         "Limit animations and make transitions instant.",
-                        (toggle("Reduce motion", cx.reduce_motion(), |enabled, cx| {
+                        toggle("Reduce motion", cx.reduce_motion(), |enabled, cx| {
                             save_preference(preferences::MOTION_PREFERENCE, &enabled)?;
                             cx.set_reduce_motion(enabled);
                             Ok(())
-                        }))
-                        .into_any_element(),
+                        }),
                         cx,
                     ))
                     .child(
@@ -502,7 +517,7 @@ impl Workspace {
             }
             Category::Terminal => self.terminal_settings(tab, cx),
             Category::Connections => {
-                let highlighted = tab.read(cx).jump == Some("Saved connections");
+                let highlighted = jump == Some("Saved connections");
                 let available = content_width - ui::density(cx).page() * 2.;
                 div()
                     .flex()
@@ -543,21 +558,22 @@ impl Workspace {
             Category::Tool(_) => div().child(tab.read(cx).toolbox.clone()),
             Category::SessionLogs => ui::preference_stack()
                 .child(ui::preference_heading("Recording", cx))
-                .child(option(
+                .child(preference(
+                    tab,
                     "Record new sessions",
                     "Save a log when a new terminal session starts.",
-                    (toggle(
+                    toggle(
                         "Record new sessions",
                         session_log::enabled().unwrap_or(false),
                         |enabled, _| session_log::set_enabled(enabled),
-                    ))
-                    .into_any_element(),
+                    ),
                     cx,
                 ))
-                .child(option(
+                .child(preference(
+                    tab,
                     "Open session logs",
                     "Browse recorded sessions in File Explorer.",
-                    (ui::button("settings-session-logs")
+                    ui::button("settings-session-logs")
                         .outline()
                         .label("Open folder")
                         .on_click(|_, window, cx| {
@@ -569,8 +585,7 @@ impl Workspace {
                                 Ok(())
                             });
                             report(result.map_err(Into::into), window, cx);
-                        }))
-                    .into_any_element(),
+                        }),
                     cx,
                 )),
             Category::Windows => {
@@ -578,15 +593,15 @@ impl Workspace {
                 #[cfg(windows)]
                 let panel = panel
                     .child(ui::preference_heading("File Explorer", cx))
-                    .child(option(
+                    .child(preference(
+                        tab,
                         "Open with Relay in File Explorer",
                         "Add Open with Relay to the folder context menu.",
                         toggle(
                             "Open with Relay in File Explorer",
                             super::explorer::enabled().unwrap_or(false),
                             |enabled, _| Ok(super::explorer::set_enabled(enabled)?),
-                        )
-                        .into_any_element(),
+                        ),
                         cx,
                     ));
                 panel
@@ -596,7 +611,7 @@ impl Workspace {
             Category::Appearance | Category::Terminal | Category::SessionLogs => {
                 plain_rows::track(panel, Part::SettingsStack(category.label()), cx)
             }
-            Category::Connections if tab.read(cx).jump.is_none() => {
+            Category::Connections if jump.is_none() => {
                 plain_rows::track(panel, Part::SettingsOption("Saved connections"), cx)
             }
             _ => panel,
@@ -692,10 +707,6 @@ impl Workspace {
     }
 
     fn terminal_settings(&self, tab: &Entity<SettingsTab>, cx: &mut Context<Self>) -> Div {
-        let option = |label, description, element: AnyElement, cx: &App| {
-            tab.read(cx)
-                .option(label, ui::setting_row(cx, label, description, element), cx)
-        };
         use terminal_font::{TerminalFont, TerminalLayout, TerminalTypography};
         let typography = TerminalTypography::current(cx);
         let layout = typography.layout;
@@ -705,15 +716,16 @@ impl Workspace {
         profiles.extend(
             self.launcher_profiles()
                 .into_iter()
-                .map(|(_, profile)| (Some(profile.id), profile.name.into())),
+                .map(|(_, profile)| (Some(profile.id.clone()), profile.name.clone().into())),
         );
         let workspace = cx.entity().downgrade();
         ui::preference_stack()
             .child(ui::preference_heading("Text", cx))
-            .child(option(
+            .child(preference(
+                tab,
                 "Font",
                 "Choose the typeface for terminal text.",
-                (choices(
+                choices(
                     "Font",
                     typography.choice,
                     typography.choice.family(),
@@ -734,14 +746,14 @@ impl Workspace {
                         });
                         report(result, window, cx);
                     },
-                ))
-                .into_any_element(),
+                ),
                 cx,
             ))
-            .child(option(
+            .child(preference(
+                tab,
                 "Font size",
                 "Set the size of terminal text in pixels.",
-                (choices(
+                choices(
                     "Font size",
                     typography.font_size,
                     format!("{} px", typography.font_size),
@@ -749,15 +761,15 @@ impl Workspace {
                         .map(|size| (size, format!("{size} px").into()))
                         .collect(),
                     |size, _, cx| terminal_font::set_font_size(size, cx),
-                ))
-                .into_any_element(),
+                ),
                 cx,
             ))
             .child(ui::preference_heading("Layout", cx).mt(ui::density(cx).section_gap()))
-            .child(option(
+            .child(preference(
+                tab,
                 "Line spacing",
                 "Add space between lines in the terminal.",
-                (choices(
+                choices(
                     "Line spacing",
                     layout.line_spacing,
                     format!("{} px", layout.line_spacing),
@@ -771,14 +783,14 @@ impl Workspace {
                         }
                         .apply(cx)
                     },
-                ))
-                .into_any_element(),
+                ),
                 cx,
             ))
-            .child(option(
+            .child(preference(
+                tab,
                 "Padding",
                 "Set the space between terminal text and the pane edges.",
-                (choices(
+                choices(
                     "Padding",
                     layout.padding,
                     format!("{} px", layout.padding),
@@ -792,15 +804,15 @@ impl Workspace {
                         }
                         .apply(cx)
                     },
-                ))
-                .into_any_element(),
+                ),
                 cx,
             ))
             .child(ui::preference_heading("Startup", cx).mt(ui::density(cx).section_gap()))
-            .child(option(
+            .child(preference(
+                tab,
                 "Default profile",
                 "Choose the profile Relay opens at startup.",
-                (choices(
+                choices(
                     "Default profile",
                     startup,
                     title,
@@ -809,8 +821,7 @@ impl Workspace {
                         let _ = workspace
                             .update(cx, |view, cx| view.set_startup_profile(id, window, cx));
                     },
-                ))
-                .into_any_element(),
+                ),
                 cx,
             ))
     }

@@ -1,6 +1,6 @@
 //! Pod discovery and the scoped command for a selected container.
 
-use super::worker::clean;
+use super::worker::clean_chars;
 use crate::kubernetes;
 use std::{
     process::Command,
@@ -52,26 +52,22 @@ pub(super) fn valid_name(value: &str) -> bool {
 pub(super) fn parse_pods(context: &str, bytes: &[u8]) -> Vec<Pod> {
     String::from_utf8_lossy(bytes)
         .lines()
-        .flat_map(|line| {
+        .filter_map(|line| {
             let mut fields = line.split('\t');
-            let Some(namespace) = fields.next().filter(|name| valid_name(name)) else {
-                return Vec::new();
-            };
-            let Some(name) = fields.next().filter(|name| valid_name(name)) else {
-                return Vec::new();
-            };
-            fields
-                .next()
-                .unwrap_or_default()
+            let namespace = fields.next().filter(|name| valid_name(name))?;
+            let name = fields.next().filter(|name| valid_name(name))?;
+            Some((namespace, name, fields.next()?))
+        })
+        .flat_map(|(namespace, name, containers)| {
+            containers
                 .split_ascii_whitespace()
                 .filter(|name| valid_name(name))
-                .map(|container| Pod {
+                .map(move |container| Pod {
                     context: context.into(),
                     namespace: namespace.into(),
                     name: name.into(),
                     container: container.into(),
                 })
-                .collect::<Vec<_>>()
         })
         .take(2000)
         .collect()
@@ -104,7 +100,9 @@ pub(super) fn discover(
     anyhow::ensure!(
         success,
         "{}",
-        clean(&stderr).chars().take(300).collect::<String>()
+        clean_chars(&String::from_utf8_lossy(&stderr))
+            .take(300)
+            .collect::<String>()
     );
     Ok(parse_pods(context, &stdout))
 }

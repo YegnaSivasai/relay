@@ -120,13 +120,16 @@ impl Workspace {
 
     fn submit_broadcast(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(panel) = &self.broadcast else { return };
-        let command = panel.command.read(cx).value().to_string();
+        let command = panel.command.read(cx).value();
+        if panel.task.is_some() || !valid_command(&command) {
+            return;
+        }
         let targets: Vec<_> = self
             .ssh_targets(cx)
             .into_iter()
             .filter(|t| panel.selected.contains(&t.id))
             .collect();
-        if panel.task.is_some() || !valid_command(&command) || targets.len() > TARGET_LIMIT {
+        if targets.len() > TARGET_LIMIT {
             return;
         }
         let panel = self.broadcast.as_mut().expect("Broadcast panel exists");
@@ -146,18 +149,10 @@ impl Workspace {
         }
         panel.notice = None;
         panel.run += 1;
-        panel.rows = targets
-            .iter()
-            .map(|target| Row {
-                label: target.label.clone(),
-                result: None,
-            })
-            .collect();
-        let (queue, jobs) = async_channel::unbounded();
-        for (index, target) in targets.into_iter().enumerate() {
-            let _ = queue.try_send((index, target.ssh));
-        }
-        queue.close();
+        let jobs = prepare_rows(
+            &mut panel.rows,
+            targets.into_iter().map(|target| (target.label, target.ssh)),
+        );
         let (sender, results) = async_channel::unbounded();
         let workers: Vec<_> = (0..PARALLEL_RUNS.min(panel.rows.len()))
             .map(|_| {
@@ -378,6 +373,25 @@ impl Workspace {
     }
 }
 
+fn prepare_rows<T>(
+    rows: &mut Vec<Row>,
+    targets: impl ExactSizeIterator<Item = (String, T)>,
+) -> async_channel::Receiver<(usize, T)> {
+    let (queue, jobs) = async_channel::unbounded();
+    rows.clear();
+    rows.reserve(targets.len());
+    for (label, session) in targets {
+        let index = rows.len();
+        rows.push(Row {
+            label,
+            result: None,
+        });
+        let _ = queue.try_send((index, session));
+    }
+    queue.close();
+    jobs
+}
+
 fn valid_command(text: &str) -> bool {
     !text.trim().is_empty() && text.len() <= 1024 && !text.chars().any(char::is_control)
 }
@@ -414,3 +428,7 @@ fn format_result(result: anyhow::Result<CommandOutput>) -> (SharedString, Shared
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/ssh_broadcast.rs"]
+mod tests;

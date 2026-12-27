@@ -65,27 +65,27 @@ pub(crate) fn quick_shells() -> &'static [Profile] {
 }
 
 impl Workspace {
-    pub(crate) fn launcher_profiles(&self) -> Vec<(bool, Profile)> {
+    pub(crate) fn launcher_profiles(&self) -> Vec<(bool, &Profile)> {
         let mut profiles: Vec<_> = self
             .profiles
             .profiles
             .iter()
-            .map(|profile| (false, profile.clone()))
+            .map(|profile| (false, profile))
             .chain(
                 self.saved_logins
                     .profiles
                     .iter()
-                    .map(|profile| (true, profile.clone())),
+                    .map(|profile| (true, profile)),
             )
             .collect();
         for shell in quick_shells() {
             if !profiles.iter().any(|(_, profile)| {
                 profile.id == shell.id || (shell.id == "builtin-cmd" && profile.id == "cmd")
             }) {
-                profiles.push((false, shell.clone()));
+                profiles.push((false, shell));
             }
         }
-        profiles.sort_by_key(|(_, profile)| {
+        profiles.sort_by_cached_key(|(_, profile)| {
             self.recent_profiles
                 .iter()
                 .position(|id| id == &profile.id)
@@ -177,11 +177,8 @@ impl Workspace {
     }
 
     pub(crate) fn launcher_profile_groups(&self) -> ProfileGroups<Profile> {
-        let profiles = self.launcher_profiles();
         grouped_profiles(
-            profiles
-                .iter()
-                .map(|(managed, profile)| (*managed, profile)),
+            self.launcher_profiles(),
             &self.saved_logins,
             self.hide_empty_default_folder,
         )

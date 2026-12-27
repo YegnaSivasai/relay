@@ -37,21 +37,22 @@ impl Tail {
         if !std::mem::take(&mut self.revised) {
             return None;
         }
-        let mut result = if self.truncated {
-            "[Earlier output discarded]\n".to_owned()
+        let prefix = if self.truncated {
+            "[Earlier output discarded]\n"
         } else {
-            String::new()
+            ""
         };
-        result.push_str(&clean(self.text.make_contiguous()));
+        let mut result = String::with_capacity(prefix.len() + self.text.len());
+        result.push_str(prefix);
+        let text = String::from_utf8_lossy(self.text.make_contiguous());
+        result.extend(clean_chars(&text));
         Some(result)
     }
 }
 
-pub(super) fn clean(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes)
-        .chars()
+pub(super) fn clean_chars(text: &str) -> impl Iterator<Item = char> + '_ {
+    text.chars()
         .filter(|c| !c.is_control() || matches!(*c, '\n' | '\t'))
-        .collect()
 }
 
 pub(super) enum Update {

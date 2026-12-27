@@ -280,14 +280,14 @@ impl Workspace {
         let logs = self.kube_logs.as_ref().expect("Open live logs");
         let filter = logs.filter.read(cx).value().to_lowercase();
         let targets = self.kubernetes_targets();
+        let mut folded = String::new();
         let matching: Vec<_> = logs
             .pods
             .iter()
             .filter(|pod| targets.contains(&pod.context))
             .filter_map(|pod| {
                 let label = pod.label();
-                (filter.is_empty() || label.to_lowercase().contains(&filter))
-                    .then_some((pod, label))
+                ui::matches_filter(&label, &filter, &mut folded).then_some((pod, label))
             })
             .take(PICKER_LIMIT + 1)
             .collect();

@@ -1507,12 +1507,27 @@ fn workspace_smoke_test(
     // Moving focus to a control must leave the right pane as the split target.
     cx.focus_handle().focus(window, cx);
     let tab = workspace.tabs[workspace.active].terminal().unwrap();
-    let dock = tab.dock.read(cx);
-    let first = terminal_target(dock, window, cx, None).map(|(_, id, _)| id);
-    let target = terminal_target(dock, window, cx, tab.last_focus.as_ref()).map(|(_, id, _)| id);
+    let dock = tab.dock.clone();
+    let (_, first_id, first_focus) = terminal_target(dock.read(cx), window, cx, None)
+        .ok_or_else(|| anyhow::anyhow!("Missing first split pane"))?;
+    let (_, remembered_id, remembered_focus) =
+        terminal_target(dock.read(cx), window, cx, tab.last_focus.as_ref())
+            .ok_or_else(|| anyhow::anyhow!("Missing remembered split pane"))?;
     anyhow::ensure!(
-        target.is_some() && target != first,
+        remembered_id != first_id,
         "Split target fell back to the first pane after the terminal lost focus"
+    );
+    first_focus.focus(window, cx);
+    anyhow::ensure!(
+        terminal_target(dock.read(cx), window, cx, Some(&remembered_focus)).map(|(_, id, _)| id)
+            == Some(first_id),
+        "Focused split pane did not override the remembered pane"
+    );
+    remembered_focus.focus(window, cx);
+    anyhow::ensure!(
+        terminal_target(dock.read(cx), window, cx, Some(&first_focus)).map(|(_, id, _)| id)
+            == Some(remembered_id),
+        "Focus did not move back to the second split pane"
     );
     workspace.open(profile.clone(), Some(Placement::Bottom), window, cx);
     let shape = |workspace: &Workspace, cx: &App| {
@@ -1562,7 +1577,7 @@ fn workspace_smoke_test(
         let ids: Vec<_> = workspace
             .launcher_profiles()
             .into_iter()
-            .map(|(_, profile)| profile.id)
+            .map(|(_, profile)| profile.id.clone())
             .collect();
         anyhow::ensure!(ids.starts_with(&[profile.id.clone(), shell.id.clone()]));
         anyhow::ensure!(

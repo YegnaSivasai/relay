@@ -176,10 +176,11 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let searching = !query.is_empty();
+        let mut folded = String::new();
         if searching {
             for (folder, rows) in &mut connections {
-                if !folder.to_lowercase().contains(query) {
-                    rows.retain(|(_, profile)| connection_matches(profile, query));
+                if !ui::matches_filter(folder, query, &mut folded) {
+                    rows.retain(|(_, profile)| connection_matches(profile, query, &mut folded));
                 }
             }
             connections.retain(|(_, rows)| !rows.is_empty());
@@ -377,14 +378,13 @@ impl Workspace {
     }
 }
 
-fn connection_matches(profile: &Profile, query: &str) -> bool {
-    profile.name.to_lowercase().contains(query)
+fn connection_matches(profile: &Profile, query: &str, folded: &mut String) -> bool {
+    let mut matches = |value: &str| ui::matches_filter(value, query, folded);
+    matches(&profile.name)
         || match &profile.transport {
-            Transport::Ssh(ssh) => {
-                ssh.host.to_lowercase().contains(query) || ssh.user.to_lowercase().contains(query)
-            }
-            Transport::Telnet { host, .. } => host.to_lowercase().contains(query),
-            Transport::Serial { port, .. } => port.to_lowercase().contains(query),
+            Transport::Ssh(ssh) => matches(&ssh.host) || matches(&ssh.user),
+            Transport::Telnet { host, .. } => matches(host),
+            Transport::Serial { port, .. } => matches(port),
             Transport::Local { .. } => false,
         }
 }

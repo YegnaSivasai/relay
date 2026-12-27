@@ -335,8 +335,8 @@ impl Workspace {
                     .child(self.add_connection_button("add-connection-empty", cx)),
             );
         };
-        let open = profile.clone();
-        let edit = profile.clone();
+        let open = std::rc::Rc::new(profile.clone());
+        let edit = open.clone();
         let fields = match &profile.transport {
             Transport::Ssh(ssh) => vec![
                 ("Host", ssh.host.clone()),
@@ -408,7 +408,7 @@ impl Workspace {
                                             .on_click(cx.listener(move |view, _, window, cx| {
                                                 view.edit_login(
                                                     LoginEditor::new(
-                                                        Some(edit.clone()),
+                                                        Some(edit.as_ref().clone()),
                                                         window,
                                                         cx,
                                                     ),
@@ -427,7 +427,7 @@ impl Workspace {
                                                 view.toggle_profiles(window, cx);
                                             }
                                             view.open_selected_profile(
-                                                open.clone(),
+                                                open.as_ref().clone(),
                                                 managed,
                                                 None,
                                                 window,

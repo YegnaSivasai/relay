@@ -49,7 +49,12 @@ pub(crate) fn write_json(
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_else(|| std::path::Path::new("."));
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
-    serde_json::to_writer_pretty(file.as_file_mut(), state)?;
+    {
+        use std::io::{BufWriter, Write};
+        let mut writer = BufWriter::new(file.as_file_mut());
+        serde_json::to_writer_pretty(&mut writer, state)?;
+        writer.flush()?;
+    }
     file.as_file().sync_all()?;
     file.persist(path)?;
     Ok(())

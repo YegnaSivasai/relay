@@ -153,7 +153,7 @@ impl Toolbox {
                         .label(label)
                         .disabled(self.pending.is_some())
                         .on_click(cx.listener(move |view, _, _, cx| {
-                            let host = view.host.read(cx).value().to_string();
+                            let host = view.host.read(cx).value();
                             view.start(
                                 Tool::Network,
                                 move || network::diagnostic(&host, trace),

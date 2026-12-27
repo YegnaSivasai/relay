@@ -42,3 +42,18 @@ pub(crate) fn fade_in(
             .into_any_element()
     }
 }
+
+/// Reuse the ASCII buffer across rows while preserving Unicode lowercasing.
+pub(crate) fn matches_filter(name: &str, lowercase_query: &str, folded: &mut String) -> bool {
+    if lowercase_query.is_empty() {
+        return true;
+    }
+    if name.is_ascii() {
+        folded.clear();
+        folded.push_str(name);
+        folded.make_ascii_lowercase();
+        folded.contains(lowercase_query)
+    } else {
+        name.to_lowercase().contains(lowercase_query)
+    }
+}

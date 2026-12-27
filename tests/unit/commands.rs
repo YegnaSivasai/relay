@@ -200,3 +200,26 @@ fn learning_only_starts_at_empty_shell_prompts() {
         assert_eq!(super::at_prompt(&cells, text.len()), expected);
     }
 }
+
+#[test]
+fn command_history_prefix_matches_keep_saved_priority_and_skip_duplicates() {
+    let mut commands = Commands::default();
+    commands
+        .saved
+        .extend(["git status".to_owned(), "echo unrelated".to_owned()]);
+    let recent = ["git log", "echo unrelated", "git status", "git diff"].map(String::from);
+    let results: Vec<_> = commands
+        .matches("git ", &recent)
+        .map(|(command, saved)| (command.as_str(), saved))
+        .collect();
+    assert_eq!(
+        results,
+        [
+            ("git status", true),
+            ("git log", false),
+            ("git diff", false)
+        ]
+    );
+    assert_eq!(commands.matches("", &recent).count(), 4);
+    assert!(commands.matches("missing", &recent).next().is_none());
+}

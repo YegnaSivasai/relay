@@ -30,6 +30,19 @@ struct Choices {
     result: Option<anyhow::Result<Vec<Resource>>>,
 }
 
+impl Choices {
+    fn resources(&self, scope: Option<&Scope>) -> Result<&[Resource], String> {
+        if scope.is_none() || self.scope.as_ref() != scope {
+            return Err("Refresh choices or enter a value manually".into());
+        }
+        match &self.result {
+            Some(Ok(resources)) => Ok(resources),
+            Some(Err(error)) => Err(error.to_string()),
+            None => Err("Loading…".into()),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Picker {
     namespaces: Choices,
@@ -145,10 +158,10 @@ impl Workspace {
         let lookup = scope.clone();
         let job = cx
             .background_executor()
-            .spawn(async move { discover(&lookup) });
-        let request = scope.clone();
+            .spawn(async move { (discover(&lookup), lookup) });
+
         let task = cx.spawn(async move |view, cx| {
-            let result = job.await;
+            let (result, request) = job.await;
             let _ = view.update(cx, |view, cx| {
                 if let Some(manager) = &mut view.kube_forwards {
                     let choices = manager.picker.choices(services);
@@ -173,50 +186,52 @@ impl Workspace {
         cx.notify();
     }
 
+    fn forward_choices(&self, field: Field, cx: &App) -> Result<Vec<String>, String> {
+        if field == Field::Context {
+            return match &self.kubernetes_contexts {
+                Some(Ok(list)) => Ok(list.clone()),
+                Some(Err(error)) => Err(error.to_string()),
+                None if self.kubernetes_load.is_some() => Err("Loading contexts…".into()),
+                None => Err("Refresh contexts or enter one manually".into()),
+            };
+        }
+        let manager = self.kube_forwards.as_ref().ok_or("Forwarding closed")?;
+        let services = field == Field::Service;
+        let choices = if services {
+            &manager.picker.services
+        } else {
+            &manager.picker.namespaces
+        };
+        choices
+            .resources(self.forward_scope(manager, services, cx).as_ref())
+            .map(|resources| {
+                resources
+                    .iter()
+                    .map(|resource| resource.name.clone())
+                    .collect()
+            })
+    }
+
     pub(super) fn forward_kubernetes_picker(
         &self,
         manager: &Manager,
         cx: &mut Context<Self>,
     ) -> [AnyElement; 3] {
-        let contexts = match &self.kubernetes_contexts {
-            Some(Ok(list)) => Ok(list.as_slice()),
-            Some(Err(error)) => Err(error.to_string()),
-            None => Err(if self.kubernetes_load.is_some() {
-                "Loading contexts…".into()
-            } else {
-                "Refresh contexts or enter one manually".into()
-            }),
-        };
-        let choices = |services: bool, choices: &Choices| {
-            if choices.scope.is_some() && choices.scope == self.forward_scope(manager, services, cx)
-            {
-                match &choices.result {
-                    Some(Ok(names)) => {
-                        return Ok(names.iter().map(|resource| resource.name.clone()).collect());
-                    }
-                    Some(Err(error)) => return Err(error.to_string()),
-                    None => return Err("Loading…".into()),
-                }
-            }
-            Err("Refresh choices or enter a value manually".into())
-        };
-        let namespaces = choices(false, &manager.picker.namespaces);
-        let services = choices(true, &manager.picker.services);
         let workspace = cx.entity().downgrade();
-        let dropdown = |id,
-                        label: &'static str,
-                        values: Result<Vec<String>, String>,
-                        field: Field| {
+        let dropdown = |id, label: &'static str, field: Field| {
             let workspace = workspace.clone();
             ui::button(id)
                 .outline()
                 .label(label)
                 .icon(Icon::new(IconName::ChevronDown))
                 .dropdown_menu(move |mut menu, _, cx| {
-                    match &values {
+                    let Some(view) = workspace.upgrade() else {
+                        return menu;
+                    };
+                    let values = view.read(cx).forward_choices(field, cx);
+                    match values {
                         Ok(names) if !names.is_empty() => {
                             for name in names {
-                                let name = name.clone();
                                 let workspace = workspace.clone();
                                 menu = menu.item(dropdown_smoke::menu_item(&name, cx).on_click(
                                     move |_, window, cx| {
@@ -230,7 +245,7 @@ impl Workspace {
                         }
                         Ok(_) => menu = menu.item(PopupMenuItem::new("No matches").disabled(true)),
                         Err(message) => {
-                            menu = menu.item(PopupMenuItem::new(message.clone()).disabled(true))
+                            menu = menu.item(PopupMenuItem::new(message).disabled(true))
                         }
                     }
                     let workspace = workspace.clone();
@@ -252,12 +267,7 @@ impl Workspace {
                 .flex()
                 .items_center()
                 .gap(ui::space::XS)
-                .child(dropdown(
-                    "forward-context-menu",
-                    "Context",
-                    contexts.map(<[String]>::to_vec),
-                    Field::Context,
-                ))
+                .child(dropdown("forward-context-menu", "Context", Field::Context))
                 .child(
                     div()
                         .w(FIELD_WIDTH)
@@ -271,7 +281,6 @@ impl Workspace {
                 .child(dropdown(
                     "forward-namespace-menu",
                     "Namespace",
-                    namespaces,
                     Field::Namespace,
                 ))
                 .child(
@@ -280,20 +289,16 @@ impl Workspace {
                         .child(ui::input(&manager.namespace).aria_label("Namespace")),
                 )
                 .into_any_element(),
-            dropdown("forward-service-menu", "Service", services, Field::Service)
-                .into_any_element(),
+            dropdown("forward-service-menu", "Service", Field::Service).into_any_element(),
         ]
     }
 
     fn forward_service_ports<'a>(&self, manager: &'a Manager, name: &str, cx: &App) -> &'a [u16] {
-        let choices = &manager.picker.services;
-        if choices.scope.is_none() || choices.scope != self.forward_scope(manager, true, cx) {
-            return &[];
-        }
-        choices
-            .result
-            .as_ref()
-            .and_then(|result| result.as_ref().ok())
+        manager
+            .picker
+            .services
+            .resources(self.forward_scope(manager, true, cx).as_ref())
+            .ok()
             .and_then(|resources| resources.iter().find(|resource| resource.name == name))
             .map_or(&[], |resource| resource.ports.as_slice())
     }

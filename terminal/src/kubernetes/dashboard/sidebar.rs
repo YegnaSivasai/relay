@@ -30,11 +30,12 @@ impl Workspace {
             .map_or_else(String::new, |input| {
                 input.read(cx).value().trim().to_lowercase()
             });
+        let mut folded = String::new();
         let shown: Vec<_> = contexts
             .into_iter()
             .flatten()
             .enumerate()
-            .filter(|(_, context)| query.is_empty() || context.to_lowercase().contains(&query))
+            .filter(|(_, context)| ui::matches_filter(context, &query, &mut folded))
             .collect();
         let selected_shown = shown
             .iter()

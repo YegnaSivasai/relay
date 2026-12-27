@@ -100,3 +100,27 @@ fn restart_restores_only_submitted_commands_and_clear_survives_reopen() {
     flush(&jobs);
     assert!(fresh.read().entries.is_empty());
 }
+
+#[test]
+fn command_history_repeating_latest_command_keeps_the_existing_string() {
+    let mut entries = vec!["echo latest".to_owned(), "echo older".to_owned()];
+    let original = entries[0].as_ptr();
+    promote(&mut entries, "echo latest".to_owned());
+    assert_eq!(entries[0].as_ptr(), original);
+    assert_eq!(entries, ["echo latest", "echo older"]);
+}
+
+#[test]
+fn command_history_without_storage_keeps_owned_commands_and_bounds_entries() {
+    let history = History::default();
+    let command = String::from("echo hello");
+    let original = command.as_ptr();
+    history.remember(command, true);
+    assert_eq!(history.read().entries[0].as_ptr(), original);
+    for index in 0..LIMIT {
+        history.remember(format!("echo {index}"), false);
+    }
+    let state = history.read();
+    assert_eq!(state.entries.len(), LIMIT);
+    assert_eq!(state.entries.last().unwrap(), "echo 0");
+}

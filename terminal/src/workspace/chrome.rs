@@ -190,8 +190,13 @@ impl Workspace {
             .max_w((window.viewport_size().width - px(330.)).max(px(0.)))
             .overflow_x_scroll()
             .track_scroll(&self.tab_scroll);
+        let hover_target = self.tab_hover.target.filter(|_| reordering.is_none());
+        let mut hover_index = None;
         for (index, tab) in self.tabs.iter().enumerate() {
             let id = tab.id();
+            if hover_target == Some(id) {
+                hover_index = Some(index);
+            }
             let active = index == self.active;
             let terminal = tab
                 .terminal()
@@ -204,7 +209,7 @@ impl Workspace {
             let terminal = terminal.as_ref().map(|terminal| terminal.read(cx));
             let disconnected = terminal.is_some_and(TerminalView::is_disconnected);
             let reconnect = terminal
-                .filter(|terminal| animate_tab && !terminal.is_disconnected())
+                .filter(|_| animate_tab && !disconnected)
                 .and_then(TerminalView::ssh_reconnected_at)
                 .and_then(|started| animation_phase(started, Duration::from_millis(500), window));
             let offset = reordering
@@ -371,12 +376,7 @@ impl Workspace {
                 ),
             );
         }
-        if let Some(index) = self
-            .tab_hover
-            .target
-            .filter(|_| reordering.is_none())
-            .and_then(|id| self.tabs.iter().position(|tab| tab.id() == id))
-        {
+        if let Some(index) = hover_index {
             let scroll = self.tab_scroll.clone();
             let transition = self.tab_hover.transition.filter(|_| animate_tab);
             let painted = self.tab_hover.painted.clone();

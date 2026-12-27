@@ -173,8 +173,16 @@ impl Cron {
         if input.trim() == "@reboot" {
             return Ok(None);
         }
-        let fields = input.split_whitespace().collect::<Vec<_>>();
-        let [minute, hour, day, month, weekday] = fields.as_slice() else {
+        let mut fields = input.split_whitespace();
+        let [
+            Some(minute),
+            Some(hour),
+            Some(day),
+            Some(month),
+            Some(weekday),
+            None,
+        ] = std::array::from_fn(|_| fields.next())
+        else {
             anyhow::bail!("Enter five cron fields or @reboot");
         };
         Ok(Some(Self {

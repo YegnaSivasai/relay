@@ -208,10 +208,12 @@ impl CommandLibrary {
                 .find(|(key, _)| key.as_str() == name)
                 .map(|(_, value)| value.as_ref())
         });
-        let command = expanded.as_ref().ok();
-        let preview: SharedString = command
-            .map_or_else(|| entry.template.clone(), |command| (*command).clone())
-            .into();
+        let (command, error) = match expanded {
+            Ok(command) => (Some(SharedString::from(command)), None),
+            Err(error) => (None, Some(error)),
+        };
+        let template = SharedString::from(entry.template.clone());
+        let preview = command.clone().unwrap_or_else(|| template.clone());
         let target = self
             .workspace
             .upgrade()
@@ -219,14 +221,12 @@ impl CommandLibrary {
         let can_insert = target
             .as_ref()
             .is_some_and(|(_, terminal, _)| terminal.read(cx).accepts_library_command());
-        let can_run =
-            command.is_some_and(|command| catalog::powershell_payload(command).len() <= 30_000);
-        let run = command.cloned();
-        let insert = command.cloned();
-        let copy = command.cloned();
-        let template = entry.template.clone();
-        let edit = entry.template.clone();
-        let delete = entry.template.clone();
+        let can_run = command.as_deref().is_some_and(catalog::payload_fits);
+        let run = command.clone();
+        let insert = command.clone();
+        let copy = command;
+        let edit = template.clone();
+        let delete = template.clone();
         div()
             .flex()
             .flex_col()
@@ -248,11 +248,7 @@ impl CommandLibrary {
                 Part::CommandPreview,
                 cx,
             ))
-            .children(
-                expanded
-                    .err()
-                    .map(|error| ui::helper(cx).child(error.to_string())),
-            )
+            .children(error.map(|error| ui::helper(cx).child(error.to_string())))
             .child(
                 ui::preference_actions(cx)
                     .child(
@@ -298,7 +294,7 @@ impl CommandLibrary {
                             .on_click(move |_, _, cx| {
                                 if let Some(command) = &copy {
                                     cx.write_to_clipboard(ClipboardItem::new_string(
-                                        command.clone(),
+                                        command.to_string(),
                                     ));
                                 }
                             }),
@@ -310,7 +306,11 @@ impl CommandLibrary {
                                     .outline()
                                     .label("Edit")
                                     .on_click(cx.listener(move |view, _, window, cx| {
-                                        view.begin_edit(Edit::Existing(edit.clone()), window, cx);
+                                        view.begin_edit(
+                                            Edit::Existing(edit.to_string()),
+                                            window,
+                                            cx,
+                                        );
                                     })),
                             )
                             .child(
@@ -467,10 +467,10 @@ impl Workspace {
         if !crate::terminal_view::commands::valid_snippet(command) {
             return;
         }
-        let payload = catalog::powershell_payload(command);
-        if payload.len() > 30_000 {
+        if !catalog::payload_fits(command) {
             return;
         }
+        let payload = catalog::powershell_payload(command);
         if let Some(mut profile) = quick_shells()
             .iter()
             .find(|profile| profile.id == "builtin-powershell")
