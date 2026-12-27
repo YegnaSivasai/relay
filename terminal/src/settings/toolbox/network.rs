@@ -133,7 +133,9 @@ impl Request {
         if self.method == "HEAD" {
             config.push_str("head\n");
         } else {
-            config.push_str(&format!("request = \"{}\"\n", self.method));
+            config.push_str("request = \"");
+            config.push_str(&self.method);
+            config.push_str("\"\n");
         }
         if self.redirects {
             config.push_str("location\nmax-redirs = 5\n");
@@ -143,12 +145,12 @@ impl Request {
                 "proto-redir = \"=http,https\"\n"
             });
         }
-        config.push_str(&format!("url = {}\n", quote(&self.url)));
+        append_option(&mut config, "url", &self.url);
         for header in &self.headers {
-            config.push_str(&format!("header = {}\n", quote(header)));
+            append_option(&mut config, "header", header);
         }
         if !self.body.is_empty() {
-            config.push_str(&format!("data-raw = {}\n", quote(&self.body)));
+            append_option(&mut config, "data-raw", &self.body);
         }
         config
     }
@@ -160,16 +162,20 @@ impl Request {
     }
 }
 
-fn quote(value: &str) -> String {
-    format!(
-        "\"{}\"",
-        value
-            .replace('\\', "\\\\")
-            .replace('"', "\\\"")
-            .replace('\r', "\\r")
-            .replace('\n', "\\n")
-            .replace('\t', "\\t")
-    )
+fn append_option(config: &mut String, key: &str, value: &str) {
+    config.push_str(key);
+    config.push_str(" = \"");
+    for ch in value.chars() {
+        match ch {
+            '\\' => config.push_str("\\\\"),
+            '"' => config.push_str("\\\""),
+            '\r' => config.push_str("\\r"),
+            '\n' => config.push_str("\\n"),
+            '\t' => config.push_str("\\t"),
+            _ => config.push(ch),
+        }
+    }
+    config.push_str("\"\n");
 }
 
 fn system_command(name: &str) -> Result<Command> {

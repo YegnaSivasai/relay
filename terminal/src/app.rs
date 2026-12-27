@@ -2,6 +2,34 @@
 
 use crate::*;
 
+pub(super) fn startup_resolver(
+    startup_profiles: Profiles,
+    executable: String,
+    config: Option<String>,
+) -> impl Fn(Option<&str>) -> Profile {
+    // Build the shared lookup only when a saved panel requests a profile.
+    let indices = std::cell::OnceCell::new();
+    move |id: Option<&str>| {
+        let mut profile = id
+            .and_then(|id| {
+                let indices = indices.get_or_init(|| {
+                    let mut by_id = HashMap::with_capacity(startup_profiles.profiles.len());
+                    for (index, profile) in startup_profiles.profiles.iter().enumerate() {
+                        by_id.entry(profile.id.clone()).or_insert(index);
+                    }
+                    by_id
+                });
+                indices
+                    .get(id)
+                    .map(|&index| startup_profiles.profiles[index].clone())
+                    .or_else(|| kubernetes::saved_profile(id, &executable, config.as_deref()))
+            })
+            .unwrap_or_else(|| startup_profiles.default_profile().clone());
+        profile.resolve_route(startup_profiles.profiles.iter());
+        profile
+    }
+}
+
 pub(crate) fn workspace_key_bindings() -> [KeyBinding; 32] {
     [
         KeyBinding::new("ctrl-enter", RunKubernetesCommand, Some("KubernetesTab")),
@@ -236,6 +264,13 @@ pub(super) fn run() {
         .run(move |cx| {
             gpui_component::init(cx);
             if !smoke && !workspace_smoke {
+                match preference_path(crate::preferences::COMPACT_MODE_PREFERENCE)
+                    .and_then(|path| read_json::<Option<bool>>(&path))
+                {
+                    Ok(Some(enabled)) => cx.set_global(crate::ui::Density::from_compact(enabled)),
+                    Ok(None) => {}
+                    Err(error) => eprintln!("Could not load compact mode preference: {error}"),
+                }
                 match preference_path(crate::preferences::MOTION_PREFERENCE)
                     .and_then(|path| read_json::<Option<bool>>(&path))
                 {
@@ -373,31 +408,18 @@ pub(super) fn run() {
                 startup_profiles
                     .profiles
                     .extend(quick_shells().iter().cloned());
-                let startup_profiles = Rc::new(startup_profiles);
+                let resolve = Rc::new(startup_resolver(
+                    startup_profiles,
+                    kubectl_executable.clone(),
+                    kubeconfig.clone(),
+                ));
                 for panel_name in [terminal_view::PANEL_NAME, "TabbyTerminal"] {
-                    let startup_profiles = Rc::clone(&startup_profiles);
-                    let kubectl_executable = kubectl_executable.clone();
-                    let kubeconfig = kubeconfig.clone();
+                    let resolve = Rc::clone(&resolve);
                     register_panel(cx, panel_name, move |context, window, cx| {
-                        let mut profile = match context.info() {
-                            PanelInfo::Panel(value) => value.as_str().and_then(|id| {
-                                startup_profiles
-                                    .profiles
-                                    .iter()
-                                    .find(|p| p.id == id)
-                                    .cloned()
-                                    .or_else(|| {
-                                        kubernetes::saved_profile(
-                                            id,
-                                            &kubectl_executable,
-                                            kubeconfig.as_deref(),
-                                        )
-                                    })
-                            }),
+                        let profile = resolve(match context.info() {
+                            PanelInfo::Panel(value) => value.as_str(),
                             _ => None,
-                        }
-                        .unwrap_or_else(|| startup_profiles.default_profile().clone());
-                        profile.resolve_route(startup_profiles.profiles.iter());
+                        });
                         panel_handle(cx.new(|cx| TerminalView::new(profile, false, window, cx)))
                     });
                 }
@@ -408,9 +430,9 @@ pub(super) fn run() {
                     forwards: None,
                     kube_forwards: None,
                     tool_returns: HashMap::new(),
-                    kubectl_executable: kubectl_executable.clone(),
-                    kubeconfig_files: kubeconfig_files.clone(),
-                    kubeconfig: kubeconfig.clone(),
+                    kubectl_executable,
+                    kubeconfig_files,
+                    kubeconfig,
                     kubernetes_selected: HashSet::new(),
                     kubernetes_input: None,
                     kubernetes_explorer: None,
@@ -423,11 +445,11 @@ pub(super) fn run() {
                     kubernetes_sidebar_width: px(260.),
                     kubernetes_view,
                     kube_refresh: None,
-                    kubernetes_view_path: kubernetes_view_path.clone(),
+                    kubernetes_view_path,
                     kubernetes_column_widths: HashMap::new(),
                     kubernetes_column_bounds: Rc::default(),
-                    kubernetes_custom_presets: kubernetes_custom_presets.clone(),
-                    kubernetes_preset_path: kubernetes_preset_path.clone(),
+                    kubernetes_custom_presets,
+                    kubernetes_preset_path,
                     kubernetes_run: None,
                     kubernetes_collapsed_contexts: HashSet::new(),
                     kubernetes_task: None,
@@ -452,7 +474,7 @@ pub(super) fn run() {
                     connection_drawer_width: None,
                     connection_list_width: px(286.),
                     settings_sidebar_width,
-                    settings_sidebar_width_path: settings_sidebar_width_path.clone(),
+                    settings_sidebar_width_path,
                     connection_search: connection_search.clone(),
                     selected_connection: None,
                     connection_details_open: false,
@@ -524,9 +546,11 @@ pub(super) fn run() {
                         } else {
                             workspace.default_launch_profile()
                         };
-                        workspace.new_tab(profile.clone(), smoke, window, cx);
+                        let split_profile =
+                            (split && !smoke && !workspace_smoke).then(|| profile.clone());
+                        workspace.new_tab(profile, smoke, window, cx);
                         workspace.new_tab_ripple = None;
-                        if split && !smoke && !workspace_smoke {
+                        if let Some(profile) = split_profile {
                             workspace.open(profile, Some(Placement::Right), window, cx);
                         }
                     }

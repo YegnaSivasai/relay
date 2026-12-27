@@ -1,3 +1,4 @@
+use crate::ui::RelayStyle as _;
 use crate::*;
 use std::sync::{
     Arc,
@@ -10,6 +11,7 @@ const MAX_STREAMS: usize = 6;
 const MAX_CONTEXTS: usize = 16;
 const TAIL_BYTES: usize = 64 * 1024;
 const PICKER_LIMIT: usize = 80;
+const FILTER_THRESHOLD: usize = 10;
 
 pub(crate) struct LiveLogs {
     namespace: Entity<InputState>,
@@ -38,6 +40,8 @@ struct Stream {
 }
 
 mod discovery;
+#[path = "../../../../tests/smoke/log_picker.rs"]
+pub(crate) mod picker_smoke;
 mod worker;
 
 #[cfg(test)]
@@ -52,9 +56,7 @@ impl Workspace {
         if self.kube_logs.take().is_none() {
             let namespace =
                 cx.new(|cx| InputState::new(window, cx).placeholder("Namespace (optional)"));
-            let filter = cx.new(|cx| {
-                InputState::new(window, cx).placeholder("Filter context, pod, or container")
-            });
+            let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter results"));
             cx.subscribe(&filter, |_, _, event, cx| {
                 if matches!(event, InputEvent::Change) {
                     cx.notify();
@@ -278,14 +280,14 @@ impl Workspace {
         let logs = self.kube_logs.as_ref().expect("Open live logs");
         let filter = logs.filter.read(cx).value().to_lowercase();
         let targets = self.kubernetes_targets();
+        let mut folded = String::new();
         let matching: Vec<_> = logs
             .pods
             .iter()
             .filter(|pod| targets.contains(&pod.context))
             .filter_map(|pod| {
                 let label = pod.label();
-                (filter.is_empty() || label.to_lowercase().contains(&filter))
-                    .then_some((pod, label))
+                ui::matches_filter(&label, &filter, &mut folded).then_some((pod, label))
             })
             .take(PICKER_LIMIT + 1)
             .collect();
@@ -302,36 +304,52 @@ impl Workspace {
             })
             .collect();
         let more_pods = matching.len() > PICKER_LIMIT;
-        let pods_label = if more_pods {
-            format!("Pods ({PICKER_LIMIT}+)")
+        // Keep an active query editable even when it matches no containers.
+        let show_filter = !filter.is_empty() || matching.len() > FILTER_THRESHOLD;
+        let picker_min = px(208.);
+        let pods_label = match menu_items.len() {
+            0 => "Pods".to_owned(),
+            1 => "Pods · 1 container".to_owned(),
+            count if more_pods => format!("Pods · {count}+ containers"),
+            count => format!("Pods · {count} containers"),
+        };
+        let hint = if targets.is_empty() {
+            Some("Select a cluster to find pods.")
+        } else if !menu_items.is_empty() {
+            logs.streams
+                .is_empty()
+                .then_some("Select a container from Pods to follow its logs.")
+        } else if logs.load.is_some() {
+            Some("Looking for pods…")
+        } else if !filter.is_empty() {
+            Some("No matches. Clear the filter or try a different name.")
         } else {
-            format!("Pods ({})", menu_items.len())
+            logs.errors
+                .is_empty()
+                .then_some("No pods found. Check the namespace and select Find pods.")
         };
         let workspace = cx.entity().downgrade();
-        div()
+        broadcast::plain_rows::track(div(), broadcast::plain_rows::Part::LiveLogsPanel, cx)
             .flex()
             .flex_col()
             .flex_1()
             .min_h_0()
             .min_w_0()
-            .p_1()
-            .gap_1()
+            .p(ui::space::XS)
+            .gap(ui::space::XS)
             .child(
-                div()
+                picker_smoke::track_toolbar(div(), cx)
                     .flex()
                     .flex_wrap()
-                    .gap_1()
+                    .gap(ui::space::XS)
                     .items_center()
                     .child(
-                        div().w(px(175.)).child(
-                            Input::new(&logs.namespace)
-                                .small()
-                                .aria_label("Pod namespace"),
-                        ),
+                        div()
+                            .w(px(175.))
+                            .child(ui::input(&logs.namespace).aria_label("Pod namespace")),
                     )
                     .child(
-                        Button::new("reload-log-pods")
-                            .small()
+                        ui::button("reload-log-pods")
                             .label(if logs.load.is_some() {
                                 "Loading pods"
                             } else {
@@ -341,44 +359,59 @@ impl Workspace {
                             .on_click(cx.listener(|view, _, _, cx| view.load_log_pods(cx))),
                     )
                     .child(
-                        div().flex_1().min_w(px(180.)).child(
-                            Input::new(&logs.filter)
-                                .small()
-                                .aria_label("Filter pods by context, pod, or container"),
+                        div().flex_1().min_w(picker_min).max_w(px(460.)).child(
+                            ui::button("log-pod-menu")
+                                .min_w(picker_min)
+                                .w_full()
+                                .outline()
+                                .icon(Icon::new(IconName::ChevronDown))
+                                .label(pods_label)
+                                .accessibility_label("Choose a container to follow")
+                                .disabled(menu_items.is_empty())
+                                .dropdown_menu(move |mut menu, window, cx| {
+                                    for (pod, label, disabled) in &menu_items {
+                                        let (pod, workspace) = (pod.clone(), workspace.clone());
+                                        menu = menu.item(
+                                            dropdown_smoke::menu_item(label, cx)
+                                                .disabled(*disabled)
+                                                .on_click(move |_, window, cx| {
+                                                    let _ = workspace.update(cx, |view, cx| {
+                                                        view.start_pod_log(pod.clone(), window, cx)
+                                                    });
+                                                }),
+                                        );
+                                    }
+                                    if more_pods {
+                                        menu = menu.item(
+                                            PopupMenuItem::new(
+                                                "Filter results to see more containers.",
+                                            )
+                                            .disabled(true),
+                                        );
+                                    }
+                                    let viewport = window.viewport_size();
+                                    let width =
+                                        (viewport.width - ui::space::XL).clamp(px(0.), px(760.));
+                                    menu.min_w(width)
+                                        .max_w(width)
+                                        .max_h((viewport.height * 0.65).min(px(560.)))
+                                        .scrollable(true)
+                                }),
                         ),
                     )
+                    .when(show_filter, |bar| {
+                        bar.child(
+                            div().w(px(224.)).min_w_0().child(
+                                ui::search(
+                                    &logs.filter,
+                                    "Filter by context, namespace, pod, or container",
+                                )
+                                .cleanable(true),
+                            ),
+                        )
+                    })
                     .child(
-                        Button::new("log-pod-menu")
-                            .small()
-                            .icon(Icon::new(IconName::ChevronDown))
-                            .label(pods_label)
-                            .accessibility_label("Choose a container to follow")
-                            .disabled(menu_items.is_empty())
-                            .dropdown_menu(move |mut menu, _, _| {
-                                for (pod, label, disabled) in &menu_items {
-                                    let (pod, workspace) = (pod.clone(), workspace.clone());
-                                    menu = menu.item(
-                                        PopupMenuItem::new(label.clone())
-                                            .disabled(*disabled)
-                                            .on_click(move |_, window, cx| {
-                                                let _ = workspace.update(cx, |view, cx| {
-                                                    view.start_pod_log(pod.clone(), window, cx)
-                                                });
-                                            }),
-                                    );
-                                }
-                                if more_pods {
-                                    menu = menu.item(
-                                        PopupMenuItem::new("Filter to find more pods.")
-                                            .disabled(true),
-                                    );
-                                }
-                                menu.min_w(px(520.)).max_h(px(420.)).scrollable(true)
-                            }),
-                    )
-                    .child(
-                        Button::new("close-live-pod-logs")
-                            .small()
+                        ui::button("close-live-pod-logs")
                             .ghost()
                             .label("Close logs")
                             .on_click(
@@ -388,9 +421,10 @@ impl Workspace {
                             ),
                     ),
             )
+            .children(hint.map(|message| ui::empty_state(cx).child(message)))
             .children(logs.errors.iter().take(3).map(|error| {
                 div()
-                    .text_xs()
+                    .caption_text()
                     .text_color(cx.theme().danger)
                     .child(error.clone())
             }))
@@ -401,12 +435,7 @@ impl Workspace {
                     .flex_1()
                     .min_h_0()
                     .overflow_hidden()
-                    .gap_4()
-                    .when(logs.streams.is_empty(), |row| {
-                        row.child(div().text_sm().child(
-                            "Choose a container from the Pods menu to follow its log stream.",
-                        ))
-                    })
+                    .gap(ui::density(cx).section_gap())
                     .children(logs.streams.iter().map(|stream| {
                         let id = stream.id;
                         div()
@@ -415,13 +444,12 @@ impl Workspace {
                             .flex_1()
                             .min_w(px(305.))
                             .min_h_0()
-                            .gap_1()
+                            .gap(ui::space::XS)
                             .child(
                                 div()
-                                    .px_1()
+                                    .px(ui::space::XS)
                                     .truncate()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .section_heading(cx)
                                     .child(stream.pod.label()),
                             )
                             .child(
@@ -429,11 +457,11 @@ impl Workspace {
                                     .flex()
                                     .items_center()
                                     .justify_between()
-                                    .px_1()
-                                    .child(div().text_xs().child(stream.status.clone()))
+                                    .px(ui::space::XS)
+                                    .child(div().caption_text().child(stream.status.clone()))
                                     .when(stream.stop.is_some(), |bar| {
                                         bar.child(
-                                            Button::new(("stop-pod-log", id))
+                                            ui::button(("stop-pod-log", id))
                                                 .xsmall()
                                                 .ghost()
                                                 .label("Stop")
@@ -460,7 +488,7 @@ impl Workspace {
                                     })
                                     .when(stream.stop.is_none(), |bar| {
                                         bar.child(
-                                            Button::new(("remove-pod-log", id))
+                                            ui::button(("remove-pod-log", id))
                                                 .xsmall()
                                                 .ghost()
                                                 .label("Remove")
@@ -485,8 +513,8 @@ impl Workspace {
                                         .appearance(false)
                                         .aria_label(format!("Logs for {}", stream.pod.label()))
                                         .h_full()
-                                        .font_family("Cascadia Mono")
-                                        .text_xs(),
+                                        .font_family(ui::tokens::CODE_FONT)
+                                        .caption_text(),
                                 ),
                             )
                     }))

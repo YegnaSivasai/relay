@@ -1,4 +1,5 @@
 use crate::terminal_core::ssh::{CommandOutput, SshConnection};
+use crate::ui::RelayStyle as _;
 use crate::*;
 
 #[path = "../../../tests/smoke/plain_rows.rs"]
@@ -119,13 +120,16 @@ impl Workspace {
 
     fn submit_broadcast(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(panel) = &self.broadcast else { return };
-        let command = panel.command.read(cx).value().to_string();
+        let command = panel.command.read(cx).value();
+        if panel.task.is_some() || !valid_command(&command) {
+            return;
+        }
         let targets: Vec<_> = self
             .ssh_targets(cx)
             .into_iter()
             .filter(|t| panel.selected.contains(&t.id))
             .collect();
-        if panel.task.is_some() || !valid_command(&command) || targets.len() > TARGET_LIMIT {
+        if targets.len() > TARGET_LIMIT {
             return;
         }
         let panel = self.broadcast.as_mut().expect("Broadcast panel exists");
@@ -145,18 +149,10 @@ impl Workspace {
         }
         panel.notice = None;
         panel.run += 1;
-        panel.rows = targets
-            .iter()
-            .map(|target| Row {
-                label: target.label.clone(),
-                result: None,
-            })
-            .collect();
-        let (queue, jobs) = async_channel::unbounded();
-        for (index, target) in targets.into_iter().enumerate() {
-            let _ = queue.try_send((index, target.ssh));
-        }
-        queue.close();
+        let jobs = prepare_rows(
+            &mut panel.rows,
+            targets.into_iter().map(|target| (target.label, target.ssh)),
+        );
         let (sender, results) = async_channel::unbounded();
         let workers: Vec<_> = (0..PARALLEL_RUNS.min(panel.rows.len()))
             .map(|_| {
@@ -227,7 +223,12 @@ impl Workspace {
             .count();
         let running = panel.task.is_some();
         let muted = cx.theme().muted_foreground;
-        let mut outputs = div().flex().gap_4().flex_1().min_h_0().overflow_hidden();
+        let mut outputs = div()
+            .flex()
+            .gap(ui::density(cx).section_gap())
+            .flex_1()
+            .min_h_0()
+            .overflow_hidden();
         for (index, row) in panel.rows.iter().enumerate() {
             let (status, text) = row
                 .result
@@ -236,23 +237,23 @@ impl Workspace {
             let header = div()
                 .flex()
                 .items_center()
-                .gap_2()
+                .gap(ui::space::SM)
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .truncate()
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .section_heading(cx)
                         .child(row.label.clone()),
                 )
-                .child(div().text_xs().text_color(muted).child(status));
+                .child(div().caption_text().text_color(muted).child(status));
             let mut column = div()
                 .flex()
                 .flex_col()
                 .flex_1()
                 .min_w(px(300.))
                 .min_h_0()
-                .gap_2()
+                .gap(ui::space::SM)
                 .child(plain_rows::track(
                     header,
                     plain_rows::Part::BroadcastHeader(index),
@@ -275,7 +276,7 @@ impl Workspace {
                             .readonly(true)
                             .appearance(false)
                             .h_full()
-                            .font_family("Cascadia Mono"),
+                            .font_family(ui::tokens::CODE_FONT),
                     ),
                 );
             }
@@ -285,37 +286,18 @@ impl Workspace {
                 cx,
             ));
         }
-        div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .min_w_0()
-            .p_4()
-            .gap_4()
+        ui::page(cx)
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .flex_wrap()
-                    .gap_2()
+                ui::toolbar(cx)
+                    .child(div().flex_1().page_heading(cx).child("SSH broadcast"))
                     .child(
-                        div()
-                            .flex_1()
-                            .text_lg()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("SSH broadcast"),
-                    )
-                    .child(
-                        Button::new("refresh-broadcast-targets")
-                            .small()
+                        ui::button("refresh-broadcast-targets")
                             .ghost()
                             .label("Refresh sessions")
                             .on_click(cx.listener(|_, _, _, cx| cx.notify())),
                     )
                     .child(
-                        Button::new("close-broadcast")
-                            .small()
+                        ui::button("close-broadcast")
                             .ghost()
                             .label("Back to terminal")
                             .on_click(cx.listener(|workspace, _, window, cx| {
@@ -323,62 +305,65 @@ impl Workspace {
                             })),
                     ),
             )
-            .child(
-                div()
-                    .id("broadcast-targets")
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .max_h(px(108.))
-                    .overflow_y_scroll()
-                    .when(targets.is_empty(), |list| {
-                        list.child(
-                            div()
-                                .text_sm()
-                                .text_color(muted)
-                                .child("Open an SSH session to add a target."),
-                        )
-                    })
-                    .children(targets.into_iter().enumerate().map(|(index, target)| {
-                        let checked = panel.selected.contains(&target.id);
-                        Checkbox::new(("broadcast-target", index))
-                            .small()
-                            .label(target.label)
-                            .checked(checked)
-                            .disabled(running || (!checked && selected >= TARGET_LIMIT))
-                            .on_click(cx.listener(move |workspace, checked, _, cx| {
-                                if let Some(panel) = &mut workspace.broadcast {
-                                    if *checked {
-                                        panel.selected.insert(target.id);
-                                    } else {
-                                        panel.selected.remove(&target.id);
+            .child(ui::preference_heading("Broadcast", cx))
+            .child(ui::setting_row(
+                cx,
+                "SSH sessions",
+                "Choose the sessions that will receive the same command.",
+                ui::workspace_controls(cx).child(
+                    div()
+                        .id("broadcast-targets")
+                        .w_full()
+                        .justify_end()
+                        .flex()
+                        .flex_wrap()
+                        .gap(ui::space::SM)
+                        .max_h(px(108.))
+                        .overflow_y_scroll()
+                        .when(targets.is_empty(), |list| {
+                            list.child(
+                                ui::empty_state(cx).child("Open an SSH session to add a target."),
+                            )
+                        })
+                        .children(targets.into_iter().enumerate().map(|(index, target)| {
+                            let checked = panel.selected.contains(&target.id);
+                            ui::checkbox(("broadcast-target", index))
+                                .small()
+                                .label(target.label)
+                                .checked(checked)
+                                .disabled(running || (!checked && selected >= TARGET_LIMIT))
+                                .on_click(cx.listener(move |workspace, checked, _, cx| {
+                                    if let Some(panel) = &mut workspace.broadcast {
+                                        if *checked {
+                                            panel.selected.insert(target.id);
+                                        } else {
+                                            panel.selected.remove(&target.id);
+                                        }
+                                        cx.notify();
                                     }
-                                    cx.notify();
-                                }
-                            }))
-                    })),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
+                                }))
+                        })),
+                ),
+            ))
+            .child(ui::setting_row(
+                cx,
+                "Command",
+                "Press Enter to run on every selected session.",
+                ui::workspace_controls(cx)
                     .child(
                         div()
                             .flex_1()
-                            .min_w_0()
-                            .child(Input::new(&panel.command).aria_label("SSH broadcast command")),
+                            .min_w(px(180.))
+                            .max_w_full()
+                            .child(ui::input(&panel.command).aria_label("SSH broadcast command")),
                     )
-                    .child(div().text_sm().child(format!(
-                        "{selected}/{TARGET_LIMIT} selected - {}",
-                        if running { "Running" } else { "Enter to run" }
+                    .child(ui::helper(cx).child(format!(
+                        "{selected}/{TARGET_LIMIT} selected{}",
+                        if running { " · Running" } else { "" }
                     ))),
-            )
-            .children(
-                panel
-                    .notice
-                    .map(|notice| div().text_sm().text_color(cx.theme().danger).child(notice)),
-            )
+            ))
+            .child(ui::preference_heading("Session output", cx))
+            .children(panel.notice.map(|notice| ui::error_text(cx).child(notice)))
             .child(
                 plain_rows::track(outputs, plain_rows::Part::BroadcastColumns, cx)
                     .id("broadcast-outputs")
@@ -386,6 +371,25 @@ impl Workspace {
             )
             .into_any_element()
     }
+}
+
+fn prepare_rows<T>(
+    rows: &mut Vec<Row>,
+    targets: impl ExactSizeIterator<Item = (String, T)>,
+) -> async_channel::Receiver<(usize, T)> {
+    let (queue, jobs) = async_channel::unbounded();
+    rows.clear();
+    rows.reserve(targets.len());
+    for (label, session) in targets {
+        let index = rows.len();
+        rows.push(Row {
+            label,
+            result: None,
+        });
+        let _ = queue.try_send((index, session));
+    }
+    queue.close();
+    jobs
 }
 
 fn valid_command(text: &str) -> bool {
@@ -424,3 +428,7 @@ fn format_result(result: anyhow::Result<CommandOutput>) -> (SharedString, Shared
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/ssh_broadcast.rs"]
+mod tests;

@@ -6,8 +6,8 @@ use super::{
     toolbox::{Tool, Toolbox},
 };
 use crate::broadcast::plain_rows::{self, Part};
+use crate::ui::RelayStyle as _;
 use crate::*;
-use gpui_component::switch::Switch;
 
 #[path = "../../../tests/smoke/settings.rs"]
 pub(crate) mod smoke;
@@ -77,6 +77,11 @@ pub(crate) struct SettingsTab {
 
 const OPTIONS: &[(Category, &str, &str)] = &[
     (Category::Appearance, "Theme", "color palette dark light"),
+    (
+        Category::Appearance,
+        "Compact mode",
+        "density spacing padding rows compact layout",
+    ),
     (
         Category::Appearance,
         "Reduce motion",
@@ -156,15 +161,22 @@ const OPTIONS: &[(Category, &str, &str)] = &[
 ];
 
 fn matching_options(query: &str) -> impl Iterator<Item = (Category, &'static str)> + '_ {
-    OPTIONS
-        .iter()
-        .filter_map(move |&(category, label, keywords)| {
-            let text = format!("{} {label} {keywords}", category.label()).to_lowercase();
-            query
-                .split_whitespace()
-                .all(|word| text.contains(word))
-                .then_some((category, label))
-        })
+    static INDEX: std::sync::LazyLock<Vec<(Category, &'static str, String)>> =
+        std::sync::LazyLock::new(|| {
+            OPTIONS
+                .iter()
+                .map(|&(category, label, keywords)| {
+                    let text = format!("{} {label} {keywords}", category.label()).to_lowercase();
+                    (category, label, text)
+                })
+                .collect()
+        });
+    INDEX.iter().filter_map(move |(category, label, text)| {
+        query
+            .split_whitespace()
+            .all(|word| text.contains(word))
+            .then_some((*category, *label))
+    })
 }
 
 impl SettingsTab {
@@ -182,10 +194,10 @@ impl SettingsTab {
         }
         let scroll = self.scroll.clone();
         let pending = self.pending_jump.clone();
-        row.rounded_md()
+        row.rounded(ui::tokens::CONTROL_RADIUS)
             .border_1()
             .border_color(cx.theme().ring)
-            .p_2()
+            .p(ui::space::SM)
             .on_children_prepainted(move |children, window, cx| {
                 if !pending.replace(false) {
                     return;
@@ -222,26 +234,29 @@ fn report(result: gpui_kit::Result<()>, window: &mut Window, cx: &mut App) {
     cx.refresh_windows();
 }
 
+fn preference(
+    tab: &Entity<SettingsTab>,
+    label: &'static str,
+    description: &'static str,
+    control: impl IntoElement,
+    cx: &App,
+) -> Div {
+    let row = ui::setting_row(cx, label, description, control);
+    tab.read(cx).option(label, row, cx)
+}
+
 fn toggle(
     label: &'static str,
     checked: bool,
     change: impl Fn(bool, &mut App) -> gpui_kit::Result<()> + 'static,
 ) -> impl IntoElement {
-    div()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap_3()
-        .child(label)
-        .child(
-            Switch::new(label)
-                .checked(checked)
-                .accessibility_label(label)
-                .on_change(move |enabled, window, cx| {
-                    let result = change(*enabled, cx);
-                    report(result, window, cx);
-                }),
-        )
+    ui::switch(label)
+        .checked(checked)
+        .accessibility_label(label)
+        .on_change(move |enabled, window, cx| {
+            let result = change(*enabled, cx);
+            report(result, window, cx);
+        })
 }
 
 fn choices<T: Clone + PartialEq + 'static>(
@@ -252,35 +267,25 @@ fn choices<T: Clone + PartialEq + 'static>(
     apply: impl Fn(T, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let apply = Rc::new(apply);
-    div()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .justify_between()
-        .gap_2()
-        .child(label)
-        .child(
-            Button::new(label)
-                .outline()
-                .label(title)
-                .accessibility_label(label)
-                .icon(Icon::new(IconName::ChevronDown))
-                .dropdown_menu(move |mut menu, _, _| {
-                    for (value, name) in &options {
-                        let current = *value == selected;
-                        let value = value.clone();
-                        let apply = apply.clone();
-                        menu =
-                            menu.item(PopupMenuItem::new(name.clone()).checked(current).on_click(
-                                move |_, window, cx| {
-                                    apply(value.clone(), window, cx);
-                                    cx.refresh_windows();
-                                },
-                            ));
-                    }
-                    menu.scrollable(true)
-                }),
-        )
+    ui::button(label)
+        .outline()
+        .label(title)
+        .accessibility_label(label)
+        .icon(Icon::new(IconName::ChevronDown))
+        .dropdown_menu(move |mut menu, _, _| {
+            for (value, name) in &options {
+                let current = *value == selected;
+                let value = value.clone();
+                let apply = apply.clone();
+                menu = menu.item(PopupMenuItem::new(name.clone()).checked(current).on_click(
+                    move |_, window, cx| {
+                        apply(value.clone(), window, cx);
+                        cx.refresh_windows();
+                    },
+                ));
+            }
+            menu.scrollable(true)
+        })
 }
 
 impl Workspace {
@@ -368,13 +373,11 @@ impl Workspace {
         let state = tab.read(cx);
         let category = state.category;
         let focus = state.focus.clone();
+        let jump = state.jump;
         let motion = state.motion.clone();
         let search = state.search.clone();
         let query = search.read(cx).value().trim().to_lowercase();
         let scroll = state.scroll.clone();
-        let option = |label: &'static str, element: AnyElement, cx: &App| {
-            tab.read(cx).option(label, element, cx)
-        };
         let viewport_width = window.viewport_size().width;
         let narrow = viewport_width < px(720.);
         let min_sidebar = px(preferences::SETTINGS_SIDEBAR_MIN);
@@ -386,18 +389,19 @@ impl Workspace {
         } else {
             viewport_width - navigation_width - connections::DIVIDER
         };
-        let search_box = || Input::new(&search).small().aria_label("Search settings");
+        let search_box = || ui::search(&search, "Search settings");
         let border = cx.theme().border;
         let nav = if narrow {
             let workspace = cx.entity().downgrade();
             let tab = tab.clone();
             div()
                 .id("settings-sidebar")
-                .px_4()
-                .py_2()
+                .px(ui::density(cx).page())
+                .py(ui::density(cx).control_gap())
                 .border_b_1()
                 .border_color(border)
                 .child(search_box())
+                .child(div().body_text(cx).child("Category"))
                 .child(choices(
                     "Category",
                     category,
@@ -422,14 +426,12 @@ impl Workspace {
                 .bg(cx.theme().secondary.opacity(0.30))
                 .flex()
                 .flex_col()
-                .gap_1()
-                .p_3()
-                .child(div().pb_3().child(search_box()))
+                .p(ui::density(cx).panel())
+                .child(div().pb(ui::density(cx).page()).child(search_box()))
                 .children(Category::ALL.into_iter().enumerate().map(|(index, item)| {
                     let tab = tab.clone();
-                    Button::new(("settings-category", index))
+                    ui::button(("settings-category", index))
                         .ghost()
-                        .small()
                         .w_full()
                         .accessibility_label(item.label())
                         .child(
@@ -437,12 +439,12 @@ impl Workspace {
                                 .w_full()
                                 .flex()
                                 .items_center()
-                                .gap_2()
+                                .gap(ui::space::SM)
                                 .text_left()
                                 .child(
                                     div()
                                         .w(px(2.))
-                                        .h(px(14.))
+                                        .h(ui::space::LG)
                                         .rounded_full()
                                         .when(item == category, |bar| bar.bg(cx.theme().ring)),
                                 )
@@ -458,13 +460,13 @@ impl Workspace {
             Category::Appearance => {
                 use appearance::TerminalTheme;
                 let theme = *cx.global::<TerminalTheme>();
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_4()
-                    .child(option(
+                ui::preference_stack()
+                    .child(ui::preference_heading("Interface", cx))
+                    .child(preference(
+                        tab,
                         "Theme",
-                        (choices(
+                        "Choose the colors used by Relay and the terminal.",
+                        choices(
                             "Theme",
                             theme,
                             theme.label(),
@@ -477,59 +479,74 @@ impl Workspace {
                                     .map(|()| appearance::apply_theme(theme, cx));
                                 report(result, window, cx);
                             },
-                        ))
-                        .into_any_element(),
+                        ),
                         cx,
                     ))
-                    .child(option(
+                    .child(preference(
+                        tab,
+                        "Compact mode",
+                        "Reduce spacing between rows while keeping the same text size.",
+                        toggle(
+                            "Compact mode",
+                            ui::density(cx) == ui::Density::Compact,
+                            |enabled, cx| {
+                                save_preference(preferences::COMPACT_MODE_PREFERENCE, &enabled)?;
+                                cx.set_global(ui::Density::from_compact(enabled));
+                                Ok(())
+                            },
+                        ),
+                        cx,
+                    ))
+                    .child(ui::preference_heading("Motion", cx).mt(ui::density(cx).section_gap()))
+                    .child(preference(
+                        tab,
                         "Reduce motion",
-                        (toggle("Reduce motion", cx.reduce_motion(), |enabled, cx| {
+                        "Limit animations and make transitions instant.",
+                        toggle("Reduce motion", cx.reduce_motion(), |enabled, cx| {
                             save_preference(preferences::MOTION_PREFERENCE, &enabled)?;
                             cx.set_reduce_motion(enabled);
                             Ok(())
-                        }))
-                        .into_any_element(),
+                        }),
                         cx,
                     ))
-                    .child(option(
-                        "Active tab animation",
-                        (div()
-                            .border_t_1()
-                            .border_color(border)
-                            .pt_4()
-                            .flex()
-                            .flex_col()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Active tab animation"),
-                            )
-                            .child(motion))
-                        .into_any_element(),
-                        cx,
-                    ))
+                    .child(
+                        ui::preference_heading("Active tab animation", cx)
+                            .mt(ui::density(cx).section_gap()),
+                    )
+                    .child(tab.read(cx).option("Active tab animation", motion, cx))
             }
             Category::Terminal => self.terminal_settings(tab, cx),
             Category::Connections => {
-                let highlighted = tab.read(cx).jump == Some("Saved connections");
-                let available = content_width - px(32.);
+                let highlighted = jump == Some("Saved connections");
+                let available = content_width - ui::density(cx).page() * 2.;
                 div()
                     .flex()
                     .flex_col()
                     .flex_1()
                     .min_h_0()
                     .when(highlighted, |panel| {
-                        panel.rounded_md().border_1().border_color(cx.theme().ring)
+                        panel
+                            .rounded(ui::tokens::CONTROL_RADIUS)
+                            .border_1()
+                            .border_color(cx.theme().ring)
                     })
-                    .child(self.connection_panel(
-                        if highlighted {
-                            available - px(2.)
-                        } else {
-                            available
-                        },
-                        cx,
-                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_h_0()
+                            .gap(ui::space::SM)
+                            .child(ui::preference_heading("Connection profiles", cx))
+                            .child(self.connection_panel(
+                                if highlighted {
+                                    available - px(2.)
+                                } else {
+                                    available
+                                },
+                                cx,
+                            )),
+                    )
             }
             Category::Broadcast
             | Category::SshTunnels
@@ -539,25 +556,26 @@ impl Workspace {
             }
             Category::CommandLibrary => div().child(tab.read(cx).command_library.clone()),
             Category::Tool(_) => div().child(tab.read(cx).toolbox.clone()),
-            Category::SessionLogs => div()
-                .flex()
-                .flex_col()
-                .gap_4()
-                .child(option(
+            Category::SessionLogs => ui::preference_stack()
+                .child(ui::preference_heading("Recording", cx))
+                .child(preference(
+                    tab,
                     "Record new sessions",
-                    (toggle(
+                    "Save a log when a new terminal session starts.",
+                    toggle(
                         "Record new sessions",
                         session_log::enabled().unwrap_or(false),
                         |enabled, _| session_log::set_enabled(enabled),
-                    ))
-                    .into_any_element(),
+                    ),
                     cx,
                 ))
-                .child(option(
+                .child(preference(
+                    tab,
                     "Open session logs",
-                    (Button::new("settings-session-logs")
+                    "Browse recorded sessions in File Explorer.",
+                    ui::button("settings-session-logs")
                         .outline()
-                        .label("Open session logs")
+                        .label("Open folder")
                         .on_click(|_, window, cx| {
                             let result = session_log::directory().and_then(|path| {
                                 std::fs::create_dir_all(&path)?;
@@ -567,23 +585,25 @@ impl Workspace {
                                 Ok(())
                             });
                             report(result.map_err(Into::into), window, cx);
-                        }))
-                    .into_any_element(),
+                        }),
                     cx,
                 )),
             Category::Windows => {
-                let panel = div();
+                let panel = ui::preference_stack();
                 #[cfg(windows)]
-                let panel = panel.child(option(
-                    "Open with Relay in File Explorer",
-                    toggle(
+                let panel = panel
+                    .child(ui::preference_heading("File Explorer", cx))
+                    .child(preference(
+                        tab,
                         "Open with Relay in File Explorer",
-                        super::explorer::enabled().unwrap_or(false),
-                        |enabled, _| Ok(super::explorer::set_enabled(enabled)?),
-                    )
-                    .into_any_element(),
-                    cx,
-                ));
+                        "Add Open with Relay to the folder context menu.",
+                        toggle(
+                            "Open with Relay in File Explorer",
+                            super::explorer::enabled().unwrap_or(false),
+                            |enabled, _| Ok(super::explorer::set_enabled(enabled)?),
+                        ),
+                        cx,
+                    ));
                 panel
             }
         };
@@ -591,7 +611,7 @@ impl Workspace {
             Category::Appearance | Category::Terminal | Category::SessionLogs => {
                 plain_rows::track(panel, Part::SettingsStack(category.label()), cx)
             }
-            Category::Connections if tab.read(cx).jump.is_none() => {
+            Category::Connections if jump.is_none() => {
                 plain_rows::track(panel, Part::SettingsOption("Saved connections"), cx)
             }
             _ => panel,
@@ -621,17 +641,17 @@ impl Workspace {
                         .id("settings-search-results")
                         .flex()
                         .flex_col()
-                        .gap_1()
+                        .gap(ui::space::XS)
                         .flex_1()
                         .min_h_0()
                         .overflow_y_scroll()
-                        .p_4()
+                        .p(ui::density(cx).page())
                         .when(results.is_empty(), |list| {
-                            list.child("No matching settings")
+                            list.child(ui::empty_state(cx).child("No matching settings"))
                         })
                         .children(results.into_iter().map(|(category, label)| {
                             let tab = tab.clone();
-                            Button::new(label)
+                            ui::button(label)
                                 .ghost()
                                 .w_full()
                                 .label(if category.label() == label {
@@ -665,18 +685,13 @@ impl Workspace {
                         .child(
                             div()
                                 .w_full()
-                                .p_4()
+                                .p(ui::density(cx).page())
                                 .flex()
                                 .flex_col()
-                                .gap_4()
+                                .gap(ui::density(cx).section_gap())
                                 .when(connections, |content| content.flex_1().min_h_0())
-                                .when(!connections, |content| content.max_w(px(680.)).flex_none())
-                                .child(
-                                    div()
-                                        .text_lg()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child(category.label()),
-                                )
+                                .when(!connections, |content| content.flex_none())
+                                .child(div().page_heading(cx).child(category.label()))
                                 .child(panel)
                                 .map(|page| {
                                     plain_rows::track(
@@ -692,9 +707,6 @@ impl Workspace {
     }
 
     fn terminal_settings(&self, tab: &Entity<SettingsTab>, cx: &mut Context<Self>) -> Div {
-        let option = |label: &'static str, element: AnyElement, cx: &App| {
-            tab.read(cx).option(label, element, cx)
-        };
         use terminal_font::{TerminalFont, TerminalLayout, TerminalTypography};
         let typography = TerminalTypography::current(cx);
         let layout = typography.layout;
@@ -704,16 +716,16 @@ impl Workspace {
         profiles.extend(
             self.launcher_profiles()
                 .into_iter()
-                .map(|(_, profile)| (Some(profile.id), profile.name.into())),
+                .map(|(_, profile)| (Some(profile.id.clone()), profile.name.clone().into())),
         );
         let workspace = cx.entity().downgrade();
-        div()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .child(option(
+        ui::preference_stack()
+            .child(ui::preference_heading("Text", cx))
+            .child(preference(
+                tab,
                 "Font",
-                (choices(
+                "Choose the typeface for terminal text.",
+                choices(
                     "Font",
                     typography.choice,
                     typography.choice.family(),
@@ -734,13 +746,14 @@ impl Workspace {
                         });
                         report(result, window, cx);
                     },
-                ))
-                .into_any_element(),
+                ),
                 cx,
             ))
-            .child(option(
+            .child(preference(
+                tab,
                 "Font size",
-                (choices(
+                "Set the size of terminal text in pixels.",
+                choices(
                     "Font size",
                     typography.font_size,
                     format!("{} px", typography.font_size),
@@ -748,13 +761,15 @@ impl Workspace {
                         .map(|size| (size, format!("{size} px").into()))
                         .collect(),
                     |size, _, cx| terminal_font::set_font_size(size, cx),
-                ))
-                .into_any_element(),
+                ),
                 cx,
             ))
-            .child(option(
+            .child(ui::preference_heading("Layout", cx).mt(ui::density(cx).section_gap()))
+            .child(preference(
+                tab,
                 "Line spacing",
-                (choices(
+                "Add space between lines in the terminal.",
+                choices(
                     "Line spacing",
                     layout.line_spacing,
                     format!("{} px", layout.line_spacing),
@@ -768,13 +783,14 @@ impl Workspace {
                         }
                         .apply(cx)
                     },
-                ))
-                .into_any_element(),
+                ),
                 cx,
             ))
-            .child(option(
+            .child(preference(
+                tab,
                 "Padding",
-                (choices(
+                "Set the space between terminal text and the pane edges.",
+                choices(
                     "Padding",
                     layout.padding,
                     format!("{} px", layout.padding),
@@ -788,13 +804,15 @@ impl Workspace {
                         }
                         .apply(cx)
                     },
-                ))
-                .into_any_element(),
+                ),
                 cx,
             ))
-            .child(option(
+            .child(ui::preference_heading("Startup", cx).mt(ui::density(cx).section_gap()))
+            .child(preference(
+                tab,
                 "Default profile",
-                (choices(
+                "Choose the profile Relay opens at startup.",
+                choices(
                     "Default profile",
                     startup,
                     title,
@@ -803,8 +821,7 @@ impl Workspace {
                         let _ = workspace
                             .update(cx, |view, cx| view.set_startup_profile(id, window, cx));
                     },
-                ))
-                .into_any_element(),
+                ),
                 cx,
             ))
     }

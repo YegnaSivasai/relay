@@ -1,3 +1,4 @@
+use crate::ui::RelayStyle as _;
 use crate::*;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -129,7 +130,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.kubernetes_explorer_open = !self.kubernetes_explorer_open;
+        // Live logs can cover an already-open explorer. Reveal it on the first click.
+        self.kubernetes_explorer_open =
+            self.kube_logs.take().is_some() || !self.kubernetes_explorer_open;
         if self.kubernetes_explorer_open && self.kubernetes_explorer.is_none() {
             self.kubernetes_explorer = Some(Explorer {
                 resource: Resource::default(),
@@ -186,8 +189,7 @@ impl Workspace {
             .filter(|_| self.kubernetes_explorer_open)?;
         let active = explorer.resource;
         let workspace = cx.entity().downgrade();
-        let picker = Button::new("explorer-resource")
-            .small()
+        let picker = ui::button("explorer-resource")
             .label(active.key())
             .dropdown_menu(move |menu, _, _| {
                 Resource::ALL.into_iter().fold(menu, |menu, resource| {
@@ -208,8 +210,7 @@ impl Workspace {
                 })
             });
         let button = |label, action| {
-            Button::new(label)
-                .small()
+            ui::button(label)
                 .ghost()
                 .label(label)
                 .disabled(!can_run)
@@ -218,40 +219,34 @@ impl Workspace {
                 )
         };
         Some(
-            div()
+            broadcast::plain_rows::track(div(), broadcast::plain_rows::Part::ResourcePanel, cx)
                 .flex_none()
-                .px_4()
-                .py_1()
+                .px(ui::density(cx).page())
+                .py(ui::density(cx).control_gap())
                 .child(
                     div()
                         .flex()
                         .flex_wrap()
                         .items_center()
-                        .gap_1()
+                        .gap(ui::space::XS)
                         .child(picker)
                         .when(active.namespaced(), |bar| {
-                            bar.child(
-                                div().w(px(130.)).child(
-                                    Input::new(&explorer.namespace)
-                                        .small()
-                                        .aria_label("Resource namespace"),
-                                ),
-                            )
+                            bar.child(div().w(px(130.)).child(
+                                ui::input(&explorer.namespace).aria_label("Resource namespace"),
+                            ))
                         })
                         .child(button("List", Action::List))
                         .child(
-                            div().w(px(150.)).child(
-                                Input::new(&explorer.name)
-                                    .small()
-                                    .aria_label("Resource name"),
-                            ),
+                            div()
+                                .w(px(150.))
+                                .child(ui::input(&explorer.name).aria_label("Resource name")),
                         )
                         .child(button("Describe", Action::Describe))
                         .child(button("YAML", Action::Yaml)),
                 )
                 .children(explorer.error.as_ref().map(|error| {
                     div()
-                        .text_xs()
+                        .caption_text()
                         .text_color(cx.theme().danger)
                         .child(error.clone())
                 })),

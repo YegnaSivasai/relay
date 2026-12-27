@@ -7,6 +7,57 @@ use crate::app::workspace_key_bindings;
 use gpui_kit::{Axis, KeyContext, Keymap, Keystroke};
 
 #[test]
+fn startup_resolver_preserves_profile_priority_and_fallbacks() {
+    let mut profiles = crate::Profiles::default();
+    let default_id = profiles.default_profile().id.clone();
+    let mut first = profiles.default_profile().clone();
+    first.id = "shared-id".into();
+    first.name = "First profile".into();
+    let mut duplicate = first.clone();
+    duplicate.name = "Later profile".into();
+    profiles.profiles.extend([first, duplicate]);
+
+    let resolve = crate::app::startup_resolver(profiles, "kubectl.exe".into(), None);
+    assert_eq!(resolve(None).id, default_id);
+    assert_eq!(resolve(Some("shared-id")).name, "First profile");
+    assert_eq!(resolve(Some("missing-profile")).id, default_id);
+    assert_eq!(resolve(Some(&default_id)).id, default_id);
+    assert_eq!(resolve(Some("shared-id")).name, "First profile");
+}
+
+#[test]
+fn startup_resolver_restores_kubernetes_profiles_without_a_cluster() {
+    let config = Some("fixture-config".to_owned());
+    let expected = crate::kubernetes::profile("fixture", "kubectl.exe", config.as_deref());
+    let resolve =
+        crate::app::startup_resolver(crate::Profiles::default(), "kubectl.exe".into(), config);
+    let restored = resolve(Some(&expected.id));
+    assert_eq!(restored.id, expected.id);
+    assert_eq!(restored.env, expected.env);
+}
+
+#[test]
+fn settings_save_flushes_large_values_and_preserves_previous_file_on_error() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.json");
+    let values = vec!["界".repeat(10_000), "last value".to_owned()];
+    write_json(&path, &values).unwrap();
+    assert_eq!(read_json::<Vec<String>>(&path).unwrap(), values);
+
+    // JSON cannot encode a tuple as an object key. Fail after writing multiple buffers.
+    let invalid = std::collections::BTreeMap::from([((1, 2), true)]);
+    assert!(write_json(&path, &(&values, invalid)).is_err());
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        serde_json::to_vec_pretty(&values).unwrap()
+    );
+    assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+
+    write_json(&path, &false).unwrap();
+    assert_eq!(read_json::<Option<bool>>(&path).unwrap(), Some(false));
+}
+
+#[test]
 fn settings_sidebar_width_restores_last_saved_value() {
     use crate::preferences::{
         SETTINGS_SIDEBAR_PREFERENCE, load_settings_sidebar_width, save_settings_sidebar_width,
@@ -167,6 +218,39 @@ fn pane(profile: &str) -> PanelState {
 }
 
 #[test]
+fn workspace_restore_moves_nested_panels_without_copying_their_children() {
+    let split = PanelState {
+        panel_name: "StackPanel".into(),
+        children: vec![pane("first"), pane("second")],
+        info: PanelInfo::stack(Vec::new(), Axis::Horizontal),
+    };
+    // The nested allocation should survive migration even when the outer tab is rebuilt.
+    let original_children = split.children.as_ptr();
+    let dock = DockAreaState {
+        version: Some(1),
+        center: PanelState {
+            panel_name: "TabPanel".into(),
+            children: vec![split, pane("last")],
+            info: PanelInfo::tabs(1),
+        },
+        ..Default::default()
+    };
+    let restored = legacy_workspace(dock, "fallback");
+    assert_eq!(restored.active, 1);
+    assert_eq!(restored.tabs.len(), 2);
+    assert_eq!(restored.tabs[0].profile, "first");
+    let center = &restored.tabs[0].dock.as_ref().unwrap().center;
+    assert_eq!(center.children.len(), 1);
+    let children = &center.children[0].children;
+    assert_eq!(children.as_ptr(), original_children);
+    assert_eq!(children, &[pane("first"), pane("second")]);
+    assert_eq!(
+        restored.tabs[1].dock.as_ref().unwrap().center.children,
+        [pane("last")]
+    );
+}
+
+#[test]
 fn legacy_top_level_tabs_keep_their_profiles_and_active_index() -> gpui_kit::Result<()> {
     let first = pane("first");
     let second = pane("second");
@@ -273,5 +357,32 @@ ec2 = "Work"
         .map(|(_, profile)| profile.id.as_str())
         .collect();
     assert_eq!(ids, ["ssh", "ec2"]);
+    Ok(())
+}
+
+#[test]
+fn connections_grouping_preserves_folder_order_and_first_duplicate_label() -> gpui_kit::Result<()> {
+    let saved: SavedLogins = toml::from_str(
+        r#"
+folders = ["Zulu", "Alpha", "Zulu"]
+profiles = []
+[folder_by_login]
+first = "Zulu"
+second = "Zulu"
+"#,
+    )?;
+    let mut first = crate::Profiles::default().default_profile().clone();
+    first.id = "first".into();
+    let mut second = first.clone();
+    second.id = "second".into();
+    let groups = grouped_profiles([(true, &second), (true, &first)], &saved, true);
+    assert_eq!(groups.len(), 3);
+    assert_eq!(groups[0].0, "Zulu");
+    assert_eq!(groups[1].0, "Alpha");
+    assert_eq!(groups[2].0, "Zulu");
+    assert!(groups[1].1.is_empty() && groups[2].1.is_empty());
+    assert_eq!(groups[0].1.len(), 2);
+    assert!(std::ptr::eq(groups[0].1[0].1, &second));
+    assert!(std::ptr::eq(groups[0].1[1].1, &first));
     Ok(())
 }

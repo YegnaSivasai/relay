@@ -12,8 +12,7 @@ impl Workspace {
         let muted = cx.theme().muted_foreground;
         let workspace = cx.entity().downgrade();
         let custom_presets = self.kubernetes_custom_presets.clone();
-        let presets = Button::new("kube-presets")
-            .small()
+        let presets = ui::button("kube-presets")
             .outline()
             .label("Presets")
             .dropdown_menu(move |mut menu, window, cx| {
@@ -50,30 +49,27 @@ impl Workspace {
                 }
                 menu
             });
-        let toolbar = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
-            .px_4()
-            .py_2()
+        let logs_active = self.kube_logs.is_some();
+        let resources_active = self.kubernetes_explorer_open && !logs_active;
+        workspace_smoke::record_kubernetes_highlights(resources_active, logs_active, cx);
+        let toolbar = ui::toolbar(cx)
+            .px(ui::density(cx).page())
+            .py(ui::density(cx).control_gap())
             .child(presets)
             .child(
-                Button::new("kube-explorer")
-                    .small()
+                ui::button("kube-explorer")
                     .ghost()
                     .label("Resources")
-                    .when(self.kubernetes_explorer_open, |button| button.primary())
+                    .when(resources_active, |button| button.primary())
                     .on_click(cx.listener(|workspace, _, window, cx| {
                         workspace.toggle_kubernetes_explorer(window, cx)
                     })),
             )
             .child(
-                Button::new("kube-live-logs")
-                    .small()
+                ui::button("kube-live-logs")
                     .ghost()
                     .label("Live logs")
-                    .when(self.kube_logs.is_some(), |button| button.primary())
+                    .when(logs_active, |button| button.primary())
                     .on_click(cx.listener(|view, _, window, cx| view.toggle_live_logs(window, cx))),
             )
             .children(self.kubernetes_input.as_ref().map(|input| {
@@ -81,8 +77,7 @@ impl Workspace {
                 let suggestion = self.kubernetes_suggestion.clone();
                 let command_input = input.clone();
                 let field = div().flex_1().min_w_0().relative().child(
-                    Input::new(input)
-                        .small()
+                    ui::input(input)
                         .bordered(!invalid)
                         .prefix(div().text_color(muted).child("kubectl"))
                         .aria_label(if invalid {
@@ -95,7 +90,7 @@ impl Workspace {
                     field
                         .border_1()
                         .border_color(cx.theme().danger)
-                        .rounded_md()
+                        .rounded(ui::tokens::CONTROL_RADIUS)
                         .with_animation(
                             "invalid-kubectl-command",
                             Animation::new(Duration::from_millis(280)),
@@ -113,12 +108,12 @@ impl Workspace {
                     .items_center()
                     .flex_1()
                     .min_w(px(180.))
-                    .gap_1()
+                    .gap(ui::space::XS)
                     .child(field)
                     .flex_wrap()
                     .children(suggestion.map(|suggestion| {
                         div().w_full().child(
-                            Button::new("apply-kubernetes-command-suggestion")
+                            ui::button("apply-kubernetes-command-suggestion")
                                 .xsmall()
                                 .ghost()
                                 .label(format!("Did you mean {suggestion}? Press Tab to accept"))

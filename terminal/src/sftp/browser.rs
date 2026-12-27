@@ -1,9 +1,11 @@
 use crate::sftp_menu::{self, SftpMenuContext};
 use crate::terminal_core::ssh::{SftpDirectory, SshConnection, TransferProgress};
+use crate::ui::RelayStyle as _;
+use crate::ui::{self, matches_filter as name_matches_filter};
 use gpui_kit::component::{
     ActiveTheme, Disableable, Icon, Selectable, Sizable,
     button::{Button, ButtonVariants},
-    input::{Input, InputEvent, InputState},
+    input::{InputEvent, InputState},
     menu::{ContextMenuExt, PopupMenuItem},
 };
 use gpui_kit::{prelude::*, *};
@@ -14,7 +16,7 @@ use std::{
 };
 
 fn icon_button(id: impl Into<ElementId>, asset: &'static str, label: &'static str) -> Button {
-    Button::new(id)
+    ui::button(id)
         .ghost()
         .xsmall()
         .flex_none()
@@ -739,17 +741,6 @@ fn upload_paths(
     })
 }
 
-fn name_matches_filter(name: &str, lowercase_query: &str, folded: &mut String) -> bool {
-    if name.is_ascii() {
-        folded.clear();
-        folded.push_str(name);
-        folded.make_ascii_lowercase();
-        folded.contains(lowercase_query)
-    } else {
-        name.to_lowercase().contains(lowercase_query)
-    }
-}
-
 fn permission_label(mode: u32) -> String {
     let mut label = String::with_capacity(9);
     for (shift, special, marker) in [(6, 0o4000, 's'), (3, 0o2000, 's'), (0, 0o1000, 't')] {
@@ -770,6 +761,21 @@ fn permission_label(mode: u32) -> String {
 #[path = "../../../tests/unit/sftp_browser.rs"]
 mod tests;
 
+// Keep one snapshot for all actions, even if the listing refreshes before a click.
+fn row_context(
+    directory: &str,
+    entry: &crate::terminal_core::ssh::SftpEntry,
+) -> Option<Arc<SftpMenuContext>> {
+    let path = entry.path.as_ref()?;
+    Some(Arc::new(SftpMenuContext {
+        directory: directory.to_owned(),
+        path: path.clone(),
+        name: entry.name.clone(),
+        is_directory: entry.directory,
+        is_symlink: entry.symlink,
+    }))
+}
+
 impl SftpBrowser {
     #[inline(never)]
     fn entry_row(
@@ -779,8 +785,7 @@ impl SftpBrowser {
         directory: &str,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let path = entry.path.clone();
-        let name = entry.name.clone();
+        let name = &entry.name;
         let is_directory = entry.directory;
         let recursive = is_directory && !entry.symlink;
         let dark = cx.theme().mode.is_dark();
@@ -803,7 +808,7 @@ impl SftpBrowser {
             ("icons/file.svg", cx.theme().foreground)
         };
         let size = (entry.file && !entry.symlink).then(|| display_size(entry.bytes));
-        let mut details = name.clone();
+        let mut details = name.to_owned();
         if entry.symlink {
             details.push_str(" (symbolic link)");
         }
@@ -816,21 +821,14 @@ impl SftpBrowser {
         {
             details.push_str(&format!(" Â· {}", time.date()));
         }
-        let available = path.is_some() && !self.busy;
-        let open_name = name.clone();
-        let rename_name = name.clone();
-        let folder_name = name.clone();
-        let parent = directory.to_owned();
-        let menu_context = path.as_ref().map(|path| SftpMenuContext {
-            directory: parent.clone(),
-            path: path.clone(),
-            name: name.clone(),
-            is_directory,
-            is_symlink: entry.symlink,
-        });
+        let available = entry.path.is_some() && !self.busy;
+        let menu_context = row_context(directory, entry);
+        let open = menu_context.clone();
+        let rename = menu_context.clone();
+        let delete = menu_context.clone();
         let browser = cx.entity().downgrade();
         let regular = entry.file && !entry.symlink;
-        let mut entry_name = Button::new(("sftp-entry", index))
+        let mut entry_name = ui::button(("sftp-entry", index))
             .ghost()
             .xsmall()
             .w_full()
@@ -841,11 +839,11 @@ impl SftpBrowser {
             .tooltip(details)
             .disabled(!available || !(entry.directory || entry.file))
             .on_click(cx.listener(move |this, _, _, cx| {
-                if let Some(path) = path.clone() {
+                if let Some(entry) = &open {
                     if is_directory {
-                        this.load(path, cx);
+                        this.load(entry.path.clone(), cx);
                     } else {
-                        this.download(path, &open_name, cx);
+                        this.download(entry.path.clone(), &entry.name, cx);
                     }
                 }
             }));
@@ -857,14 +855,15 @@ impl SftpBrowser {
         {
             let browser = browser.clone();
             entry_name = entry_name.cursor_grab();
-            entry_name
-                .interactivity()
-                .on_drag(entry.clone(), move |entry, _, window, cx| {
+            entry_name.interactivity().on_drag(
+                entry.as_ref().clone(),
+                move |entry, _, window, cx| {
                     let _ = browser.update(cx, |browser, cx| {
                         browser.drag_entry(entry.clone(), window, cx)
                     });
                     cx.new(|_| DownloadDragPreview)
-                });
+                },
+            );
         }
         let row = div();
         #[cfg(all(test, windows))]
@@ -873,19 +872,19 @@ impl SftpBrowser {
             .group("sftp-entry")
             .w_full()
             .relative()
-            .h(px(30.))
-            .px_1()
-            .rounded_sm()
+            .h(ui::density(cx).row_height())
+            .px(ui::space::XS)
+            .rounded(ui::tokens::CONTROL_RADIUS)
             .flex()
             .items_center()
-            .gap_1()
+            .gap(ui::space::XS)
             .hover(|style| style.bg(cx.theme().secondary_hover))
             .child(div().min_w_0().flex_1().child(entry_name))
             .children(entry.permissions.map(|mode| {
                 div()
                     .flex_none()
                     .font_family(crate::terminal_font::TerminalFont::CascadiaMono.family())
-                    .text_xs()
+                    .caption_text()
                     .text_color(if mode & 0o6022 != 0 {
                         rgb(if dark { 0xf0c580 } else { 0x805115 }).into()
                     } else {
@@ -896,8 +895,8 @@ impl SftpBrowser {
             .children(size.map(|size| {
                 div()
                     .flex_none()
-                    .pr_1()
-                    .text_xs()
+                    .pr(ui::space::XS)
+                    .caption_text()
                     .text_color(cx.theme().muted_foreground)
                     .child(size)
             }))
@@ -909,24 +908,25 @@ impl SftpBrowser {
                     .h_full()
                     .flex()
                     .items_center()
-                    .rounded_sm()
+                    .rounded(ui::tokens::CONTROL_RADIUS)
                     .bg(cx.theme().secondary_hover)
                     .opacity(0.)
                     .group_hover("sftp-entry", |style| style.opacity(1.))
                     .when(regular || recursive, |row| {
-                        let remote = menu_context.as_ref().map(|entry| entry.path.clone());
+                        let download = menu_context.clone();
                         row.child(
                             icon_button(("sftp-download", index), "icons/download.svg", "Download")
                                 .disabled(!available)
                                 .on_click(cx.listener(move |this, _, _, cx| {
+                                    let Some(entry) = &download else { return };
                                     if recursive {
                                         this.download_folder(
-                                            parent.clone(),
-                                            folder_name.clone(),
+                                            entry.directory.clone(),
+                                            entry.name.clone(),
                                             cx,
                                         );
-                                    } else if let Some(path) = &remote {
-                                        this.download(path.clone(), &folder_name, cx);
+                                    } else {
+                                        this.download(entry.path.clone(), &entry.name, cx);
                                     }
                                 })),
                         )
@@ -935,14 +935,18 @@ impl SftpBrowser {
                         icon_button(("sftp-rename", index), "icons/pencil.svg", "Rename")
                             .disabled(!available)
                             .on_click(cx.listener(move |browser, _, window, cx| {
-                                browser.begin_rename(rename_name.clone(), window, cx);
+                                if let Some(entry) = &rename {
+                                    browser.begin_rename(entry.name.clone(), window, cx);
+                                }
                             })),
                     )
                     .child(
                         icon_button(("sftp-delete", index), "icons/trash.svg", "Delete")
                             .disabled(!available)
                             .on_click(cx.listener(move |browser, _, window, cx| {
-                                browser.delete(name.clone(), recursive, window, cx)
+                                if let Some(entry) = &delete {
+                                    browser.delete(entry.name.clone(), recursive, window, cx);
+                                }
                             })),
                     ),
             )
@@ -1002,7 +1006,7 @@ impl SftpBrowser {
                             .disabled(!available)
                             .on_click(move |_, _, cx| {
                                 let _ = browser.update(cx, |browser, cx| {
-                                    browser.prepare_download(entry.clone(), cx)
+                                    browser.prepare_download(entry.as_ref().clone(), cx)
                                 });
                             }),
                     );
@@ -1032,8 +1036,8 @@ impl Render for SftpBrowser {
             .flex()
             .flex_col()
             .size_full()
-            .gap_1()
-            .p_1()
+            .gap(ui::space::XS)
+            .p(ui::space::XS)
             .bg(cx.theme().sidebar)
             .drag_over::<ExternalPaths>(move |style, _, _, cx| {
                 if accepting_uploads {
@@ -1052,8 +1056,8 @@ impl Render for SftpBrowser {
             let browser = cx.entity().downgrade();
             let drag = div()
                 .id("sftp-drag-downloads")
-                .p_1()
-                .rounded_md()
+                .p(ui::space::XS)
+                .rounded(ui::tokens::CONTROL_RADIUS)
                 .bg(cx.theme().muted)
                 .cursor_grab()
                 .child(format!(
@@ -1064,7 +1068,7 @@ impl Render for SftpBrowser {
                 div()
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap(ui::space::SM)
                     .child(if self.busy || self.dragging_downloads {
                         drag
                     } else {
@@ -1083,7 +1087,7 @@ impl Render for SftpBrowser {
                         })
                     })
                     .child(
-                        Button::new("sftp-copy-prepared-downloads")
+                        ui::button("sftp-copy-prepared-downloads")
                             .label("Copy")
                             .disabled(self.busy || self.dragging_downloads)
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1107,7 +1111,7 @@ impl Render for SftpBrowser {
                             })),
                     )
                     .child(
-                        Button::new("sftp-clear-prepared-downloads")
+                        ui::button("sftp-clear-prepared-downloads")
                             .label("Clear")
                             .disabled(self.busy || self.dragging_downloads)
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1125,7 +1129,7 @@ impl Render for SftpBrowser {
                 .flex()
                 .flex_wrap()
                 .items_center()
-                .gap_1()
+                .gap(ui::space::XS)
                 .child(
                     icon_button("sftp-up", "icons/arrow-up.svg", "Up")
                         .disabled(self.busy || !can_go_up)
@@ -1202,13 +1206,13 @@ impl Render for SftpBrowser {
                     div()
                         .min_w(px(92.))
                         .flex_1()
-                        .child(Input::new(&self.filter).small().aria_label("Filter files")),
+                        .child(ui::search(&self.filter, "Filter files")),
                 ),
         );
-        let follow = Button::new("sftp-follow-shell")
+        let follow = ui::button("sftp-follow-shell")
             .ghost()
             .xsmall()
-            .rounded(px(99.))
+            .rounded_full()
             .flex_none()
             .selected(self.follow_shell)
             .label("Follow CWD")
@@ -1227,14 +1231,14 @@ impl Render for SftpBrowser {
             panel = panel.child(
                 div()
                     .flex()
-                    .gap_1()
+                    .gap(ui::space::XS)
                     .child(
                         div()
                             .flex_1()
-                            .child(Input::new(input).aria_label("New folder name")),
+                            .child(ui::input(input).aria_label("New folder name")),
                     )
                     .child(
-                        Button::new("sftp-create-folder")
+                        ui::button("sftp-create-folder")
                             .label("Create")
                             .disabled(self.busy)
                             .on_click(cx.listener(|browser, _, window, cx| {
@@ -1242,7 +1246,7 @@ impl Render for SftpBrowser {
                             })),
                     )
                     .child(
-                        Button::new("sftp-cancel-folder")
+                        ui::button("sftp-cancel-folder")
                             .label("Cancel")
                             .disabled(self.busy)
                             .on_click(cx.listener(|browser, _, _, cx| {
@@ -1257,14 +1261,14 @@ impl Render for SftpBrowser {
             panel = panel.child(
                 div()
                     .flex()
-                    .gap_1()
+                    .gap(ui::space::XS)
                     .child(
                         div()
                             .flex_1()
-                            .child(Input::new(input).aria_label("New name for remote entry")),
+                            .child(ui::input(input).aria_label("New name for remote entry")),
                     )
                     .child(
-                        Button::new("sftp-rename-apply")
+                        ui::button("sftp-rename-apply")
                             .label("Rename")
                             .disabled(self.busy)
                             .on_click(cx.listener(|browser, _, window, cx| {
@@ -1283,7 +1287,7 @@ impl Render for SftpBrowser {
                             })),
                     )
                     .child(
-                        Button::new("sftp-rename-cancel")
+                        ui::button("sftp-rename-cancel")
                             .label("Cancel")
                             .disabled(self.busy)
                             .on_click(cx.listener(|browser, _, _, cx| {
@@ -1294,14 +1298,14 @@ impl Render for SftpBrowser {
             );
         }
         if let Some(transfer) = &self.transfer_result {
-            panel = panel.child(div().text_sm().child(transfer.clone()));
+            panel = panel.child(div().body_text(cx).child(transfer.clone()));
         }
         if let Some(status) = &self.status {
             panel = panel.child(
                 div()
                     .flex()
                     .items_center()
-                    .gap_1()
+                    .gap(ui::space::XS)
                     .when(self.busy, |row| {
                         row.child(gpui_kit::component::spinner::Spinner::new().small())
                     })
@@ -1313,9 +1317,9 @@ impl Render for SftpBrowser {
                 .id("sftp-breadcrumbs")
                 .flex()
                 .overflow_x_scroll()
-                .gap_1()
+                .gap(ui::space::XS)
                 .child(
-                    Button::new("sftp-root")
+                    ui::button("sftp-root")
                         .ghost()
                         .xsmall()
                         .label("/")
@@ -1333,7 +1337,7 @@ impl Render for SftpBrowser {
                 path.push_str(part);
                 let target = path.clone();
                 breadcrumbs = breadcrumbs.child(
-                    Button::new(("sftp-ancestor", index))
+                    ui::button(("sftp-ancestor", index))
                         .ghost()
                         .xsmall()
                         .label(part.to_owned())
@@ -1345,7 +1349,7 @@ impl Render for SftpBrowser {
                 div()
                     .flex()
                     .items_center()
-                    .gap_1()
+                    .gap(ui::space::XS)
                     .child(div().min_w_0().flex_1().child(breadcrumbs))
                     .child(
                         icon_button("sftp-edit-path", "icons/pencil.svg", "Edit path").on_click(
@@ -1362,11 +1366,7 @@ impl Render for SftpBrowser {
                     .child(follow),
             );
             if self.edit_path {
-                panel = panel.child(
-                    Input::new(&self.input)
-                        .small()
-                        .aria_label("Remote directory path"),
-                );
+                panel = panel.child(ui::input(&self.input).aria_label("Remote directory path"));
             }
             let matching = self.matching_entries.clone();
             let item_count = matching
@@ -1375,8 +1375,8 @@ impl Render for SftpBrowser {
             if item_count == 0 {
                 panel = panel.child(
                     div()
-                        .p_1()
-                        .text_sm()
+                        .p(ui::space::XS)
+                        .body_text(cx)
                         .text_color(cx.theme().muted_foreground)
                         .child(if matching.is_none() {
                             "Folder is empty"

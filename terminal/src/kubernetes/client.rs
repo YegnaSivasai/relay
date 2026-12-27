@@ -92,34 +92,32 @@ pub(crate) fn run_check(
         RunPlan::Preset(preset) => Some(*preset),
         RunPlan::Custom { .. } => None,
     };
-    let custom_args;
-    let args = if let RunPlan::Custom { args, .. } = plan {
-        custom_args = args.iter().map(String::as_str).collect::<Vec<_>>();
-        custom_args.as_slice()
-    } else {
-        preset.map_or(&[][..], Preset::args)
+    let mut process = command(executable, kubeconfig);
+    process
+        .arg(format!("--context={context}"))
+        .arg("--request-timeout=15s");
+    let (arguments, metrics) = match plan {
+        RunPlan::Custom { args, .. } => {
+            process.args(args);
+            (args.join(" "), args.first().is_some_and(|arg| arg == "top"))
+        }
+        _ => {
+            let args = preset.map_or(&[][..], Preset::args);
+            process.args(args);
+            (args.join(" "), args.first() == Some(&"top"))
+        }
     };
     let mut result = CheckResult {
         index,
         label: preset.map_or("Custom command", Preset::label),
-        command: format!(
-            "kubectl --context={context:?} --request-timeout=15s {}",
-            args.join(" ")
-        ),
+        command: format!("kubectl --context={context:?} --request-timeout=15s {arguments}"),
         summary: String::new(),
         output: Default::default(),
         failed: true,
         issues: false,
         pods: None,
     };
-    let output = capture(
-        command(executable, kubeconfig)
-            .arg(format!("--context={context}"))
-            .arg("--request-timeout=15s")
-            .args(args),
-        Duration::from_secs(25),
-        cancelled,
-    );
+    let output = capture(&mut process, Duration::from_secs(25), cancelled);
     let (success, stdout, stderr) = match output {
         Ok(output) => output,
         Err(error) => {
@@ -156,7 +154,7 @@ pub(crate) fn run_check(
         } else if diagnostic.contains("unauthorized") || diagnostic.contains("provide credentials")
         {
             "Authentication required"
-        } else if args.first() == Some(&"top") && diagnostic.contains("metrics api not available") {
+        } else if metrics && diagnostic.contains("metrics api not available") {
             "Metrics API not available. Check whether metrics-server is installed and ready."
         } else if diagnostic.contains("timeout") || diagnostic.contains("deadline exceeded") {
             "Request timed out"

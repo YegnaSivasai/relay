@@ -130,6 +130,9 @@ fn load(path: &Path, key: &str) -> anyhow::Result<Vec<String>> {
 }
 
 fn promote(entries: &mut Vec<String>, command: String) {
+    if entries.first() == Some(&command) && entries.len() <= LIMIT {
+        return;
+    }
     entries.retain(|s| s != &command);
     entries.insert(0, command);
     entries.truncate(LIMIT);
@@ -261,8 +264,11 @@ impl History {
         store.open.retain(|_, state| state.strong_count() > 0);
         let existing = store.open.get(&key).and_then(Weak::upgrade);
         let load = existing.is_none();
-        let state = existing.unwrap_or_default();
-        store.open.insert(key.clone(), Arc::downgrade(&state));
+        let state = existing.unwrap_or_else(|| {
+            let state = Arc::default();
+            store.open.insert(key.clone(), Arc::downgrade(&state));
+            state
+        });
         let history = Self {
             state,
             store: Some((key, store.queue.clone())),
@@ -295,10 +301,10 @@ impl History {
         if command.len() > MAX_BYTES {
             return;
         }
-        if persist {
-            if !crate::terminal_view::commands::learnable(&command) {
-                return;
-            }
+        if persist && !crate::terminal_view::commands::learnable(&command) {
+            return;
+        }
+        if persist && self.store.is_some() {
             promote(&mut self.read().entries, command.clone());
             self.enqueue(Action::Add(command));
         } else {

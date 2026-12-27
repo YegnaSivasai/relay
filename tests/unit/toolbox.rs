@@ -103,3 +103,37 @@ fn toolbox_http_request_restricts_protocol_and_quotes_user_data() {
         .is_err()
     );
 }
+
+#[test]
+fn toolbox_cron_requires_exactly_five_fields_or_reboot() {
+    assert!(Cron::parse("  @reboot  ").unwrap().is_none());
+    assert!(Cron::parse("  0\t12  *   *  1  ").unwrap().is_some());
+    for invalid in ["", "* * * *", "* * * * * *", "@reboot extra"] {
+        assert!(Cron::parse(invalid).is_err(), "{invalid}");
+    }
+}
+
+#[test]
+fn toolbox_request_config_escapes_each_value_once_and_preserves_header_order() {
+    let request = Request::new(
+        "POST",
+        "https://example.test/test",
+        "X-First: one\nX-Second: two",
+        "界\\path\t\"quoted\"\r\nnext",
+        false,
+    )
+    .unwrap();
+    let config = request.config();
+    let options: Vec<_> = config
+        .lines()
+        .filter(|line| line.starts_with("header = ") || line.starts_with("data-raw = "))
+        .collect();
+    assert_eq!(
+        options,
+        [
+            r#"header = "X-First: one""#,
+            r#"header = "X-Second: two""#,
+            r#"data-raw = "界\\path\t\"quoted\"\r\nnext""#,
+        ]
+    );
+}

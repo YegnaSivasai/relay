@@ -1,5 +1,6 @@
 //! Workspace title bar, tab strip, and tab switching menus.
 
+use crate::ui::RelayStyle as _;
 use crate::*;
 
 #[derive(Clone)]
@@ -7,6 +8,7 @@ struct DraggedTab {
     id: EntityId,
     title: String,
     scroll: ScrollHandle,
+    last_scroll: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -45,21 +47,34 @@ impl Render for DraggedTab {
         // when the pointer stays still, without a timer surviving the drop.
         let strip = self.scroll.bounds();
         let cursor = window.mouse_position();
-        if strip.contains(&cursor) {
-            let edge = px(32.).min(strip.size.width * 0.5);
+        let edge = px(32.).min(strip.size.width * 0.5);
+        let pressure = if strip.contains(&cursor) {
             let left = (edge - (cursor.x - strip.left())).max(px(0.));
             let right = (edge - (strip.right() - cursor.x)).max(px(0.));
+            left - right
+        } else {
+            px(0.)
+        };
+        let last = self.last_scroll.take();
+        if pressure != px(0.) {
+            // Preserve the original speed at 60 Hz. Slow frames can catch up,
+            // but a single frame must not skip the visible drop zone.
+            let now = Instant::now();
+            let elapsed = last.map_or(1. / 60., |time| now.duration_since(time).as_secs_f32());
+            let limit = (strip.size.width - edge * 2.).max(px(0.)).min(px(80.));
+            let step = (pressure * (30. * elapsed)).clamp(-limit, limit);
             let mut offset = self.scroll.offset();
-            let next = (offset.x + (left - right) * 0.5).clamp(-self.scroll.max_offset().x, px(0.));
+            let next = (offset.x + step).clamp(-self.scroll.max_offset().x, px(0.));
             if next != offset.x {
+                self.last_scroll = Some(now);
                 offset.x = next;
                 self.scroll.set_offset(offset);
                 window.on_next_frame(|window, _| window.refresh());
             }
         }
         div()
-            .px_3()
-            .py_1()
+            .px(ui::space::MD)
+            .py(ui::density(cx).control_gap())
             .bg(cx.theme().tab_active)
             .text_color(cx.theme().tab_active_foreground)
             .border_1()
@@ -175,8 +190,13 @@ impl Workspace {
             .max_w((window.viewport_size().width - px(330.)).max(px(0.)))
             .overflow_x_scroll()
             .track_scroll(&self.tab_scroll);
+        let hover_target = self.tab_hover.target.filter(|_| reordering.is_none());
+        let mut hover_index = None;
         for (index, tab) in self.tabs.iter().enumerate() {
             let id = tab.id();
+            if hover_target == Some(id) {
+                hover_index = Some(index);
+            }
             let active = index == self.active;
             let terminal = tab
                 .terminal()
@@ -189,7 +209,7 @@ impl Workspace {
             let terminal = terminal.as_ref().map(|terminal| terminal.read(cx));
             let disconnected = terminal.is_some_and(TerminalView::is_disconnected);
             let reconnect = terminal
-                .filter(|terminal| animate_tab && !terminal.is_disconnected())
+                .filter(|_| animate_tab && !disconnected)
                 .and_then(TerminalView::ssh_reconnected_at)
                 .and_then(|started| animation_phase(started, Duration::from_millis(500), window));
             let offset = reordering
@@ -224,7 +244,7 @@ impl Workspace {
                         .gap(spacing.xs)
                         .border_r_1()
                         .border_color(cx.theme().title_bar_border)
-                        .text_sm()
+                        .body_text(cx)
                         .cursor_pointer()
                         .tab_index(0)
                         .on_hover(cx.listener(move |workspace, hovered: &bool, _, cx| {
@@ -302,6 +322,7 @@ impl Workspace {
                                 id,
                                 title: tab.title().to_owned(),
                                 scroll: self.tab_scroll.clone(),
+                                last_scroll: None,
                             },
                             |drag, _, _, cx| cx.new(|_| drag.clone()),
                         )
@@ -335,7 +356,7 @@ impl Workspace {
                                 .opacity(if active { 1. } else { 0. })
                                 .group_hover("workspace-tab", |style| style.opacity(1.))
                                 .child(
-                                    Button::new(("close-workspace-tab", index))
+                                    ui::button(("close-workspace-tab", index))
                                         .ghost()
                                         .xsmall()
                                         .icon(Icon::default().path("icons/close.svg"))
@@ -355,12 +376,7 @@ impl Workspace {
                 ),
             );
         }
-        if let Some(index) = self
-            .tab_hover
-            .target
-            .filter(|_| reordering.is_none())
-            .and_then(|id| self.tabs.iter().position(|tab| tab.id() == id))
-        {
+        if let Some(index) = hover_index {
             let scroll = self.tab_scroll.clone();
             let transition = self.tab_hover.transition.filter(|_| animate_tab);
             let painted = self.tab_hover.painted.clone();
@@ -406,9 +422,8 @@ impl Workspace {
             self.tab_hover.painted.set(None);
         }
         let button = |id, label: &'static str, icon: Icon| {
-            Button::new(id)
+            ui::button(id)
                 .ghost()
-                .small()
                 .icon(icon)
                 .tooltip(label)
                 .accessibility_label(label)
@@ -431,8 +446,8 @@ impl Workspace {
                         .flex()
                         .items_center()
                         .flex_none()
-                        .gap_1()
-                        .px_1()
+                        .gap(ui::space::XS)
+                        .px(ui::space::XS)
                         .child(
                             div()
                                 .relative()
@@ -491,8 +506,8 @@ impl Workspace {
                         .flex()
                         .items_center()
                         .flex_none()
-                        .gap_1()
-                        .px_1()
+                        .gap(ui::space::XS)
+                        .px(ui::space::XS)
                         .child(
                             button("profiles", "Settings", Icon::new(IconName::Settings)).on_click(
                                 cx.listener(|workspace, _, window, cx| {

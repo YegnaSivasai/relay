@@ -150,7 +150,9 @@ fn check_editor(cx: &App, split: bool) -> anyhow::Result<Bounds<Pixels>> {
                 .all(|pair| pair[0].bottom() < pair[1].top()),
         "SSH inputs overlap, clip or have uneven edges: {fields:?} in {editor:?}"
     );
-    Ok(first)
+    // The divider resizes the editor. Right-aligned inputs can retain their
+    // preferred width and position while their descriptions wrap.
+    Ok(editor)
 }
 
 async fn check_editor_resize(
@@ -185,7 +187,7 @@ async fn check_editor_resize(
     anyhow::ensure!(
         resized.left() > before.left() + px(16.)
             && (resized.right() - before.right()).abs() <= px(2.),
-        "SSH fields did not follow the list divider: {before:?} -> {resized:?}"
+        "SSH editor did not follow the list divider: {before:?} -> {resized:?}"
     );
     reset_layout(cx)?;
     workspace_smoke::resize_and_paint(cx, size(px(620.), viewport.height)).await?;

@@ -149,3 +149,38 @@ fn two_conpty_sessions_keep_separate_transcripts() -> anyhow::Result<()> {
     assert_eq!(fs::read_dir(folder)?.count(), 3);
     Ok(())
 }
+
+#[test]
+fn session_log_preserves_profile_folder_hash_and_sanitized_label() {
+    let root = Path::new("fixtures");
+    assert_eq!(
+        profile_directory(root, "abc"),
+        root.join("profile-abc-ba7816bf8f01cfea414140de")
+    );
+    let prefix = "a".repeat(48);
+    let first = profile_directory(root, &format!("{prefix}/one"));
+    let second = profile_directory(root, &format!("{prefix}/two"));
+    assert_ne!(first, second);
+    assert_eq!(first.parent(), Some(root));
+    assert!(
+        first
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with(&format!("profile-{prefix}-"))
+    );
+}
+
+#[test]
+fn session_log_header_removes_controls_and_keeps_unicode() -> io::Result<()> {
+    let root = tempfile::tempdir()?;
+    let created = time::OffsetDateTime::UNIX_EPOCH;
+    let (file, path) = create_at(root.path(), "dev\r\n界\t🚀\0", created)?;
+    drop(file);
+    assert_eq!(
+        fs::read_to_string(path)?,
+        format!("dev界🚀 ({created})\n\n")
+    );
+    Ok(())
+}

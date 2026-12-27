@@ -1,14 +1,19 @@
 //! Shared application components composed from GPUI Kit primitives.
 
+mod controls;
+pub(crate) mod tokens;
+mod typography;
+
+pub(crate) use controls::*;
+pub(crate) use tokens::{Density, density, space};
+pub(crate) use typography::RelayStyle;
+
 use gpui_kit::{
-    Anchor, Animation, AnimationExt, AnyElement, App, Div, ElementId, Entity, IntoElement,
-    ParentElement, Styled, Window,
+    Anchor, Animation, AnimationExt, AnyElement, App, ElementId, IntoElement, Styled, Window,
     component::{
-        ActiveTheme, WindowExt,
-        input::{Input, InputState},
+        WindowExt,
         notification::{Notification, NotificationType},
     },
-    div,
 };
 
 pub(crate) fn toast(window: &mut Window, cx: &mut App, kind: NotificationType, message: &str) {
@@ -38,11 +43,17 @@ pub(crate) fn fade_in(
     }
 }
 
-pub(crate) fn labeled_input(label: &'static str, input: &Entity<InputState>, cx: &App) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap(cx.theme().spacing_tokens().xs)
-        .child(div().text_xs().child(label))
-        .child(Input::new(input).aria_label(label))
+/// Reuse the ASCII buffer across rows while preserving Unicode lowercasing.
+pub(crate) fn matches_filter(name: &str, lowercase_query: &str, folded: &mut String) -> bool {
+    if lowercase_query.is_empty() {
+        return true;
+    }
+    if name.is_ascii() {
+        folded.clear();
+        folded.push_str(name);
+        folded.make_ascii_lowercase();
+        folded.contains(lowercase_query)
+    } else {
+        name.to_lowercase().contains(lowercase_query)
+    }
 }

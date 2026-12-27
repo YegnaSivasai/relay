@@ -205,6 +205,15 @@ impl LinuxHealth {
 fn decode_probe(output: CommandOutput) -> Result<LinuxHealth> {
     ensure!(!output.timed_out, "Linux health probe timed out");
     ensure!(!output.truncated, "Linux health response too large");
+    let failure = output.exit_status.filter(|&code| code != 0);
+    let error = if let Some(code) = failure {
+        anyhow::anyhow!("Linux health command exited with status {code}")
+    } else {
+        match LinuxHealth::parse(&output.stdout) {
+            Ok(sample) => return Ok(sample),
+            Err(error) => error,
+        }
+    };
     // Startup chatter is ignored by the framed parser. Use only a short,
     // printable stderr excerpt when a shell or SSH policy rejects the probe.
     let detail: String = String::from_utf8_lossy(&output.stderr)
@@ -216,17 +225,10 @@ fn decode_probe(output: CommandOutput) -> Result<LinuxHealth> {
         .filter(|c| !c.is_control())
         .take(180)
         .collect();
-    if let Some(code) = output.exit_status.filter(|&code| code != 0) {
-        if detail.is_empty() {
-            bail!("Linux health command exited with status {code}");
-        }
-        bail!("Linux health command exited with status {code}: {detail}");
+    if detail.is_empty() {
+        return Err(error);
     }
-    match LinuxHealth::parse(&output.stdout) {
-        Ok(sample) => Ok(sample),
-        Err(error) if !detail.is_empty() => bail!("{error}: {detail}"),
-        Err(error) => Err(error),
-    }
+    bail!("{error}: {detail}")
 }
 
 impl SshConnection {

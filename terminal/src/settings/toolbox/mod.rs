@@ -1,6 +1,5 @@
 use crate::broadcast::plain_rows::{self, Part};
 use crate::*;
-use gpui_component::switch::Switch;
 
 mod calculators;
 mod network;
@@ -139,127 +138,129 @@ impl Toolbox {
     }
 
     fn network_panel(&self, cx: &mut Context<Self>) -> Div {
-        div()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .child(field("Host name or address", &self.host))
-            .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .children(
-                        [(false, "Ping"), (true, "Traceroute")].map(|(trace, label)| {
-                            Button::new(label)
-                                .outline()
-                                .label(label)
-                                .disabled(self.pending.is_some())
-                                .on_click(cx.listener(move |view, _, _, cx| {
-                                    let host = view.host.read(cx).value().to_string();
-                                    view.start(
-                                        Tool::Network,
-                                        move || network::diagnostic(&host, trace),
-                                        cx,
-                                    );
-                                }))
-                        }),
-                    ),
-            )
+        ui::preference_stack()
+            .child(ui::preference_heading("Target", cx))
+            .child(ui::preference_field(
+                cx,
+                "Host name or address",
+                "Check reachability with Ping or trace the route to this host.",
+                &self.host,
+            ))
+            .child(ui::preference_actions(cx).children(
+                [(false, "Ping"), (true, "Traceroute")].map(|(trace, label)| {
+                    ui::button(label)
+                        .outline()
+                        .label(label)
+                        .disabled(self.pending.is_some())
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            let host = view.host.read(cx).value();
+                            view.start(
+                                Tool::Network,
+                                move || network::diagnostic(&host, trace),
+                                cx,
+                            );
+                        }))
+                }),
+            ))
     }
 
     fn subnet_panel(&self, cx: &mut Context<Self>) -> Div {
-        div()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .child(field("Address with prefix or netmask", &self.subnet))
-            .child(field("Membership address (optional)", &self.member))
-            .child(field("Split prefix (optional)", &self.split))
+        ui::preference_stack()
+            .child(ui::preference_heading("IPv4 network", cx))
+            .child(ui::preference_field(
+                cx,
+                "Address with prefix or netmask",
+                "Enter an IPv4 network such as 192.168.1.0/24.",
+                &self.subnet,
+            ))
+            .child(ui::preference_field(
+                cx,
+                "Membership address (optional)",
+                "Check whether an IPv4 address belongs to this network.",
+                &self.member,
+            ))
+            .child(ui::preference_field(
+                cx,
+                "Split prefix (optional)",
+                "Use a longer prefix to divide the network into smaller subnets.",
+                &self.split,
+            ))
             .child(
-                Button::new("calculate-subnet")
-                    .primary()
-                    .label("Calculate")
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        let result =
-                            Subnet::parse(&view.subnet.read(cx).value()).and_then(|subnet| {
-                                subnet.describe(
-                                    &view.member.read(cx).value(),
-                                    &view.split.read(cx).value(),
-                                )
-                            });
-                        view.result(Tool::Subnet, result, cx);
-                    })),
+                ui::preference_actions(cx).child(
+                    ui::button("calculate-subnet")
+                        .primary()
+                        .label("Calculate")
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            let result =
+                                Subnet::parse(&view.subnet.read(cx).value()).and_then(|subnet| {
+                                    subnet.describe(
+                                        &view.member.read(cx).value(),
+                                        &view.split.read(cx).value(),
+                                    )
+                                });
+                            view.result(Tool::Subnet, result, cx);
+                        })),
+                ),
             )
     }
 
     fn api_panel(&self, cx: &mut Context<Self>) -> Div {
         let entity = cx.entity().downgrade();
-        div()
-            .flex()
-            .flex_col()
-            .gap_4()
+        ui::preference_stack()
+            .child(ui::preference_heading("HTTP request", cx))
+            .child(ui::setting_row(
+                cx,
+                "Method",
+                "Choose the HTTP method for this request.",
+                ui::button("api-method")
+                    .outline()
+                    .label(self.method)
+                    .dropdown_menu(move |menu, _, _| {
+                        METHODS.into_iter().fold(menu, |menu, method| {
+                            let entity = entity.clone();
+                            menu.item(PopupMenuItem::new(method).on_click(move |_, _, cx| {
+                                let _ = entity.update(cx, |view, cx| {
+                                    view.method = method;
+                                    cx.notify();
+                                });
+                            }))
+                        })
+                    }),
+            ))
+            .child(ui::preference_field(
+                cx,
+                "Request URL",
+                "Enter the complete URL, including http:// or https://.",
+                &self.url,
+            ))
+            .child(ui::setting_row(
+                cx,
+                "Headers",
+                "Enter one header per line, such as Accept: application/json.",
+                ui::preference_control(Textarea::new(&self.headers).aria_label("Request headers")),
+            ))
+            .child(ui::setting_row(
+                cx,
+                "Request body",
+                "Enter the data to send with the request.",
+                ui::preference_control(Textarea::new(&self.body).aria_label("Request body")),
+            ))
+            .child(ui::setting_row(
+                cx,
+                "Follow redirects",
+                "Continue to the new URL when the server redirects the request.",
+                ui::switch("api-redirects")
+                    .checked(self.redirects)
+                    .accessibility_label("Follow redirects")
+                    .on_change(cx.listener(|view, enabled: &bool, _, cx| {
+                        view.redirects = *enabled;
+                        cx.notify();
+                    })),
+            ))
             .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .items_center()
+                ui::preference_actions(cx)
                     .child(
-                        Button::new("api-method")
-                            .outline()
-                            .label(self.method)
-                            .dropdown_menu(move |menu, _, _| {
-                                METHODS.into_iter().fold(menu, |menu, method| {
-                                    let entity = entity.clone();
-                                    menu.item(PopupMenuItem::new(method).on_click(
-                                        move |_, _, cx| {
-                                            let _ = entity.update(cx, |view, cx| {
-                                                view.method = method;
-                                                cx.notify();
-                                            });
-                                        },
-                                    ))
-                                })
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Input::new(&self.url).small().aria_label("Request URL")),
-                    ),
-            )
-            .child(
-                div()
-                    .child("Headers, one per line")
-                    .child(Textarea::new(&self.headers).aria_label("Request headers")),
-            )
-            .child(
-                div()
-                    .child("Request body")
-                    .child(Textarea::new(&self.body).aria_label("Request body")),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child("Follow redirects")
-                    .child(
-                        Switch::new("api-redirects")
-                            .checked(self.redirects)
-                            .accessibility_label("Follow redirects")
-                            .on_change(cx.listener(|view, enabled: &bool, _, cx| {
-                                view.redirects = *enabled;
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(
-                        Button::new("api-send")
+                        ui::button("api-send")
                             .primary()
                             .label("Send")
                             .disabled(self.pending.is_some())
@@ -269,7 +270,7 @@ impl Toolbox {
                             })),
                     )
                     .child(
-                        Button::new("api-copy")
+                        ui::button("api-copy")
                             .outline()
                             .label("Copy as curl")
                             .on_click(cx.listener(|view, _, _, cx| match view.request(cx) {
@@ -286,35 +287,39 @@ impl Toolbox {
     }
 
     fn cron_panel(&self, cx: &mut Context<Self>) -> Div {
-        div()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .child(field(
-                "Schedule (minute, hour, day, month, weekday)",
+        ui::preference_stack()
+            .child(ui::preference_heading("Schedule", cx))
+            .child(ui::preference_field(
+                cx,
+                "Cron expression",
+                "Enter minute, hour, day, month and weekday, or choose a preset.",
                 &self.schedule,
             ))
-            .child(div().flex().flex_wrap().gap_1().children(CRON_PRESETS.map(
-                |(label, schedule)| {
-                    Button::new(label)
-                        .small()
-                        .outline()
-                        .label(label)
-                        .on_click(cx.listener(move |view, _, window, cx| {
-                            view.schedule
-                                .update(cx, |input, cx| input.set_value(schedule, window, cx));
-                            view.results.remove(&Tool::Cron);
-                            cx.notify();
-                        }))
-                },
-            )))
-            .child(field("Command", &self.command))
             .child(
-                div()
-                    .flex()
-                    .gap_2()
+                ui::toolbar(cx)
+                    .justify_end()
+                    .children(CRON_PRESETS.map(|(label, schedule)| {
+                        ui::button(label)
+                            .outline()
+                            .label(label)
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.schedule
+                                    .update(cx, |input, cx| input.set_value(schedule, window, cx));
+                                view.results.remove(&Tool::Cron);
+                                cx.notify();
+                            }))
+                    })),
+            )
+            .child(ui::preference_field(
+                cx,
+                "Command",
+                "Enter the command to include in the copied crontab line.",
+                &self.command,
+            ))
+            .child(
+                ui::preference_actions(cx)
                     .child(
-                        Button::new("cron-preview")
+                        ui::button("cron-preview")
                             .primary()
                             .label("Preview next runs")
                             .on_click(cx.listener(|view, _, _, cx| {
@@ -344,7 +349,7 @@ impl Toolbox {
                             })),
                     )
                     .child(
-                        Button::new("cron-copy")
+                        ui::button("cron-copy")
                             .outline()
                             .label("Copy crontab line")
                             .on_click(cx.listener(|view, _, _, cx| match view.cron_line(cx) {
@@ -356,15 +361,6 @@ impl Toolbox {
     }
 }
 
-fn field(label: &'static str, state: &Entity<InputState>) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .child(label)
-        .child(Input::new(state).small().aria_label(label))
-}
-
 impl Render for Toolbox {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let panel = match self.tool {
@@ -373,32 +369,34 @@ impl Render for Toolbox {
             Tool::Api => self.api_panel(cx),
             Tool::Cron => self.cron_panel(cx),
         };
-        div()
-            .flex()
-            .flex_col()
-            .gap_4()
+        ui::stack(cx)
             .child(plain_rows::track(
                 panel,
                 Part::SettingsStack(self.tool.label()),
                 cx,
             ))
             .when(self.pending == Some(self.tool), |panel| {
-                panel.child("Running…")
+                panel.child(ui::helper(cx).child("Running…"))
             })
             .when_some(self.results.get(&self.tool).cloned(), |panel, result| {
                 let copied = result.clone();
                 panel
                     .child(
-                        Button::new("copy-toolbox-result")
-                            .small()
-                            .ghost()
-                            .label("Copy result")
-                            .on_click(move |_, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(copied.to_string()))
-                            }),
+                        ui::page_header(cx)
+                            .child(ui::preference_heading("Result", cx).flex_1())
+                            .child(
+                                ui::button("copy-toolbox-result")
+                                    .ghost()
+                                    .label("Copy result")
+                                    .on_click(move |_, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            copied.to_string(),
+                                        ))
+                                    }),
+                            ),
                     )
                     .child(plain_rows::track(
-                        div().font_family("Cascadia Mono").text_sm().child(result),
+                        ui::code_output(cx).child(result),
                         Part::ToolResult,
                         cx,
                     ))

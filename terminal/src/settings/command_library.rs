@@ -1,4 +1,5 @@
 use crate::broadcast::plain_rows::{self, Part};
+use crate::ui::RelayStyle as _;
 use crate::*;
 
 use super::command_catalog::{self as catalog, Entry, GROUPS, MY_COMMANDS};
@@ -128,9 +129,8 @@ impl CommandLibrary {
     fn group_picker(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let selected = self.group;
         let view = cx.entity().downgrade();
-        Button::new("command-library-group")
+        ui::button("command-library-group")
             .outline()
-            .small()
             .label(selected.unwrap_or("All groups"))
             .dropdown_menu(move |menu, _, _| {
                 std::iter::once(None)
@@ -156,19 +156,22 @@ impl CommandLibrary {
         div()
             .flex()
             .flex_col()
-            .gap_2()
-            .child(Input::new(&self.editor).aria_label(if existing {
-                "Edit command"
-            } else {
-                "New command"
-            }))
+            .gap(ui::space::SM)
+            .child(ui::preference_heading("My commands", cx))
+            .child(ui::preference_field(
+                cx,
+                if existing {
+                    "Edit command"
+                } else {
+                    "New command"
+                },
+                "Use double braces around a parameter, for example {{container}}.",
+                &self.editor,
+            ))
             .child(
-                div()
-                    .flex()
-                    .gap_2()
+                ui::preference_actions(cx)
                     .child(
-                        Button::new("command-library-save")
-                            .small()
+                        ui::button("command-library-save")
                             .primary()
                             .label(if existing {
                                 "Save changes"
@@ -181,8 +184,7 @@ impl CommandLibrary {
                             })),
                     )
                     .child(
-                        Button::new("command-library-cancel")
-                            .small()
+                        ui::button("command-library-cancel")
                             .ghost()
                             .label("Cancel")
                             .on_click(cx.listener(|view, _, _, cx| {
@@ -206,10 +208,12 @@ impl CommandLibrary {
                 .find(|(key, _)| key.as_str() == name)
                 .map(|(_, value)| value.as_ref())
         });
-        let command = expanded.as_ref().ok();
-        let preview: SharedString = command
-            .map_or_else(|| entry.template.clone(), |command| (*command).clone())
-            .into();
+        let (command, error) = match expanded {
+            Ok(command) => (Some(SharedString::from(command)), None),
+            Err(error) => (None, Some(error)),
+        };
+        let template = SharedString::from(entry.template.clone());
+        let preview = command.clone().unwrap_or_else(|| template.clone());
         let target = self
             .workspace
             .upgrade()
@@ -217,45 +221,38 @@ impl CommandLibrary {
         let can_insert = target
             .as_ref()
             .is_some_and(|(_, terminal, _)| terminal.read(cx).accepts_library_command());
-        let can_run =
-            command.is_some_and(|command| catalog::powershell_payload(command).len() <= 30_000);
-        let run = command.cloned();
-        let insert = command.cloned();
-        let copy = command.cloned();
-        let template = entry.template.clone();
-        let edit = entry.template.clone();
-        let delete = entry.template.clone();
+        let can_run = command.as_deref().is_some_and(catalog::payload_fits);
+        let run = command.clone();
+        let insert = command.clone();
+        let copy = command;
+        let edit = template.clone();
+        let delete = template.clone();
         div()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap(ui::space::SM)
+            .child(ui::preference_heading("Command preview", cx))
             .children(self.fields.iter().map(|(name, input)| {
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(name.clone())
-                    .child(Input::new(input).small().aria_label(name.clone()))
+                ui::setting_row(
+                    cx,
+                    name.clone(),
+                    "Enter a value to substitute in the command.",
+                    ui::preference_control(ui::input(input).aria_label(name.clone())),
+                )
             }))
             .child(plain_rows::track(
-                div().py_1().font_family("Cascadia Mono").child(preview),
+                div()
+                    .py(ui::space::XS)
+                    .font_family(ui::tokens::CODE_FONT)
+                    .child(preview),
                 Part::CommandPreview,
                 cx,
             ))
-            .children(expanded.err().map(|error| {
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(error.to_string())
-            }))
+            .children(error.map(|error| ui::helper(cx).child(error.to_string())))
             .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
+                ui::preference_actions(cx)
                     .child(
-                        Button::new("command-library-run")
-                            .small()
+                        ui::button("command-library-run")
                             .primary()
                             .label("Run in local PowerShell")
                             .disabled(!can_run)
@@ -268,8 +265,7 @@ impl CommandLibrary {
                             })),
                     )
                     .child(
-                        Button::new("command-library-insert")
-                            .small()
+                        ui::button("command-library-insert")
                             .outline()
                             .label("Put at the prompt")
                             .disabled(!can_insert || insert.is_none())
@@ -291,15 +287,14 @@ impl CommandLibrary {
                             })),
                     )
                     .child(
-                        Button::new("command-library-copy")
-                            .small()
+                        ui::button("command-library-copy")
                             .outline()
                             .label("Copy")
                             .disabled(copy.is_none())
                             .on_click(move |_, _, cx| {
                                 if let Some(command) = &copy {
                                     cx.write_to_clipboard(ClipboardItem::new_string(
-                                        command.clone(),
+                                        command.to_string(),
                                     ));
                                 }
                             }),
@@ -307,17 +302,19 @@ impl CommandLibrary {
                     .when(entry.group == MY_COMMANDS, |actions| {
                         actions
                             .child(
-                                Button::new("command-library-edit")
-                                    .small()
+                                ui::button("command-library-edit")
                                     .outline()
                                     .label("Edit")
                                     .on_click(cx.listener(move |view, _, window, cx| {
-                                        view.begin_edit(Edit::Existing(edit.clone()), window, cx);
+                                        view.begin_edit(
+                                            Edit::Existing(edit.to_string()),
+                                            window,
+                                            cx,
+                                        );
                                     })),
                             )
                             .child(
-                                Button::new("command-library-delete")
-                                    .small()
+                                ui::button("command-library-delete")
                                     .ghost()
                                     .label("Delete")
                                     .on_click(cx.listener(move |view, _, _, cx| {
@@ -327,8 +324,7 @@ impl CommandLibrary {
                     })
                     .when(entry.group != MY_COMMANDS, |actions| {
                         actions.child(
-                            Button::new("command-library-save-copy")
-                                .small()
+                            ui::button("command-library-save-copy")
                                 .ghost()
                                 .label("Copy to My commands")
                                 .on_click(cx.listener(move |view, _, window, cx| {
@@ -357,36 +353,36 @@ impl Render for CommandLibrary {
         div()
             .flex()
             .flex_col()
-            .gap_4()
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div().flex_1().min_w(px(160.)).child(
-                            Input::new(&self.search)
-                                .small()
-                                .aria_label("Search commands"),
-                        ),
-                    )
+            .gap(ui::space::XS)
+            .child(ui::preference_heading("Browse commands", cx))
+            .child(ui::setting_row(
+                cx,
+                "Search commands",
+                "Filter by command name or template.",
+                ui::preference_control(ui::search(&self.search, "Search commands")),
+            ))
+            .child(ui::setting_row(
+                cx,
+                "Group",
+                "Limit the list to a group or choose My commands to manage saved entries.",
+                ui::toolbar(cx)
+                    .justify_end()
                     .child(self.group_picker(cx))
                     .child(
-                        Button::new("command-library-new")
-                            .small()
+                        ui::button("command-library-new")
                             .outline()
                             .label("New command")
                             .on_click(cx.listener(|view, _, window, cx| {
                                 view.begin_edit(Edit::New, window, cx);
                             })),
                     ),
-            )
+            ))
+            .child(ui::preference_heading("Commands", cx).mt(ui::space::SM))
             .child(
                 div()
                     .max_h(px(340.))
                     .when(entries.is_empty(), |list| {
-                        list.child(div().py_2().text_color(muted).child("No matching commands"))
+                        list.child(ui::empty_state(cx).child("No matching commands"))
                     })
                     .children(entries.into_iter().enumerate().map(|(index, entry)| {
                         let selected = self.selected.as_ref() == Some(&entry);
@@ -394,11 +390,10 @@ impl Render for CommandLibrary {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap_3()
-                            .px_1()
-                            .py_2()
+                            .gap(ui::space::SM)
+                            .py(ui::density(cx).control_gap())
                             .cursor_pointer()
-                            .hover(|style| style.bg(cx.theme().secondary))
+                            .hover(|style| style.bg(cx.theme().secondary_hover))
                             .when(selected, |row| row.bg(cx.theme().secondary))
                             .child(
                                 div()
@@ -409,23 +404,23 @@ impl Render for CommandLibrary {
                                     .child(
                                         div()
                                             .truncate()
-                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .section_heading(cx)
                                             .child(entry.name.clone()),
                                     )
                                     .when(entry.name != entry.template, |label| {
                                         label.child(
                                             div()
                                                 .truncate()
-                                                .text_sm()
+                                                .body_text(cx)
                                                 .text_color(muted)
-                                                .font_family("Cascadia Mono")
+                                                .font_family(ui::tokens::CODE_FONT)
                                                 .child(entry.template.clone()),
                                         )
                                     }),
                             )
                             .child(
                                 div()
-                                    .text_sm()
+                                    .body_text(cx)
                                     .text_color(muted)
                                     .flex_none()
                                     .child(entry.group),
@@ -443,11 +438,11 @@ impl Render for CommandLibrary {
                     .id("command-library-list")
                     .overflow_y_scroll(),
             )
-            .children(details)
+            .children(details.map(|panel| panel.mt(ui::density(cx).section_gap())))
             .children(
                 self.status
                     .clone()
-                    .map(|status| div().text_sm().text_color(muted).child(status)),
+                    .map(|status| div().body_text(cx).text_color(muted).child(status)),
             )
     }
 }
@@ -472,10 +467,10 @@ impl Workspace {
         if !crate::terminal_view::commands::valid_snippet(command) {
             return;
         }
-        let payload = catalog::powershell_payload(command);
-        if payload.len() > 30_000 {
+        if !catalog::payload_fits(command) {
             return;
         }
+        let payload = catalog::powershell_payload(command);
         if let Some(mut profile) = quick_shells()
             .iter()
             .find(|profile| profile.id == "builtin-powershell")

@@ -8,8 +8,10 @@ pub(crate) enum Part {
     BroadcastHeader(usize),
     TunnelForm,
     TunnelFields,
-    KubernetesResourceRow,
-    KubernetesPortRow,
+    ContextPicker,
+    NamespacePicker,
+    DestinationPicker,
+    KubernetesForwardRow,
     ForwardList,
     ForwardHeading,
     ForwardRow(usize),
@@ -23,6 +25,8 @@ pub(crate) enum Part {
     CommandPreview,
     ToolResult,
     Toolbar,
+    ResourcePanel,
+    LiveLogsPanel,
     ContextCard(usize),
     ContextHeader(usize),
     PodRow,
@@ -76,7 +80,8 @@ pub(crate) fn track(mut element: Div, part: Part, cx: &App) -> Div {
             Part::BroadcastColumns => matches!(bounds.as_slice(), [first, second, ..]
                 if visible(first) && visible(second) && first.right() < second.left()),
             Part::SettingsPage(_) => matches!(bounds.as_slice(), [title, panel]
-                if visible(title) && visible(panel) && title.bottom() < panel.top()
+                if visible(title) && visible(panel)
+                    && (panel.top() - title.bottom() - crate::ui::density(cx).section_gap()).abs() <= px(1.)
                     && (title.left() - panel.left()).abs() <= px(1.)),
             Part::SettingsStack(_) => {
                 bounds.len() >= 2
@@ -105,7 +110,11 @@ pub(crate) fn track(mut element: Div, part: Part, cx: &App) -> Div {
                 if visible(first) && visible(second) && visible(third)
                     && first.bottom() < second.top() && second.bottom() < third.top())
             }
-            Part::TunnelFields | Part::KubernetesResourceRow | Part::KubernetesPortRow => {
+            Part::ContextPicker | Part::NamespacePicker | Part::DestinationPicker => {
+                matches!(bounds.as_slice(), [left, right]
+                    if visible(left) && visible(right) && left.right() <= right.left() + px(1.))
+            }
+            Part::TunnelFields | Part::KubernetesForwardRow => {
                 // The picker and port fields may wrap onto a second line.
                 bounds.len() >= 3
                     && bounds.iter().all(visible)
@@ -130,6 +139,7 @@ pub(crate) fn track(mut element: Div, part: Part, cx: &App) -> Div {
                         .windows(2)
                         .all(|pair| pair[0].right() <= pair[1].left() + px(1.))
             }
+            Part::ResourcePanel | Part::LiveLogsPanel => bounds.first().is_some_and(visible),
             Part::ContextHeader(_) | Part::Toolbar => {
                 bounds.len() >= 3 && bounds.iter().take(3).all(visible)
             }
@@ -140,17 +150,70 @@ pub(crate) fn track(mut element: Div, part: Part, cx: &App) -> Div {
         }
         if matches!(
             part,
-            Part::SettingsPage(_)
+            Part::Toolbar
+                | Part::SettingsPage(_)
                 | Part::SettingsStack(_)
                 | Part::SettingsOption(_)
                 | Part::BroadcastColumns
                 | Part::TunnelFields
-                | Part::KubernetesResourceRow
+                | Part::KubernetesForwardRow
+                | Part::ContextPicker
+                | Part::NamespacePicker
+                | Part::DestinationPicker
         ) {
             probe.child_bounds.borrow_mut().insert(part, bounds);
         }
         probe.checks.borrow_mut().insert(part, plain && layout);
     })
+}
+
+pub(crate) fn forward_controls(cx: &App) -> anyhow::Result<[Bounds<Pixels>; 10]> {
+    let geometry = cx.global::<PlainRows>().child_bounds.borrow();
+    let fields = |part| {
+        require(cx, part)?;
+        geometry
+            .get(&part)
+            .map(Vec::as_slice)
+            .ok_or_else(|| anyhow::anyhow!("Missing {part:?}"))
+    };
+    let [_, _, service, resource, local, _, start] = fields(Part::KubernetesForwardRow)? else {
+        anyhow::bail!("Missing Kubernetes forwarding controls");
+    };
+    let pair = |part| {
+        let [first, second] = fields(part)? else {
+            anyhow::bail!("Missing picker or adjacent input for {part:?}");
+        };
+        Ok::<_, anyhow::Error>((*first, *second))
+    };
+    let (context, context_input) = pair(Part::ContextPicker)?;
+    let (namespace, namespace_input) = pair(Part::NamespacePicker)?;
+    let (remote, ports) = pair(Part::DestinationPicker)?;
+    Ok([
+        context,
+        context_input,
+        namespace,
+        namespace_input,
+        *service,
+        *resource,
+        *local,
+        remote,
+        ports,
+        *start,
+    ])
+}
+
+pub(crate) fn kubernetes_view_controls(cx: &App) -> anyhow::Result<[Point<Pixels>; 2]> {
+    require(cx, Part::Toolbar)?;
+    let geometry = cx.global::<PlainRows>().child_bounds.borrow();
+    let Some([_, resources, logs, ..]) = geometry.get(&Part::Toolbar).map(Vec::as_slice) else {
+        anyhow::bail!("Missing Resources or Live logs button in Kubernetes toolbar");
+    };
+    Ok([resources.center(), logs.center()])
+}
+
+pub(crate) fn kubernetes_panels(cx: &App) -> [bool; 2] {
+    let checks = cx.global::<PlainRows>().checks.borrow();
+    [Part::ResourcePanel, Part::LiveLogsPanel].map(|part| checks.get(&part) == Some(&true))
 }
 
 pub(crate) fn check_settings_alignment(
@@ -169,6 +232,11 @@ pub(crate) fn check_settings_alignment(
     anyhow::ensure!(
         left > px(0.) && right > px(0.) && (left - right).abs() <= px(2.),
         "{page} has uneven content margins: left {left:?}, right {right:?}"
+    );
+    anyhow::ensure!(
+        (left - crate::ui::density(cx).page()).abs() <= px(2.),
+        "{page} has unexpected page padding: {left:?} at {:?}",
+        content.size.width
     );
     for (part, children) in geometry.iter() {
         if !matches!(part, Part::SettingsStack(_) | Part::SettingsOption(_)) {
@@ -215,7 +283,7 @@ pub(crate) async fn verify_responsive(
             let metric = if let Some(kube) = forwarding {
                 check_forwards(cx, kube)?;
                 let fields = if kube {
-                    Part::KubernetesResourceRow
+                    Part::KubernetesForwardRow
                 } else {
                     Part::TunnelFields
                 };
@@ -260,8 +328,7 @@ pub(crate) async fn verify_responsive(
 
 pub(crate) fn check_forwards(cx: &App, kube: bool) -> anyhow::Result<()> {
     if kube {
-        require(cx, Part::KubernetesResourceRow)?;
-        require(cx, Part::KubernetesPortRow)?;
+        require(cx, Part::KubernetesForwardRow)?;
     } else {
         require(cx, Part::TunnelForm)?;
     }
