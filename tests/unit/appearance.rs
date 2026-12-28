@@ -21,3 +21,15 @@ fn ssh_and_ec2_icons_are_distinct_and_embedded() {
         assert!(std::str::from_utf8(&svg).unwrap().contains("<svg"));
     }
 }
+
+#[test]
+fn tab_regression_effects_are_anchored_to_the_bottom_across_tab_heights() {
+    for height in [24., 32., 48.] {
+        let bounds = Bounds::new(point(px(47.), px(13.)), size(px(144.), px(height)));
+        for depth in [0., 1., 2., 5., 11.] {
+            let y = tab_effect_y(&bounds, px(depth));
+            assert_eq!(y + px(depth), bounds.bottom());
+            assert!(y > bounds.center().y);
+        }
+    }
+}

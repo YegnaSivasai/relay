@@ -130,10 +130,27 @@ pub struct TerminalView {
     applied_theme: TerminalTheme,
     search_task: Option<Task<()>>,
     scroll_queue: Option<ScrollQueue>,
+    browser_request: Option<(usize, std::time::Instant)>,
     scroll_remainder: f32,
     scrollbar_visible: bool,
     scrollbar_dragging: bool,
     scrollbar_timer: Option<Task<()>>,
+}
+
+const CONNECTING_LABEL: &str = "Connecting…";
+
+fn ssh_status(user: &str, host: &str) -> String {
+    format!("SSH • {user}@{host}")
+}
+
+fn grid_dimensions(columns: usize, rows: usize) -> String {
+    format!("{columns} × {rows}")
+}
+
+fn terminal_canvas(production: bool, disconnected: bool, danger: Hsla) -> Div {
+    div().when(production || disconnected, |pane| {
+        pane.border_1().border_color(danger)
+    })
 }
 
 impl TerminalView {
@@ -211,6 +228,7 @@ impl TerminalView {
             applied_theme: TerminalTheme::default(),
             search_task: None,
             scroll_queue: None,
+            browser_request: None,
             scroll_remainder: 0.,
             scrollbar_visible: false,
             scrollbar_dragging: false,
@@ -507,7 +525,7 @@ impl TerminalView {
         self.readout = None;
         self.disconnected = false;
         self.ssh_reconnected_at = None;
-        self.status = Some("Connectingâ€¦".into());
+        self.status = Some(CONNECTING_LABEL.into());
         self.ssh_prompt = None;
         let (initial_size, geometry) = async_channel::bounded(1);
         self.initial_size = initial_size;
@@ -537,11 +555,21 @@ impl TerminalView {
             return;
         }
         if let Some(session) = &self.session {
+            let submitted = self.ssh_prompt.is_none() && text.ends_with('\r');
             self.status = match session.input(text) {
                 Ok(true) => None,
                 Ok(false) => Some("Terminal input queue is full".into()),
                 Err(error) => Some(error.to_string().into()),
             };
+            if submitted && self.status.is_none() {
+                let mut frame = self.frame.borrow_mut();
+                frame.command_enter();
+                self.browser_request = frame.viewport.and_then(|v| {
+                    let (row, _, _) = v.cursor?;
+                    (v.display_offset == 0 && !v.mode.contains(TermMode::ALT_SCREEN))
+                        .then(|| (v.history_size + row + 1, std::time::Instant::now()))
+                });
+            }
             self.reset_cursor_blink();
             cx.notify();
         }
@@ -631,7 +659,31 @@ impl TerminalView {
                         let mut frame = view.frame.borrow_mut();
                         frame.viewport = Some(viewport);
                         std::mem::swap(&mut frame.cells, &mut cells);
-                        view.commands.refresh_inline(&frame, cx);
+                        view.commands.refresh_inline(&mut frame, cx);
+                        frame.resolve_command_time();
+                        if let Some((first, started)) = view.browser_request {
+                            if started.elapsed() > std::time::Duration::from_secs(60)
+                                || viewport.mode.contains(TermMode::ALT_SCREEN)
+                            {
+                                view.browser_request = None;
+                            } else if viewport.display_offset == 0
+                                && let Some((cursor, _, _)) = viewport.cursor
+                                && let Some(rows) = frame.cells.get(
+                                    first.saturating_sub(viewport.history_size) * viewport.columns
+                                        ..cursor * viewport.columns,
+                                )
+                                && let Some(url) = aws_browser_link(rows, viewport.columns)
+                            {
+                                view.browser_request = None;
+                                if let Some(probe) =
+                                    cx.try_global::<crate::workspace_smoke::BrowserProbe>()
+                                {
+                                    probe.0.borrow_mut().push(url);
+                                } else {
+                                    cx.open_url(&url);
+                                }
+                            }
+                        }
                         changed = true;
                         App::notify(cx, view.grid.entity_id());
                     }
@@ -713,7 +765,8 @@ impl TerminalView {
                 self.send(text, cx);
                 if self.status.is_none() && !self.disconnected && self.session.is_some() {
                     if let Some(inline) = submission {
-                        self.commands.submitted(&self.frame.borrow(), inline);
+                        self.commands
+                            .submitted(&mut self.frame.borrow_mut(), inline);
                     }
                     self.commands.inline = next;
                 }
@@ -1120,7 +1173,7 @@ impl TerminalView {
 
     fn status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let connection = match &self.profile.transport {
-            Transport::Ssh(ssh) => format!("SSH â€¢ {}@{}", ssh.user, ssh.host),
+            Transport::Ssh(ssh) => ssh_status(&ssh.user, &ssh.host),
             Transport::Telnet { host, port } => format!("{host}:{port}"),
             _ => self.profile.name.clone(),
         };
@@ -1128,7 +1181,23 @@ impl TerminalView {
             .frame
             .borrow()
             .viewport
-            .map(|view| format!("{} Ã— {}", view.columns, view.rows));
+            .map(|view| grid_dimensions(view.columns, view.rows));
+        #[cfg(windows)]
+        let (connection, size) = match cx.try_global::<crate::workspace_smoke::ScreenFixture>() {
+            Some(fixture) if fixture.missing.get() => (
+                "SSH \u{10ffff} demo@example.invalid".to_owned(),
+                Some("176 \u{10ffff} 45".to_owned()),
+            ),
+            Some(fixture) if fixture.reference.get() => (
+                "SSH \u{2022} demo@example.invalid".to_owned(),
+                Some("176 \u{00d7} 45".to_owned()),
+            ),
+            Some(_) => (
+                ssh_status("demo", "example.invalid"),
+                Some(grid_dimensions(176, 45)),
+            ),
+            None => (connection, size),
+        };
         let focus = self.focus.clone();
         div()
             .id("terminal-statusbar")
@@ -1310,7 +1379,7 @@ impl Render for TerminalView {
             self.reset_cursor_blink();
         }
 
-        let mut terminal = div()
+        let mut terminal = terminal_canvas(self.production, self.disconnected, cx.theme().danger)
             .id("terminal-canvas")
             .role(Role::Terminal)
             .aria_label(format!("{} terminal", self.profile.name))
@@ -1319,13 +1388,6 @@ impl Render for TerminalView {
             )
             .key_context("Terminal")
             .track_focus(&self.focus)
-            .focus(|style| style.border_1().border_color(cx.theme().ring))
-            .border_1()
-            .border_color(cx.theme().background)
-            .when(self.production || self.disconnected, |pane| {
-                pane.border_color(cx.theme().danger)
-                    .focus(|style| style.border_color(cx.theme().danger))
-            })
             .size_full()
             .overflow_hidden()
             .on_key_down(cx.listener(Self::key_down))
@@ -1393,8 +1455,20 @@ impl Render for TerminalView {
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|view, _, _, _| {
-                    view.selection_anchor = None;
+                cx.listener(|view, event: &MouseUpEvent, _, cx| {
+                    if let Some(index) = view.selection_anchor.take()
+                        && view.selection.is_none()
+                        && !view.scrollbar_dragging
+                        && view.cell_at(event.position) == Some(index)
+                    {
+                        let frame = view.frame.borrow();
+                        if let Some(viewport) = frame.viewport
+                            && !viewport.mode.contains(TermMode::ALT_SCREEN)
+                            && let Some(url) = web_link_at(&frame.cells, viewport.columns, index)
+                        {
+                            cx.open_url(&url);
+                        }
+                    }
                     view.scrollbar_dragging = false;
                 }),
             )
@@ -1577,7 +1651,7 @@ impl Render for TerminalView {
         if let Some(status) = self
             .status
             .clone()
-            .or_else(|| connecting.then(|| "Connectingâ€¦".into()))
+            .or_else(|| connecting.then(|| CONNECTING_LABEL.into()))
         {
             pane = pane.child(
                 div()
@@ -1815,6 +1889,86 @@ fn terminal_key_text(key: &Keystroke, application_cursor: impl FnOnce() -> bool)
             Some(special.to_owned())
         }
     }
+}
+
+// Only follow the CLI's explicit browser handoff. Banners and ordinary links
+// remain clickable, and a partial network read must never launch a partial URL.
+fn aws_browser_link(cells: &[DisplayCell], columns: usize) -> Option<String> {
+    let mut prompted = false;
+    let mut line = String::new();
+    for row in cells.chunks_exact(columns) {
+        line.extend(row.iter().map(|cell| cell.character));
+        if row[columns - 1].flags.contains(CellFlags::WRAPLINE) {
+            continue;
+        }
+        let text = line.trim();
+        if prompted && !text.is_empty() {
+            let url = text.strip_prefix("https://")?;
+            let (host, path) = url.split_once('/')?;
+            if !host.split('.').all(|label| {
+                !label.is_empty()
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            }) || !text
+                .bytes()
+                .all(|b| b.is_ascii_graphic() && !matches!(b, b'\\' | b'"' | b'<' | b'>'))
+            {
+                return None;
+            }
+            let device = host.ends_with(".portal.amazonaws.com") && path == "#/device";
+            let authorize = host.starts_with("oidc.")
+                && host.ends_with(".amazonaws.com")
+                && path.starts_with("authorize?");
+            return (device || authorize).then(|| text.to_owned());
+        }
+        prompted |=
+            text.ends_with("open the following URL:") || text.ends_with("open the following URL.");
+        line.clear();
+    }
+    None
+}
+
+fn web_link_at(cells: &[DisplayCell], columns: usize, index: usize) -> Option<String> {
+    let separator = |cell: &DisplayCell| {
+        cell.character.is_whitespace()
+            || matches!(cell.character, '<' | '>' | '"' | '\'' | '`' | '\\')
+    };
+    if columns == 0 || separator(cells.get(index)?) {
+        return None;
+    }
+    let mut start = index;
+    while start > 0
+        && !separator(&cells[start - 1])
+        && (!start.is_multiple_of(columns) || cells[start - 1].flags.contains(CellFlags::WRAPLINE))
+    {
+        start -= 1;
+    }
+    let mut end = index + 1;
+    while end < cells.len()
+        && !separator(&cells[end])
+        && (!end.is_multiple_of(columns) || cells[end - 1].flags.contains(CellFlags::WRAPLINE))
+    {
+        end += 1;
+    }
+    let token: String = cells[start..end]
+        .iter()
+        .map(|cell| cell.character)
+        .collect();
+    let url = token
+        .trim_start_matches(['(', '[', '{'])
+        .trim_end_matches(['.', ',', ';', '!', ']', '}']);
+    let url = if url.ends_with(')') && url.matches(')').count() > url.matches('(').count() {
+        &url[..url.len() - 1]
+    } else {
+        url
+    };
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let host = rest.split(['/', '?', '#']).next()?;
+    (!host.is_empty() && !host.contains('@') && !url.chars().any(char::is_control))
+        .then(|| url.to_owned())
 }
 
 fn word_range(cells: &[DisplayCell], columns: usize, index: usize) -> Option<(usize, usize)> {

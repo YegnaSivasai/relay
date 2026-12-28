@@ -126,6 +126,13 @@ pub(super) fn run() {
     if smoke || workspace_smoke || directory.is_some() {
         layout_path = None;
     }
+    if !smoke
+        && !workspace_smoke
+        && !check_saved_logins
+        && let Err(error) = crate::settings::explorer::apply_default()
+    {
+        eprintln!("Could not register Open with Relay: {error}");
+    }
     let migration = if smoke || workspace_smoke {
         Ok(())
     } else {

@@ -220,7 +220,6 @@ impl Workspace {
                 })
                 .id("saved-connections-list")
                 .overflow_y_scroll();
-            list = list.child(ui::search(&self.connection_search, "Search connections"));
             list = self.connection_management(list, cx);
             if editor.is_none()
                 && let Some(status) = &self.login_status
@@ -318,22 +317,7 @@ impl Workspace {
             .overflow_y_scroll()
             .p(ui::density(cx).page());
         let Some((folder, managed, profile)) = details else {
-            return body.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .h_full()
-                    .gap(ui::space::SM)
-                    .child(
-                        div()
-                            .body_text(cx)
-                            .text_color(muted)
-                            .child("Select or add a connection"),
-                    )
-                    .child(self.add_connection_button("add-connection-empty", cx)),
-            );
+            return body;
         };
         let open = std::rc::Rc::new(profile.clone());
         let edit = open.clone();

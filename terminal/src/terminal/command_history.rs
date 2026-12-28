@@ -114,7 +114,24 @@ fn protect(data: &mut [u8], key: &str, encrypt: bool) -> anyhow::Result<Zeroizin
     }
 }
 
-fn load(path: &Path, key: &str) -> anyhow::Result<Vec<String>> {
+pub(super) fn local_timestamp() -> String {
+    let mut now = windows_sys::Win32::Foundation::SYSTEMTIME::default();
+    // SAFETY: GetLocalTime writes one SYSTEMTIME to the supplied buffer.
+    unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut now) };
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond
+    )
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(untagged)]
+enum Record {
+    Timed { command: String, timestamp: String },
+    Legacy(String),
+}
+
+fn load(path: &Path, key: &str) -> anyhow::Result<Vec<Record>> {
     if !path.try_exists()? {
         return Ok(Vec::new());
     }
@@ -123,10 +140,21 @@ fn load(path: &Path, key: &str) -> anyhow::Result<Vec<String>> {
         "History file too large"
     );
     let data = protect(&mut std::fs::read(path)?, key, false)?;
-    let mut entries: Vec<String> = serde_json::from_slice(&data)?;
-    entries.retain(|s| s.len() <= MAX_BYTES && crate::terminal_view::commands::learnable(s));
+    let mut entries: Vec<Record> = serde_json::from_slice(&data)?;
+    entries.retain(|record| {
+        let command = record.command();
+        command.len() <= MAX_BYTES && crate::terminal_view::commands::learnable(command)
+    });
     entries.truncate(LIMIT);
     Ok(entries)
+}
+
+impl Record {
+    fn command(&self) -> &str {
+        match self {
+            Self::Timed { command, .. } | Self::Legacy(command) => command,
+        }
+    }
 }
 
 fn promote(entries: &mut Vec<String>, command: String) {
@@ -138,7 +166,7 @@ fn promote(entries: &mut Vec<String>, command: String) {
     entries.truncate(LIMIT);
 }
 
-fn update(dir: &Path, key: &str, command: Option<String>) -> anyhow::Result<()> {
+fn update(dir: &Path, key: &str, command: Option<(String, String)>) -> anyhow::Result<()> {
     use std::io::Write;
     std::fs::create_dir_all(dir)?;
     // Serialize read/modify/replace across separate Relay processes.
@@ -150,12 +178,11 @@ fn update(dir: &Path, key: &str, command: Option<String>) -> anyhow::Result<()> 
         .open(dir.join("writer.lock"))?;
     lock.lock()?;
     let path = dir.join(key);
-    if let Some(command) = command {
+    if let Some((command, timestamp)) = command {
         let mut entries = load(&path, key)?;
-        if entries.first() == Some(&command) {
-            return Ok(());
-        }
-        promote(&mut entries, command);
+        entries.retain(|entry| entry.command() != command);
+        entries.insert(0, Record::Timed { command, timestamp });
+        entries.truncate(LIMIT);
         let mut data = Zeroizing::new(serde_json::to_vec(&entries)?);
         let encrypted = protect(&mut data, key, true)?;
         let mut file = tempfile::NamedTempFile::new_in(dir)?;
@@ -170,14 +197,26 @@ fn update(dir: &Path, key: &str, command: Option<String>) -> anyhow::Result<()> 
 #[derive(Default)]
 pub(crate) struct State {
     pub entries: Vec<String>,
+    timestamps: HashMap<String, String>,
     pub failed: bool,
     cleared: bool,
     generation: u64,
 }
 
+impl State {
+    pub fn timestamp(&self, command: &str) -> Option<&String> {
+        self.timestamps.get(command)
+    }
+
+    pub fn remove(&mut self, command: &str) {
+        self.entries.retain(|s| s != command);
+        self.timestamps.remove(command);
+    }
+}
+
 enum Action {
     Load,
-    Add(String),
+    Add(String, String),
     Clear,
 }
 
@@ -198,14 +237,20 @@ impl Job {
                         if state.entries.len() >= LIMIT {
                             break;
                         }
-                        if !state.entries.contains(&entry) {
-                            state.entries.push(entry);
+                        if !state.entries.iter().any(|s| s == entry.command()) {
+                            match entry {
+                                Record::Timed { command, timestamp } => {
+                                    state.timestamps.insert(command.clone(), timestamp);
+                                    state.entries.push(command);
+                                }
+                                Record::Legacy(command) => state.entries.push(command),
+                            }
                         }
                     }
                 }
                 Ok(())
             }
-            Action::Add(command) => update(dir, &self.key, Some(command)),
+            Action::Add(command, timestamp) => update(dir, &self.key, Some((command, timestamp))),
             Action::Clear => update(dir, &self.key, None),
         }
     }
@@ -304,11 +349,19 @@ impl History {
         if persist && !crate::terminal_view::commands::learnable(&command) {
             return;
         }
+        let timestamp = local_timestamp();
+        let mut state = self.read();
+        if state.entries.len() == LIMIT && !state.entries.contains(&command) {
+            let oldest = state.entries.pop().unwrap();
+            state.timestamps.remove(&oldest);
+        }
+        state.timestamps.insert(command.clone(), timestamp.clone());
         if persist && self.store.is_some() {
-            promote(&mut self.read().entries, command.clone());
-            self.enqueue(Action::Add(command));
+            promote(&mut state.entries, command.clone());
+            drop(state);
+            self.enqueue(Action::Add(command, timestamp));
         } else {
-            promote(&mut self.read().entries, command);
+            promote(&mut state.entries, command);
         }
     }
 
@@ -316,6 +369,7 @@ impl History {
         {
             let mut state = self.read();
             state.entries.clear();
+            state.timestamps.clear();
             state.cleared = true;
             state.generation += 1;
         }

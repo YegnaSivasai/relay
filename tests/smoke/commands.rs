@@ -1,5 +1,357 @@
 use super::*;
 
+#[derive(Default)]
+struct CommandProbe {
+    target: String,
+    saved: bool,
+    timestamp: std::cell::RefCell<Option<String>>,
+    point: std::cell::Cell<Option<Point<Pixels>>>,
+    answer: std::cell::Cell<Option<usize>>,
+    prompts: std::cell::Cell<usize>,
+}
+
+impl Global for CommandProbe {}
+
+pub(super) fn track_suggestion(
+    row: Div,
+    command: &str,
+    saved: bool,
+    timestamp: Option<&String>,
+    cx: &App,
+) -> Div {
+    let Some(probe) = cx.try_global::<CommandProbe>() else {
+        return row;
+    };
+    if probe.target != command || probe.saved != saved {
+        return row;
+    }
+    let timestamp = timestamp.cloned();
+    row.on_children_prepainted(move |children, _, cx| {
+        if let Some(probe) = cx.try_global::<CommandProbe>() {
+            probe.point.set(children.first().map(Bounds::center));
+            let aligned = matches!(children.as_slice(), [label, stamp]
+                if label.right() <= stamp.left() && stamp.size.width > px(0.)
+                    && (label.center().y - stamp.center().y).abs() <= px(1.));
+            probe
+                .timestamp
+                .replace(timestamp.clone().filter(|_| aligned));
+        }
+    })
+}
+
+pub(super) fn prompt_response(text: &str, cx: &App) -> Option<usize> {
+    if text != "echo relayguard shutdown\r" {
+        return None;
+    }
+    let probe = cx.try_global::<CommandProbe>()?;
+    probe.prompts.set(probe.prompts.get() + 1);
+    Some(probe.answer.take().unwrap_or(0))
+}
+
+fn output_lines(view: &TerminalView, expected: &str) -> usize {
+    let frame = view.frame.borrow();
+    let Some(viewport) = frame.viewport else {
+        return 0;
+    };
+    frame
+        .cells
+        .chunks_exact(viewport.columns)
+        .filter(|row| {
+            let line: String = row.iter().map(|cell| cell.character).collect();
+            line.trim_end() == expected
+        })
+        .count()
+}
+
+async fn show_suggestion(
+    terminal: &Entity<TerminalView>,
+    path: &std::path::Path,
+    command: &str,
+    saved: bool,
+    answer: Option<usize>,
+    cx: &mut AsyncWindowContext,
+) -> anyhow::Result<()> {
+    cx.update(|window, cx| {
+        cx.set_global(CommandProbe {
+            target: command.to_owned(),
+            saved,
+            answer: std::cell::Cell::new(answer),
+            ..Default::default()
+        });
+        terminal.update(cx, |view, cx| {
+            view.open_commands(Ok(path.to_owned()), window, cx);
+            view.commands
+                .editor
+                .as_ref()
+                .unwrap()
+                .update(cx, |field, cx| {
+                    field.set_value(command.to_owned(), window, cx);
+                });
+            cx.notify();
+        });
+    })?;
+    crate::workspace_smoke::painted(cx).await
+}
+
+async fn click_suggestion(
+    terminal: &Entity<TerminalView>,
+    path: &std::path::Path,
+    command: &str,
+    saved: bool,
+    answer: Option<usize>,
+    cx: &mut AsyncWindowContext,
+) -> anyhow::Result<()> {
+    show_suggestion(terminal, path, command, saved, answer, cx).await?;
+    cx.update(|window, cx| {
+        let position = cx
+            .global::<CommandProbe>()
+            .point
+            .get()
+            .ok_or_else(|| anyhow::anyhow!("Missing command row: {command} (saved={saved})"))?;
+        for event in [
+            PlatformInput::MouseDown(MouseDownEvent {
+                position,
+                click_count: 1,
+                ..Default::default()
+            }),
+            PlatformInput::MouseUp(MouseUpEvent {
+                position,
+                click_count: 1,
+                ..Default::default()
+            }),
+        ] {
+            window.dispatch_event(event, cx);
+        }
+        Ok::<_, anyhow::Error>(())
+    })??;
+    crate::workspace_smoke::painted(cx).await
+}
+
+async fn recent_timestamp(
+    terminal: &Entity<TerminalView>,
+    path: &std::path::Path,
+    command: &str,
+    cx: &mut AsyncWindowContext,
+) -> anyhow::Result<String> {
+    show_suggestion(terminal, path, command, false, None, cx).await?;
+    cx.update(|window, cx| {
+        let stamp = cx
+            .global::<CommandProbe>()
+            .timestamp
+            .take()
+            .ok_or_else(|| {
+                anyhow::anyhow!("Missing or misaligned Recent timestamp for {command}")
+            })?;
+        anyhow::ensure!(
+            stamp.len() == 19
+                && stamp.bytes().enumerate().all(|(i, b)| match i {
+                    4 | 7 => b == b'-',
+                    10 => b == b' ',
+                    13 | 16 => b == b':',
+                    _ => b.is_ascii_digit(),
+                }),
+            "Invalid Recent timestamp: {stamp:?}"
+        );
+        terminal.update(cx, |view, cx| view.toggle_commands(window, cx));
+        Ok::<_, anyhow::Error>(stamp)
+    })?
+}
+
+async fn verify_command_clicks(
+    terminal: &Entity<TerminalView>,
+    path: &std::path::Path,
+    cx: &mut AsyncWindowContext,
+) -> anyhow::Result<()> {
+    const SAVED: &str = "echo relaysaved";
+    const RECENT: &str = "echo relayrecent";
+    const TEMPLATE: &str = "echo {{value}}";
+    // The guard recognizes the word shutdown, but cmd only echoes the word.
+    const GUARDED: &str = "echo relayguard shutdown";
+    crate::write_json(
+        path,
+        &[
+            SAVED,
+            TEMPLATE,
+            GUARDED,
+            "echo relaybarrier",
+            "echo {{Name}}",
+        ],
+    )?;
+    let previous = cx.update(|_, cx| {
+        let view = terminal.read(cx);
+        view.commands.history.remember(RECENT.to_owned(), false);
+        view.production
+    })?;
+    for (command, saved, output) in [(SAVED, true, "relaysaved"), (RECENT, false, "relayrecent")] {
+        click_suggestion(terminal, path, command, saved, None, cx).await?;
+        wait_for_terminal(terminal, cx, "Click did not submit the command", |view| {
+            view.commands.editor.is_none() && at_end(view, ">") && output_lines(view, output) == 1
+        })
+        .await?;
+    }
+    let first = recent_timestamp(terminal, path, RECENT, cx).await?;
+    // The displayed clock has one-second resolution.
+    cx.background_executor()
+        .timer(std::time::Duration::from_millis(1100))
+        .await;
+    click_suggestion(terminal, path, RECENT, false, None, cx).await?;
+    wait_for_terminal(
+        terminal,
+        cx,
+        "Repeated Recent command did not run",
+        |view| {
+            view.commands.editor.is_none()
+                && at_end(view, ">")
+                && output_lines(view, "relayrecent") == 2
+        },
+    )
+    .await?;
+    let second = recent_timestamp(terminal, path, RECENT, cx).await?;
+    anyhow::ensure!(
+        second > first,
+        "Recent timestamp did not advance: {first} -> {second}"
+    );
+    println!("GPUI Recent command timestamp rendered and advanced after rerun");
+    click_suggestion(terminal, path, "echo {{Name}}", true, None, cx).await?;
+    cx.update(|window, cx| {
+        terminal.update(cx, |view, cx| {
+            anyhow::ensure!(
+                view.commands.editor.is_some() && at_end(view, ">"),
+                "Named template was submitted without its parameters"
+            );
+            view.toggle_commands(window, cx);
+            Ok::<_, anyhow::Error>(())
+        })
+    })??;
+    click_suggestion(terminal, path, TEMPLATE, true, None, cx).await?;
+    cx.update(|window, cx| {
+        let view = terminal.read(cx);
+        let value = view
+            .commands
+            .value
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Template ran before a value was supplied"))?;
+        anyhow::ensure!(
+            value.focus_handle(cx).is_focused(window) && value.read(cx).value().is_empty(),
+            "Expected an empty focused template value"
+        );
+        anyhow::ensure!(
+            at_end(view, ">"),
+            "Template changed the prompt before submission"
+        );
+        Ok::<_, anyhow::Error>(())
+    })??;
+    // Synthetic keydowns do not reliably generate Windows text input for GPUI fields.
+    cx.update(|window, cx| {
+        let value = terminal.read(cx).commands.value.as_ref().unwrap().clone();
+        value.update(cx, |field, cx| field.set_value("relaytemplate", window, cx));
+    })?;
+    crate::workspace_smoke::painted(cx).await?;
+    crate::connections_smoke::press(cx, &["enter"]).await?;
+    wait_for_terminal(terminal, cx, "Expanded template did not execute", |view| {
+        view.commands.editor.is_none()
+            && at_end(view, ">")
+            && output_lines(view, "relaytemplate") == 1
+    })
+    .await?;
+    cx.update(|_, cx| terminal.update(cx, |view, _| view.production = true))?;
+    for answer in [0, 1] {
+        click_suggestion(terminal, path, GUARDED, true, Some(answer), cx).await?;
+        cx.update(|_, cx| {
+            let probe = cx.global::<CommandProbe>();
+            anyhow::ensure!(
+                probe.prompts.get() == 1 && probe.answer.get().is_none(),
+                "Expected exactly one production confirmation"
+            );
+            Ok::<_, anyhow::Error>(())
+        })??;
+        if answer == 0 {
+            // A subsequent command is a FIFO barrier for the cancelled input.
+            click_suggestion(terminal, path, "echo relaybarrier", true, None, cx).await?;
+            wait_for_terminal(
+                terminal,
+                cx,
+                "Shell did not resume after cancellation",
+                |view| at_end(view, ">") && output_lines(view, "relaybarrier") == 1,
+            )
+            .await?;
+            cx.update(|_, cx| {
+                anyhow::ensure!(
+                    output_lines(terminal.read(cx), "relayguard shutdown") == 0,
+                    "Cancelled command ran"
+                );
+                Ok::<_, anyhow::Error>(())
+            })??;
+        } else {
+            wait_for_terminal(terminal, cx, "Confirmed command did not run", |view| {
+                at_end(view, ">") && output_lines(view, "relayguard shutdown") == 1
+            })
+            .await?;
+        }
+    }
+    cx.update(|_, cx| {
+        terminal.update(cx, |view, _| view.production = previous);
+        cx.remove_global::<CommandProbe>();
+    })?;
+    println!(
+        "GPUI Saved and Recent command clicks, template entry and production Cancel/Continue passed"
+    );
+    Ok(())
+}
+
+async fn verify_wrapped_sso(
+    terminal: &Entity<TerminalView>,
+    cx: &mut AsyncWindowContext,
+) -> anyhow::Result<()> {
+    use crate::workspace_smoke::BrowserProbe;
+    let columns = cx
+        .update(|_, cx| terminal.read(cx).frame.borrow().viewport.map(|v| v.columns))?
+        .ok_or_else(|| anyhow::anyhow!("Missing terminal viewport for AWS smoke"))?;
+    let url = format!(
+        "https://oidc.us-east-1.amazonaws.com/authorize?client_id={}&state=fixture",
+        "x".repeat(columns)
+    );
+    cx.update(|_, cx| {
+        cx.set_global(BrowserProbe::default());
+        terminal.update(cx, |view, cx| {
+            // Use cmd.exe to emit the URL through ConPTY, including a real soft wrap.
+            view.send(format!("echo If the browser does not open, open the following URL:&echo {}&echo relayawsdone\r", url.replace('&', "^&")), cx);
+        });
+    })?;
+    wait_for_terminal(terminal, cx, "AWS fixture did not finish", |view| {
+        at_end(view, ">") && output_lines(view, "relayawsdone") == 1
+    })
+    .await?;
+    // Go straight to ConPTY so another Enter cannot reset the browser guard.
+    cx.update(|_, cx| {
+        let session = terminal
+            .read(cx)
+            .session
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Missing AWS smoke shell"))?;
+        anyhow::ensure!(
+            session.input("echo relayawsagain\r".into())?,
+            "AWS smoke input queue full"
+        );
+        Ok::<_, anyhow::Error>(())
+    })??;
+    wait_for_terminal(terminal, cx, "AWS repaint fixture did not finish", |view| {
+        at_end(view, ">") && output_lines(view, "relayawsagain") == 1
+    })
+    .await?;
+    cx.update(|_, cx| {
+        let requests = cx.remove_global::<BrowserProbe>().0.into_inner();
+        anyhow::ensure!(
+            requests == [url],
+            "Expected exactly one complete wrapped AWS browser request, got {} requests",
+            requests.len()
+        );
+        Ok::<_, anyhow::Error>(())
+    })??;
+    println!("GPUI wrapped AWS SSO link opened exactly once");
+    Ok(())
+}
+
 impl TerminalView {
     pub(crate) async fn verify_commands(
         terminal: &Entity<Self>,
@@ -94,6 +446,16 @@ impl TerminalView {
         )
         .await?;
         println!("GPUI terminal inline completion accepted with Tab without execution");
+        crate::connections_smoke::press(cx, &["escape"]).await?;
+        wait_for_terminal(
+            terminal,
+            cx,
+            "Could not clear the completed command",
+            |view| at_end(view, ">"),
+        )
+        .await?;
+        verify_command_clicks(terminal, &path, cx).await?;
+        verify_wrapped_sso(terminal, cx).await?;
         Ok(())
     }
 }

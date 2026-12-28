@@ -6,7 +6,7 @@ const LOGIN: &str = "connections-smoke";
 
 #[derive(Default)]
 pub(super) struct Probe {
-    points: RefCell<HashMap<&'static str, Point<Pixels>>>,
+    pub(super) points: RefCell<HashMap<&'static str, Point<Pixels>>>,
     columns: RefCell<Vec<Bounds<Pixels>>>,
     ssh_fields: RefCell<[Option<Bounds<Pixels>>; 4]>,
     toolbar_edges: Cell<Option<(Pixels, Pixels)>>,
@@ -44,6 +44,22 @@ pub(super) fn track(element: Div, control: &'static str, child: usize, cx: &App)
     }
     element.on_children_prepainted(move |bounds, _, cx| {
         let probe = cx.global::<Probe>();
+        // The launcher follows the optional arrows and the new-tab button.
+        let child = if control == "launcher" {
+            let mut points = probe.points.borrow_mut();
+            points.remove("previous tab");
+            points.remove("next tab");
+            let launcher = bounds.len().saturating_sub(1);
+            for (name, button) in ["previous tab", "next tab"]
+                .into_iter()
+                .zip(bounds.iter().take(launcher.saturating_sub(1)))
+            {
+                points.insert(name, button.center());
+            }
+            launcher
+        } else {
+            child
+        };
         if let Some(target) = bounds.get(child) {
             probe.points.borrow_mut().insert(control, target.center());
         }
