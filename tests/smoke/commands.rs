@@ -4,6 +4,7 @@ use super::*;
 struct CommandProbe {
     target: String,
     saved: bool,
+    timestamp: std::cell::RefCell<Option<String>>,
     point: std::cell::Cell<Option<Point<Pixels>>>,
     answer: std::cell::Cell<Option<usize>>,
     prompts: std::cell::Cell<usize>,
@@ -11,16 +12,29 @@ struct CommandProbe {
 
 impl Global for CommandProbe {}
 
-pub(super) fn track_suggestion(row: Div, command: &str, saved: bool, cx: &App) -> Div {
+pub(super) fn track_suggestion(
+    row: Div,
+    command: &str,
+    saved: bool,
+    timestamp: Option<&String>,
+    cx: &App,
+) -> Div {
     let Some(probe) = cx.try_global::<CommandProbe>() else {
         return row;
     };
     if probe.target != command || probe.saved != saved {
         return row;
     }
-    row.on_children_prepainted(|children, _, cx| {
+    let timestamp = timestamp.cloned();
+    row.on_children_prepainted(move |children, _, cx| {
         if let Some(probe) = cx.try_global::<CommandProbe>() {
-            probe.point.set(children.get(1).map(Bounds::center));
+            probe.point.set(children.first().map(Bounds::center));
+            let aligned = matches!(children.as_slice(), [label, stamp]
+                if label.right() <= stamp.left() && stamp.size.width > px(0.)
+                    && (label.center().y - stamp.center().y).abs() <= px(1.));
+            probe
+                .timestamp
+                .replace(timestamp.clone().filter(|_| aligned));
         }
     })
 }
@@ -49,7 +63,7 @@ fn output_lines(view: &TerminalView, expected: &str) -> usize {
         .count()
 }
 
-async fn click_suggestion(
+async fn show_suggestion(
     terminal: &Entity<TerminalView>,
     path: &std::path::Path,
     command: &str,
@@ -76,7 +90,18 @@ async fn click_suggestion(
             cx.notify();
         });
     })?;
-    crate::workspace_smoke::painted(cx).await?;
+    crate::workspace_smoke::painted(cx).await
+}
+
+async fn click_suggestion(
+    terminal: &Entity<TerminalView>,
+    path: &std::path::Path,
+    command: &str,
+    saved: bool,
+    answer: Option<usize>,
+    cx: &mut AsyncWindowContext,
+) -> anyhow::Result<()> {
+    show_suggestion(terminal, path, command, saved, answer, cx).await?;
     cx.update(|window, cx| {
         let position = cx
             .global::<CommandProbe>()
@@ -100,6 +125,36 @@ async fn click_suggestion(
         Ok::<_, anyhow::Error>(())
     })??;
     crate::workspace_smoke::painted(cx).await
+}
+
+async fn recent_timestamp(
+    terminal: &Entity<TerminalView>,
+    path: &std::path::Path,
+    command: &str,
+    cx: &mut AsyncWindowContext,
+) -> anyhow::Result<String> {
+    show_suggestion(terminal, path, command, false, None, cx).await?;
+    cx.update(|window, cx| {
+        let stamp = cx
+            .global::<CommandProbe>()
+            .timestamp
+            .take()
+            .ok_or_else(|| {
+                anyhow::anyhow!("Missing or misaligned Recent timestamp for {command}")
+            })?;
+        anyhow::ensure!(
+            stamp.len() == 19
+                && stamp.bytes().enumerate().all(|(i, b)| match i {
+                    4 | 7 => b == b'-',
+                    10 => b == b' ',
+                    13 | 16 => b == b':',
+                    _ => b.is_ascii_digit(),
+                }),
+            "Invalid Recent timestamp: {stamp:?}"
+        );
+        terminal.update(cx, |view, cx| view.toggle_commands(window, cx));
+        Ok::<_, anyhow::Error>(stamp)
+    })?
 }
 
 async fn verify_command_clicks(
@@ -134,6 +189,29 @@ async fn verify_command_clicks(
         })
         .await?;
     }
+    let first = recent_timestamp(terminal, path, RECENT, cx).await?;
+    // The displayed clock has one-second resolution.
+    cx.background_executor()
+        .timer(std::time::Duration::from_millis(1100))
+        .await;
+    click_suggestion(terminal, path, RECENT, false, None, cx).await?;
+    wait_for_terminal(
+        terminal,
+        cx,
+        "Repeated Recent command did not run",
+        |view| {
+            view.commands.editor.is_none()
+                && at_end(view, ">")
+                && output_lines(view, "relayrecent") == 2
+        },
+    )
+    .await?;
+    let second = recent_timestamp(terminal, path, RECENT, cx).await?;
+    anyhow::ensure!(
+        second > first,
+        "Recent timestamp did not advance: {first} -> {second}"
+    );
+    println!("GPUI Recent command timestamp rendered and advanced after rerun");
     click_suggestion(terminal, path, "echo {{Name}}", true, None, cx).await?;
     cx.update(|window, cx| {
         terminal.update(cx, |view, cx| {
@@ -218,6 +296,59 @@ async fn verify_command_clicks(
     println!(
         "GPUI Saved and Recent command clicks, template entry and production Cancel/Continue passed"
     );
+    Ok(())
+}
+
+async fn verify_wrapped_sso(
+    terminal: &Entity<TerminalView>,
+    cx: &mut AsyncWindowContext,
+) -> anyhow::Result<()> {
+    use crate::workspace_smoke::BrowserProbe;
+    let columns = cx
+        .update(|_, cx| terminal.read(cx).frame.borrow().viewport.map(|v| v.columns))?
+        .ok_or_else(|| anyhow::anyhow!("Missing terminal viewport for AWS smoke"))?;
+    let url = format!(
+        "https://oidc.us-east-1.amazonaws.com/authorize?client_id={}&state=fixture",
+        "x".repeat(columns)
+    );
+    cx.update(|_, cx| {
+        cx.set_global(BrowserProbe::default());
+        terminal.update(cx, |view, cx| {
+            // Use cmd.exe to emit the URL through ConPTY, including a real soft wrap.
+            view.send(format!("echo If the browser does not open, open the following URL:&echo {}&echo relayawsdone\r", url.replace('&', "^&")), cx);
+        });
+    })?;
+    wait_for_terminal(terminal, cx, "AWS fixture did not finish", |view| {
+        at_end(view, ">") && output_lines(view, "relayawsdone") == 1
+    })
+    .await?;
+    // Go straight to ConPTY so another Enter cannot reset the browser guard.
+    cx.update(|_, cx| {
+        let session = terminal
+            .read(cx)
+            .session
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Missing AWS smoke shell"))?;
+        anyhow::ensure!(
+            session.input("echo relayawsagain\r".into())?,
+            "AWS smoke input queue full"
+        );
+        Ok::<_, anyhow::Error>(())
+    })??;
+    wait_for_terminal(terminal, cx, "AWS repaint fixture did not finish", |view| {
+        at_end(view, ">") && output_lines(view, "relayawsagain") == 1
+    })
+    .await?;
+    cx.update(|_, cx| {
+        let requests = cx.remove_global::<BrowserProbe>().0.into_inner();
+        anyhow::ensure!(
+            requests == [url],
+            "Expected exactly one complete wrapped AWS browser request, got {} requests",
+            requests.len()
+        );
+        Ok::<_, anyhow::Error>(())
+    })??;
+    println!("GPUI wrapped AWS SSO link opened exactly once");
     Ok(())
 }
 
@@ -324,6 +455,7 @@ impl TerminalView {
         )
         .await?;
         verify_command_clicks(terminal, &path, cx).await?;
+        verify_wrapped_sso(terminal, cx).await?;
         Ok(())
     }
 }

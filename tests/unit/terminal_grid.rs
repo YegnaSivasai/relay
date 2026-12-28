@@ -47,3 +47,39 @@ fn terminal_render_preserves_decorated_spaces_and_combining_marks() {
     assert_eq!(row_content(&cells, 0x123456, 0, None).unwrap().0.len(), 8);
     assert!(has_visible_text(cells[7]));
 }
+
+#[test]
+fn powershell_timestamp_survives_delayed_echo_and_prompt_redraw() {
+    let prompt = r"PS C:\Users\fixture> ";
+    let mut frame = super::Frame {
+        cells: vec![blank(); 160],
+        viewport: Some(super::Viewport {
+            revision: 1,
+            columns: 80,
+            rows: 2,
+            cursor: Some((0, prompt.len(), super::CursorShape::Beam)),
+            cursor_blinking: false,
+            display_offset: 0,
+            history_size: 0,
+            ended: false,
+            mode: crate::terminal_core::TermMode::empty(),
+            background: 0x123456,
+            cursor_color: 0xffffff,
+            selection_color: None,
+        }),
+        ..Default::default()
+    };
+    for (cell, ch) in frame.cells.iter_mut().zip(prompt.chars()) {
+        cell.character = ch;
+    }
+    frame.command_enter();
+    frame.resolve_command_time();
+    assert!(frame.command_times.is_empty());
+    frame.cells[prompt.len()].character = 'l';
+    frame.cells[prompt.len() + 1].character = 's';
+    frame.viewport.as_mut().unwrap().cursor = Some((1, 0, super::CursorShape::Beam));
+    frame.resolve_command_time();
+    assert_eq!(frame.command_times.len(), 1);
+    assert_eq!(frame.command_times[0].line, 0);
+    assert_eq!(frame.command_times[0].label.len(), 8);
+}

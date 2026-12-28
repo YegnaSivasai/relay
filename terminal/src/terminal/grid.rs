@@ -40,6 +40,8 @@ pub struct Frame {
     pub cells: Vec<DisplayCell>,
     pub bounds: Option<Bounds<Pixels>>,
     paint_text: String,
+    command_times: std::collections::VecDeque<CommandTime>,
+    pending_command: Option<CommandSubmission>,
     resizing: bool,
     requested_size: Option<(u16, u16)>,
     smoke_reported: bool,
@@ -56,6 +58,128 @@ impl Frame {
     pub fn has_blinking_cursor(&self) -> bool {
         self.viewport
             .is_some_and(|view| view.cursor.is_some() && view.cursor_blinking && !view.ended)
+    }
+}
+
+struct CommandSubmission {
+    line: usize,
+    columns: usize,
+    prompt_end: usize,
+    prompt_hash: u64,
+    submitted: std::time::Instant,
+    time: String,
+}
+
+struct CommandTime {
+    line: usize,
+    fingerprint: u64,
+    label: SharedString,
+}
+
+fn line_fingerprint(cells: &[DisplayCell]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    for cell in cells {
+        cell.character.hash(&mut hash);
+    }
+    hash.finish()
+}
+
+impl Frame {
+    pub(super) fn command_enter(&mut self) {
+        self.pending_command = None;
+        let Some(view) = self.viewport else { return };
+        if view.display_offset != 0
+            || view
+                .mode
+                .contains(crate::terminal_core::TermMode::ALT_SCREEN)
+        {
+            return;
+        }
+        let Some((row, col, _)) = view.cursor else {
+            return;
+        };
+        let start = row * view.columns;
+        let cells = &self.cells[start..start + col];
+        let Some(prompt) = cells
+            .iter()
+            .position(|cell| matches!(cell.character, '$' | '#' | '>' | '%' | '❯'))
+        else {
+            return;
+        };
+        let prompt_end = prompt + 1;
+        self.pending_command = Some(CommandSubmission {
+            line: view.history_size + row,
+            columns: view.columns,
+            prompt_end,
+            prompt_hash: line_fingerprint(&cells[..prompt_end]),
+            submitted: std::time::Instant::now(),
+            time: crate::command_history::local_timestamp(),
+        });
+    }
+
+    pub(super) fn resolve_command_time(&mut self) {
+        let Some(pending) = self.pending_command.take() else {
+            return;
+        };
+        let Some(view) = self.viewport else { return };
+        if pending.columns != view.columns
+            || view.display_offset != 0
+            || view
+                .mode
+                .contains(crate::terminal_core::TermMode::ALT_SCREEN)
+            || pending.submitted.elapsed() > std::time::Duration::from_secs(30)
+        {
+            return;
+        }
+        let Some(row) = pending.line.checked_sub(view.history_size) else {
+            return;
+        };
+        if row >= view.rows {
+            return;
+        }
+        if view.cursor.is_none_or(|(r, _, _)| r == row) {
+            self.pending_command = Some(pending);
+            return;
+        }
+        let start = row * view.columns;
+        let cells = &self.cells[start..start + view.columns];
+        if line_fingerprint(&cells[..pending.prompt_end]) == pending.prompt_hash
+            && cells[pending.prompt_end..]
+                .iter()
+                .any(|cell| cell.character != ' ')
+        {
+            self.mark_command_at(row, pending.time);
+        }
+    }
+
+    pub(super) fn mark_command(&mut self, row: usize) {
+        // A pending echo already carries the time captured on Enter.
+        if self.pending_command.is_none() {
+            self.mark_command_at(row, crate::command_history::local_timestamp());
+        }
+    }
+
+    fn mark_command_at(&mut self, row: usize, timestamp: String) {
+        let Some(view) = self.viewport else { return };
+        let line = view.history_size + row;
+        let cells = &self.cells[row * view.columns..(row + 1) * view.columns];
+        let fingerprint = line_fingerprint(cells);
+        while self
+            .command_times
+            .back()
+            .is_some_and(|entry| entry.line >= line)
+        {
+            self.command_times.pop_back();
+        }
+        if self.command_times.len() >= 512 {
+            self.command_times.pop_front();
+        }
+        self.command_times.push_back(CommandTime {
+            line,
+            fingerprint,
+            label: timestamp[11..].to_owned().into(),
+        });
     }
 }
 
@@ -255,6 +379,59 @@ fn paint_grid(
             };
             (background, foreground)
         });
+        // Paint separately so copying a command never includes its time.
+        if !view
+            .mode
+            .contains(crate::terminal_core::TermMode::ALT_SCREEN)
+            && !typography.layout.hide_command_times
+            && view.columns >= 10
+        {
+            let top = view.history_size.saturating_sub(view.display_offset);
+            for stamp in frame.command_times.iter().rev() {
+                if stamp.line < top {
+                    break;
+                }
+                let row = stamp.line - top;
+                if row >= view.rows || view.cursor.is_some_and(|(r, _, _)| r == row) {
+                    continue;
+                }
+                let start = row * view.columns;
+                let cells = &frame.cells[start..start + view.columns];
+                if cells[view.columns - 10..]
+                    .iter()
+                    .any(|c| c.character != ' ' || c.background != default_background)
+                    || line_fingerprint(cells) != stamp.fingerprint
+                {
+                    continue;
+                }
+                let run = TextRun {
+                    len: stamp.label.len(),
+                    font: typography.font(),
+                    color: Hsla::from(rgb(view.cursor_color)).opacity(0.7),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let line = window.text_system().shape_line(
+                    stamp.label.clone(),
+                    typography.font_size_px(),
+                    &[run],
+                    Some(typography.cell.width),
+                );
+                let origin = point(
+                    bounds.origin.x + typography.cell.width * (view.columns - 8) as f32,
+                    bounds.origin.y + typography.cell.height * row as f32,
+                );
+                let _ = line.paint(
+                    origin,
+                    typography.cell.height,
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
+            }
+        }
         let text = &mut frame.paint_text;
         for (row, cells) in frame.cells.chunks_exact(view.columns).enumerate() {
             let index = row * view.columns;

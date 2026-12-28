@@ -10,16 +10,21 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         drawer = drawer.child(
-            connections_smoke::track(div(), "add connection", 1, cx)
+            connections_smoke::track(div(), "add connection", 2, cx)
                 .flex()
-                .flex_wrap()
                 .items_center()
-                .justify_between()
                 .gap(ui::space::XS)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(ui::search(&self.connection_search, "Search connections")),
+                )
                 .child(
                     ui::button("new-connection-folder")
                         .icon(Icon::default().path("icons/folder-plus.svg"))
-                        .label("New folder")
+                        .accessibility_label("New folder")
+                        .tooltip("New folder")
                         .disabled(!self.logins_writable || self.connection_folder_input.is_some())
                         .on_click(cx.listener(|workspace, _, window, cx| {
                             workspace.edit_connection_folder(None, window, cx);
@@ -113,7 +118,8 @@ impl Workspace {
         ui::button(id)
             .primary()
             .icon(Icon::default().path(appearance::NEW_TAB))
-            .label("Add connection")
+            .accessibility_label("Add connection")
+            .tooltip("Add connection")
             .disabled(!self.logins_writable)
             .dropdown_menu(move |mut menu, _, _| {
                 for (label, ec2) in [("Add SSH login", false), ("Add EC2 login", true)] {
@@ -188,17 +194,13 @@ impl Workspace {
         if let Some(probe) = cx.try_global::<connections_smoke::Probe>() {
             probe.record_connections(&connections);
         }
-        if connections.is_empty() {
+        if searching && connections.is_empty() {
             drawer = drawer.child(
                 div()
                     .py(ui::density(cx).control_gap())
                     .body_text(cx)
                     .text_color(cx.theme().muted_foreground)
-                    .child(if searching {
-                        "No matching connections"
-                    } else {
-                        "No saved connections"
-                    }),
+                    .child("No matching connections"),
             );
         }
         let hidden = self

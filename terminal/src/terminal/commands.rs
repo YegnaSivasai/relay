@@ -317,7 +317,7 @@ impl Commands {
 
     // Only learn a submitted line that the shell echoed at the original prompt.
     // The final echo can arrive after Enter, particularly over SSH.
-    pub(super) fn submitted(&mut self, frame: &Frame, inline: Inline) {
+    pub(super) fn submitted(&mut self, frame: &mut Frame, inline: Inline) {
         let Some(start) = inline.start else { return };
         if inline.column <= start || inline.generation != self.history.generation() {
             return;
@@ -332,7 +332,7 @@ impl Commands {
         self.collect_submission(frame);
     }
 
-    fn collect_submission(&mut self, frame: &Frame) {
+    fn collect_submission(&mut self, frame: &mut Frame) {
         let Some(item) = self.pending.take() else {
             return;
         };
@@ -359,11 +359,12 @@ impl Commands {
         if let Some(command) = prompt_prefix(row, item.end)
             && command.len() == item.end - item.start
         {
+            frame.mark_command(item.row);
             self.history.remember(command, true);
         }
     }
 
-    pub(super) fn refresh_inline(&mut self, frame: &Frame, cx: &App) {
+    pub(super) fn refresh_inline(&mut self, frame: &mut Frame, cx: &App) {
         self.collect_submission(frame);
         let Some(inline) = &mut self.inline else {
             return;
@@ -627,11 +628,7 @@ impl TerminalView {
         });
         self.commands.message = Some(match result {
             Ok(()) if remove => {
-                self.commands
-                    .history
-                    .read()
-                    .entries
-                    .retain(|s| s != command);
+                self.commands.history.read().remove(command);
                 "Snippet removed".into()
             }
             Ok(()) => "Saved locally in plain text".into(),
@@ -749,30 +746,45 @@ impl TerminalView {
                         })),
                 ),
         );
+        let mut section = None;
         for (index, (item, is_saved)) in self
             .commands
             .matches(&prefix, &state.entries)
             .take(8)
             .enumerate()
         {
+            if section != Some(is_saved) {
+                section = Some(is_saved);
+                panel = panel.child(
+                    div()
+                        .mt(ui::space::SM)
+                        .px(ui::space::XS)
+                        .caption_text()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(if is_saved { "Saved" } else { "Recent" }),
+                );
+            }
             let item = item.clone();
             panel = panel.child(
-                smoke::track_suggestion(div(), &item, is_saved, cx)
+                smoke::track_suggestion(div(), &item, is_saved, state.timestamp(&item), cx)
                     .id(("suggestion", index))
                     .flex()
                     .items_center()
-                    .gap(ui::space::SM)
                     .px(ui::space::XS)
                     .py(ui::space::XS)
                     .cursor_pointer()
                     .hover(|style| style.bg(cx.theme().muted))
-                    .child(
-                        div()
-                            .caption_text()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(if is_saved { "Saved" } else { "Recent" }),
-                    )
-                    .child(div().truncate().child(item.clone()))
+                    .child(div().flex_1().min_w_0().truncate().child(item.clone()))
+                    .when_some(state.timestamp(&item), |row, timestamp| {
+                        row.child(
+                            div()
+                                .flex_none()
+                                .ml(ui::space::SM)
+                                .caption_text()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(timestamp.clone()),
+                        )
+                    })
                     .on_click(cx.listener(move |view, _, window, cx| {
                         cx.stop_propagation();
                         view.run_panel_command(&item, window, cx);

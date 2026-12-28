@@ -16,6 +16,10 @@ pub(crate) struct FastLineProbe {
 
 impl Global for FastLineProbe {}
 
+#[derive(Default)]
+pub(crate) struct BrowserProbe(pub(crate) std::cell::RefCell<Vec<String>>);
+impl Global for BrowserProbe {}
+
 impl FastLineProbe {
     pub(crate) fn record(&self, phase: f32, animated: bool) {
         self.painted.set(true);
@@ -983,9 +987,19 @@ fn drag_first_column(first: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
 }
 
 pub(crate) fn click_kubernetes_control(position: Point<Pixels>, window: &mut Window, cx: &mut App) {
+    click_with_modifiers(position, Modifiers::default(), window, cx);
+}
+
+fn click_with_modifiers(
+    position: Point<Pixels>,
+    modifiers: Modifiers,
+    window: &mut Window,
+    cx: &mut App,
+) {
     window.dispatch_event(
         PlatformInput::MouseMove(MouseMoveEvent {
             position,
+            modifiers,
             ..Default::default()
         }),
         cx,
@@ -993,6 +1007,7 @@ pub(crate) fn click_kubernetes_control(position: Point<Pixels>, window: &mut Win
     window.dispatch_event(
         PlatformInput::MouseDown(MouseDownEvent {
             position,
+            modifiers,
             click_count: 1,
             ..Default::default()
         }),
@@ -1001,6 +1016,7 @@ pub(crate) fn click_kubernetes_control(position: Point<Pixels>, window: &mut Win
     window.dispatch_event(
         PlatformInput::MouseUp(MouseUpEvent {
             position,
+            modifiers,
             click_count: 1,
             ..Default::default()
         }),
@@ -1051,7 +1067,8 @@ fn check_fast_line(workspace: Entity<Workspace>, window: &mut Window, cx: &mut A
                     check_tab_wave(cx).await?;
                     check_panel_keyboard(&workspace, cx).await?;
                     check_crowded_tab_bar(&workspace, cx).await?;
-                    check_terminal_splits(&workspace, cx).await
+                    check_terminal_splits(&workspace, cx).await?;
+                    check_arrow_visibility(&workspace, cx).await
                 }
                 .await;
                 cx.update(|window, cx| match result {
@@ -1567,6 +1584,7 @@ fn workspace_smoke_test(
     let layout = terminal_font::TerminalLayout {
         line_spacing: 4,
         padding: 8,
+        ..typography.layout
     };
     let spaced = typography.with_layout(layout);
     let grid_bounds = Bounds::new(point(px(0.), px(0.)), size(px(640.), px(480.)));
@@ -1946,6 +1964,17 @@ async fn begin_tab_drag(
     start: Point<Pixels>,
     end: Point<Pixels>,
 ) -> anyhow::Result<()> {
+    // Refresh the hit test after the previous drop moved the tabs under the pointer.
+    cx.update(|window, cx| {
+        window.dispatch_event(
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position: start,
+                ..Default::default()
+            }),
+            cx,
+        );
+    })?;
+    painted(cx).await?;
     cx.update(|window, cx| {
         window.dispatch_event(
             PlatformInput::MouseDown(MouseDownEvent {
@@ -1957,9 +1986,15 @@ async fn begin_tab_drag(
             cx,
         );
     })?;
-    for fraction in [0.12_f32, 0.6, 1.] {
-        move_held_tab(cx, start + (end - start) * fraction).await?;
-    }
+    // Cross the drag threshold inside the source before entering either edge zone.
+    let direction = if end.x > start.x { 1. } else { -1. };
+    move_held_tab(cx, point(start.x + px(16.) * direction, start.y)).await?;
+    anyhow::ensure!(
+        cx.update(|_, cx| cx.has_active_drag())?,
+        "Tab drag did not start at {start:?} toward {end:?}"
+    );
+    move_held_tab(cx, start + (end - start) * 0.6_f32).await?;
+    move_held_tab(cx, end).await?;
     Ok(())
 }
 
@@ -2077,6 +2112,23 @@ async fn drag_overflow_tab(
     cx: &mut AsyncWindowContext,
 ) -> anyhow::Result<()> {
     let auto_scroll = source.abs_diff(destination) > 1;
+    if !auto_scroll {
+        // Selecting a tab can align it to the left, hiding its previous neighbor.
+        // Stage the adjacent pair at the right edge before measuring hit targets.
+        cx.update(|window, cx| {
+            let scroll = &workspace.read(cx).tab_scroll;
+            let right = scroll
+                .bounds_for_item(source.max(destination))
+                .ok_or_else(|| anyhow::anyhow!("Missing adjacent tab for drag"))?
+                .right();
+            let mut offset = scroll.offset();
+            offset.x = (scroll.bounds().right() - right).clamp(-scroll.max_offset().x, px(0.));
+            scroll.set_offset(offset);
+            window.refresh();
+            Ok::<_, anyhow::Error>(())
+        })??;
+        painted(cx).await?;
+    }
     let (start, mut end, initial_offset, selected) = cx.update(|window, cx| {
         let view = workspace.read(cx);
         let scroll = &view.tab_scroll;
@@ -2190,6 +2242,189 @@ async fn drag_overflow_tab(
     Ok(())
 }
 
+async fn expect_tab_arrows(
+    workspace: &Entity<Workspace>,
+    expected: bool,
+    cx: &mut AsyncWindowContext,
+) -> anyhow::Result<()> {
+    painted(cx).await?;
+    cx.update(|window, cx| {
+        let view = workspace.read(cx);
+        let points = cx.global::<connections_smoke::Probe>().points.borrow();
+        let width = window.viewport_size().width;
+        anyhow::ensure!(
+            points.contains_key("launcher"),
+            "Tab controls did not render"
+        );
+        for name in ["previous tab", "next tab"] {
+            anyhow::ensure!(
+                points.contains_key(name) == expected,
+                "{name} expected visible={expected} with {} tabs at {width:?}, got {:?}",
+                view.tabs.len(),
+                points.get(name)
+            );
+        }
+        anyhow::ensure!(
+            (view.tab_scroll.max_offset().x > px(0.)) == expected,
+            "Unexpected tab overflow with {} tabs at {width:?}",
+            view.tabs.len()
+        );
+        Ok(())
+    })?
+}
+
+async fn check_restored_tab_controls(
+    workspace: &Entity<Workspace>,
+    cx: &mut AsyncWindowContext,
+) -> anyhow::Result<()> {
+    expect_tab_arrows(workspace, true, cx).await?;
+    let ids = cx.update(|_, cx| {
+        workspace
+            .read(cx)
+            .tabs
+            .iter()
+            .map(WorkspaceTab::id)
+            .collect::<Vec<_>>()
+    })?;
+    anyhow::ensure!(
+        ids.len() == 3,
+        "Expected three tabs after restoring overflow"
+    );
+    click_overflow_arrows(workspace, &ids, cx).await?;
+    let mut expected = ids.clone();
+    // With three tabs the opposite end is offscreen in the narrow strip.
+    // Hold each edge until the hidden target scrolls into view, then drop.
+    drag_overflow_tab(workspace, &mut expected, 2, 0, cx).await?;
+    drag_overflow_tab(workspace, &mut expected, 0, 2, cx).await?;
+    cx.update(|window, cx| check_tab_strip(workspace.read(cx), window, &ids, 2))??;
+    drag_overflow_tab(workspace, &mut expected, 2, 1, cx).await?;
+    drag_overflow_tab(workspace, &mut expected, 1, 2, cx).await?;
+    cx.update(|window, cx| check_tab_strip(workspace.read(cx), window, &ids, 2))??;
+    expect_tab_arrows(workspace, true, cx).await
+}
+
+async fn click_overflow_arrows(
+    workspace: &Entity<Workspace>,
+    ids: &[EntityId],
+    cx: &mut AsyncWindowContext,
+) -> anyhow::Result<()> {
+    let last = ids.len() - 1;
+    anyhow::ensure!(
+        cx.update(|_, cx| workspace.read(cx).active)? == last,
+        "Expected the last tab before clicking the previous arrow"
+    );
+    for (control, shift, expected) in [
+        ("previous tab", false, last - 1),
+        ("next tab", false, last),
+        ("previous tab", true, 0),
+        ("next tab", false, 1),
+        ("next tab", true, last),
+    ] {
+        cx.update(|window, cx| {
+            let position = cx
+                .global::<connections_smoke::Probe>()
+                .points
+                .borrow_mut()
+                .remove(control)
+                .ok_or_else(|| anyhow::anyhow!("Missing overflow arrow: {control}"))?;
+            click_with_modifiers(
+                position,
+                Modifiers {
+                    shift,
+                    ..Default::default()
+                },
+                window,
+                cx,
+            );
+            anyhow::ensure!(
+                workspace.read(cx).active == expected,
+                "{control} (Shift={shift}) expected tab {expected}, got {}",
+                workspace.read(cx).active
+            );
+            Ok::<_, anyhow::Error>(())
+        })??;
+        painted(cx).await?;
+        cx.update(|window, cx| check_tab_strip(workspace.read(cx), window, ids, expected))??;
+    }
+    Ok(())
+}
+
+async fn check_arrow_visibility(
+    workspace: &Entity<Workspace>,
+    cx: &mut AsyncWindowContext,
+) -> anyhow::Result<()> {
+    // Run after the crowded strip and split fixtures finish using the local shells.
+    let original = cx.update(|window, cx| {
+        cx.set_global(connections_smoke::Probe::default());
+        window.refresh();
+        window.viewport_size()
+    })?;
+    let narrow = size(px(620.), original.height);
+    resize_and_paint(cx, narrow).await?;
+    expect_tab_arrows(workspace, true, cx).await?;
+    cx.update(|window, cx| {
+        workspace.update(cx, |view, cx| {
+            while view.tabs.len() > 3 {
+                let index = if view.active == 0 { 1 } else { 0 };
+                view.close_tab(index, window, cx);
+            }
+            view.select_tab(2, window, cx);
+        });
+    })?;
+    expect_tab_arrows(workspace, true, cx).await?;
+    resize_and_paint(cx, size(WIDE_WIDTH, original.height)).await?;
+    expect_tab_arrows(workspace, false, cx).await?;
+    resize_and_paint(cx, narrow).await?;
+    check_restored_tab_controls(workspace, cx).await?;
+    println!(
+        "GPUI overflow arrows, reordering and edge auto-scroll passed after widening and narrowing"
+    );
+    cx.update(|window, cx| {
+        workspace.update(cx, |view, cx| {
+            view.close_tab(0, window, cx);
+            view.close_tab(0, window, cx);
+        });
+    })?;
+    expect_tab_arrows(workspace, false, cx).await?;
+    cx.update(|window, cx| {
+        workspace.update(cx, |view, cx| {
+            view.open_default_profile(None, window, cx);
+            view.open_default_profile(None, window, cx);
+        });
+    })?;
+    check_restored_tab_controls(workspace, cx).await?;
+    println!(
+        "GPUI overflow arrows, reordering and edge auto-scroll passed after closing and reopening tabs"
+    );
+    resize_and_paint(cx, original).await?;
+    cx.update(|_, cx| {
+        cx.remove_global::<connections_smoke::Probe>();
+    })?;
+    Ok(())
+}
+
+async fn check_overflow_arrows(
+    workspace: &Entity<Workspace>,
+    ids: &[EntityId],
+    restore: usize,
+    cx: &mut AsyncWindowContext,
+) -> anyhow::Result<()> {
+    let last = ids.len() - 1;
+    cx.update(|window, cx| {
+        cx.set_global(connections_smoke::Probe::default());
+        workspace.update(cx, |view, cx| view.select_tab(last, window, cx));
+    })?;
+    painted(cx).await?;
+    click_overflow_arrows(workspace, ids, cx).await?;
+    cx.update(|window, cx| {
+        cx.remove_global::<connections_smoke::Probe>();
+        workspace.update(cx, |view, cx| view.select_tab(restore, window, cx));
+    })?;
+    painted(cx).await?;
+    println!("GPUI overflow arrows and Shift-click first and last tabs passed");
+    Ok(())
+}
+
 async fn check_overflow_drag(
     workspace: &Entity<Workspace>,
     ids: &[EntityId],
@@ -2274,6 +2509,7 @@ async fn check_crowded_tab_bar(
         let width =
             cx.update(|window, cx| check_tab_strip(workspace.read(cx), window, &ids, index))??;
         if target == narrow && index == last {
+            check_overflow_arrows(workspace, &ids, last, cx).await?;
             check_overflow_drag(workspace, &ids, first, last, narrow, wide, cx).await?;
         }
         let initial = *baseline.get_or_insert(width);

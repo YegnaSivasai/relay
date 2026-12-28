@@ -38,20 +38,38 @@ fn encrypted_history_round_trip_is_bounded_and_connection_scoped() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     for n in 0..32 {
-        update(dir, "first", Some(format!("echo fixture-{n}"))).unwrap();
+        update(
+            dir,
+            "first",
+            Some((format!("echo fixture-{n}"), local_timestamp())),
+        )
+        .unwrap();
     }
-    update(dir, "first", Some("echo fixture-20".into())).unwrap();
-    update(dir, "second", Some("git status".into())).unwrap();
+    update(
+        dir,
+        "first",
+        Some(("echo fixture-20".into(), local_timestamp())),
+    )
+    .unwrap();
+    update(
+        dir,
+        "second",
+        Some(("git status".into(), local_timestamp())),
+    )
+    .unwrap();
     let path = dir.join("first");
     let entries = load(&path, "first").unwrap();
     assert_eq!(entries.len(), LIMIT);
-    assert_eq!(entries[0], "echo fixture-20");
-    assert_eq!(entries[1], "echo fixture-31");
+    assert_eq!(entries[0].command(), "echo fixture-20");
+    assert_eq!(entries[1].command(), "echo fixture-31");
     assert!(!String::from_utf8_lossy(&std::fs::read(&path).unwrap()).contains("fixture"));
     assert!(load(&path, "second").is_err());
     update(dir, "first", None).unwrap();
     assert!(load(&path, "first").unwrap().is_empty());
-    assert_eq!(load(&dir.join("second"), "second").unwrap(), ["git status"]);
+    assert_eq!(
+        load(&dir.join("second"), "second").unwrap()[0].command(),
+        "git status"
+    );
 }
 
 #[test]
@@ -123,4 +141,30 @@ fn command_history_without_storage_keeps_owned_commands_and_bounds_entries() {
     let state = history.read();
     assert_eq!(state.entries.len(), LIMIT);
     assert_eq!(state.entries.last().unwrap(), "echo 0");
+}
+
+#[test]
+fn command_history_timestamp_refreshes_and_preserves_legacy_entries() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("fixture");
+    let mut legacy = serde_json::to_vec(&["git status"]).unwrap();
+    std::fs::write(
+        &path,
+        protect(&mut legacy, "fixture", true).unwrap().as_slice(),
+    )
+    .unwrap();
+    assert!(matches!(
+        load(&path, "fixture").unwrap()[0],
+        Record::Legacy(_)
+    ));
+    for stamp in ["2026-12-01 10:00:00", "2026-12-01 10:01:00"] {
+        update(
+            temp.path(),
+            "fixture",
+            Some(("git status".into(), stamp.into())),
+        )
+        .unwrap();
+        let rows = load(&path, "fixture").unwrap();
+        assert!(matches!(rows.as_slice(), [Record::Timed { timestamp, .. }] if timestamp == stamp));
+    }
 }

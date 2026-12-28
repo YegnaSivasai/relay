@@ -34,7 +34,32 @@ pub(crate) fn enabled() -> io::Result<bool> {
     Ok(true)
 }
 
+const PREFERENCE: &str = r"Software\Relay";
+const OPEN_WITH: &str = "OpenWithRelay";
+
+pub(crate) fn apply_default() -> io::Result<()> {
+    let user = RegKey::predef(HKEY_CURRENT_USER);
+    let wanted = match user
+        .open_subkey(PREFERENCE)
+        .and_then(|key| key.get_value::<u32, _>(OPEN_WITH))
+    {
+        Ok(value) => value != 0,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => true,
+        Err(error) => return Err(error),
+    };
+    if wanted && !enabled()? {
+        register(true)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn set_enabled(enabled: bool) -> io::Result<()> {
+    let (settings, _) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(PREFERENCE)?;
+    register(enabled)?;
+    settings.set_value(OPEN_WITH, &u32::from(enabled))
+}
+
+fn register(enabled: bool) -> io::Result<()> {
     let user = RegKey::predef(HKEY_CURRENT_USER);
     if enabled {
         let executable = std::env::current_exe()?;

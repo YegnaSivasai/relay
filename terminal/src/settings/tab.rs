@@ -92,6 +92,11 @@ const OPTIONS: &[(Category, &str, &str)] = &[
         "Active tab animation",
         "effect fast line wave fire lightning off size speed",
     ),
+    (
+        Category::Terminal,
+        "Command timestamps",
+        "show run time ssh shell clock",
+    ),
     (Category::Terminal, "Font", "typeface font family"),
     (Category::Terminal, "Font size", "text zoom"),
     (Category::Terminal, "Line spacing", "line height"),
@@ -721,6 +726,20 @@ impl Workspace {
         );
         let workspace = cx.entity().downgrade();
         ui::preference_stack()
+            .child(ui::preference_heading("Commands", cx))
+            .child(preference(
+                tab,
+                "Command timestamps",
+                "Show the local time at the right of each submitted command in local and SSH terminals.",
+                toggle("Command timestamps", !layout.hide_command_times, |enabled, cx| {
+                    TerminalLayout {
+                        hide_command_times: !enabled,
+                        ..TerminalTypography::current(cx).layout
+                    }.apply(cx);
+                    Ok(())
+                }),
+                cx,
+            ))
             .child(ui::preference_heading("Text", cx))
             .child(preference(
                 tab,

@@ -11,6 +11,8 @@ const LAYOUT_PREFERENCE: &str = "terminal-layout.json";
 pub(crate) struct TerminalLayout {
     pub(crate) line_spacing: u8,
     pub(crate) padding: u8,
+    #[serde(default)]
+    pub(crate) hide_command_times: bool,
 }
 
 impl TerminalLayout {
@@ -145,6 +147,7 @@ impl TerminalTypography {
         let layout = TerminalLayout {
             line_spacing: layout.line_spacing.min(8),
             padding: layout.padding.min(16),
+            ..layout
         };
         self.cell.height +=
             px(f32::from(layout.line_spacing) - f32::from(self.layout.line_spacing));

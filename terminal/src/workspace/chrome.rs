@@ -171,7 +171,11 @@ impl Workspace {
         menu.scrollable(true)
     }
 
-    pub(crate) fn title_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn title_bar(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         use appearance::TabAnimation;
 
         let spacing = cx.theme().spacing_tokens();
@@ -219,6 +223,9 @@ impl Workspace {
                         .when(!left, |curve| curve.border_l_1().rounded_bl(radius)),
                 )
         };
+        let strip_width = (window.viewport_size().width - px(330.)).max(px(0.));
+        let tab_width = px(180.);
+        let overflow = self.tabs.len() > 1 && tab_width * self.tabs.len() as f32 > strip_width;
         let mut tabs = div()
             .id("shared-tabs")
             .role(Role::TabList)
@@ -227,7 +234,7 @@ impl Workspace {
             .h_full()
             .min_w_0()
             .flex_shrink(1.)
-            .max_w((window.viewport_size().width - px(330.)).max(px(0.)))
+            .max_w(strip_width)
             .overflow_x_scroll()
             .track_scroll(&self.tab_scroll);
         let hover_target = self.tab_hover.target.filter(|_| reordering.is_none());
@@ -238,6 +245,36 @@ impl Workspace {
             if hover_target == Some(id) {
                 hover_index = Some(index);
             }
+            let title_scroll =
+                window.use_keyed_state(("tab-title", id), cx, |_, _| ScrollHandle::new());
+            let scroll = title_scroll.read(cx).clone();
+            let title = div()
+                .flex_none()
+                .whitespace_nowrap()
+                .child(tab.title().to_owned());
+            let title = if hover_target == Some(id) && animate_tab && scroll.max_offset().x > px(0.)
+            {
+                let distance = f32::from(scroll.max_offset().x);
+                let duration = Duration::from_secs_f32(1.2 + distance / 40.);
+                let handle = scroll.clone();
+                title
+                    .with_animation(
+                        ("title-scroll", id),
+                        Animation::new(duration).repeat(),
+                        move |title, phase| {
+                            let progress =
+                                ((phase * duration.as_secs_f32() - 0.6) * 40.).clamp(0., distance);
+                            handle.set_offset(point(px(-progress), px(0.)));
+                            title
+                        },
+                    )
+                    .into_any_element()
+            } else {
+                if scroll.offset().x != px(0.) {
+                    scroll.set_offset(point(px(0.), px(0.)));
+                }
+                title.into_any_element()
+            };
             let active = index == self.active;
             let terminal = tab
                 .terminal()
@@ -283,7 +320,7 @@ impl Workspace {
                         .occlude()
                         .h_full()
                         .flex_none()
-                        .max_w(px(180.))
+                        .w(tab_width)
                         .px(spacing.xs)
                         .gap(spacing.xs)
                         .when(!active, |tab| {
@@ -397,7 +434,16 @@ impl Workspace {
                                     appearance::profile_icon(&tab.profile.transport).size(px(14.)),
                                 )
                         }))
-                        .child(div().min_w_0().truncate().child(tab.title().to_owned()))
+                        .child(
+                            div()
+                                .id(("title-clip", id))
+                                .min_w_0()
+                                .flex_1()
+                                .flex()
+                                .overflow_x_hidden()
+                                .track_scroll(&scroll)
+                                .child(title),
+                        )
                         .child(
                             div()
                                 .flex_none()
@@ -521,6 +567,46 @@ impl Workspace {
                         .flex_none()
                         .gap(ui::space::XS)
                         .px(ui::space::XS)
+                        .when(overflow, |controls| {
+                            controls
+                                .child(
+                                    button(
+                                        "previous-tab",
+                                        "Previous tab (Shift-click for first)",
+                                        Icon::new(IconName::ChevronLeft),
+                                    )
+                                    .on_click(cx.listener(
+                                        |workspace, _, window, cx| {
+                                            let index = if window.modifiers().shift {
+                                                0
+                                            } else {
+                                                workspace
+                                                    .active
+                                                    .checked_sub(1)
+                                                    .unwrap_or(workspace.tabs.len() - 1)
+                                            };
+                                            workspace.select_tab(index, window, cx);
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    button(
+                                        "next-tab",
+                                        "Next tab (Shift-click for last)",
+                                        Icon::new(IconName::ChevronRight),
+                                    )
+                                    .on_click(cx.listener(
+                                        |workspace, _, window, cx| {
+                                            let index = if window.modifiers().shift {
+                                                workspace.tabs.len() - 1
+                                            } else {
+                                                (workspace.active + 1) % workspace.tabs.len()
+                                            };
+                                            workspace.select_tab(index, window, cx);
+                                        },
+                                    )),
+                                )
+                        })
                         .child(
                             div()
                                 .relative()

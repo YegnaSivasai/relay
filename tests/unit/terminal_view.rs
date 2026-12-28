@@ -118,3 +118,50 @@ fn tab_regression_connection_and_sftp_labels_keep_utf8_symbols() {
         assert!(browser.contains(label), "Missing SFTP label {label}");
     }
 }
+
+#[test]
+fn terminal_web_links_follow_soft_wraps_and_preserve_queries() {
+    let url = "https://example.org/login?next=%2Fhome&state=abc#/device";
+    let mut row = cells(url);
+    row[31].flags.insert(CellFlags::WRAPLINE);
+    assert_eq!(super::web_link_at(&row, 32, 40).as_deref(), Some(url));
+    row[31].flags.remove(CellFlags::WRAPLINE);
+    assert_eq!(super::web_link_at(&row, 32, 40), None);
+    assert_eq!(super::web_link_at(&cells("file:///tmp/foo"), 80, 2), None);
+    assert_eq!(
+        super::web_link_at(&cells("See https://example.org."), 80, 10).as_deref(),
+        Some("https://example.org")
+    );
+}
+
+#[test]
+fn aws_browser_handoff_requires_a_complete_prompted_link() {
+    let parse = |prompt: &str, url: &str| {
+        let mut grid = cells(&format!("{prompt:<80}"));
+        let mut link = cells(url);
+        for row in link.chunks_exact_mut(80) {
+            row[79].flags.insert(CellFlags::WRAPLINE);
+        }
+        link.resize_with(link.len().next_multiple_of(80), || cells(" ")[0]);
+        grid.extend(link);
+        super::aws_browser_link(&grid, 80)
+    };
+    let cue = "If the browser does not open, open the following URL.";
+    let device = "https://example.us-east-1.portal.amazonaws.com/#/device";
+    assert_eq!(parse(cue, device).as_deref(), Some(device));
+    let auth = "https://oidc.us-east-1.amazonaws.com/authorize?response_type=code&client_id=fixture&redirect_uri=http%3A%2F%2Flocalhost";
+    assert_eq!(parse("Open the following URL:", auth), None);
+    assert_eq!(
+        parse("open the following URL:", auth).as_deref(),
+        Some(auth)
+    );
+    assert_eq!(parse("Welcome", device), None);
+    assert_eq!(parse(cue, &auth[..80]), None);
+    assert_eq!(
+        parse(
+            cue,
+            "https://oidc.example.amazonaws.com.invalid/authorize?x"
+        ),
+        None
+    );
+}
