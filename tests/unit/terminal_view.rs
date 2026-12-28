@@ -139,7 +139,7 @@ fn aws_browser_handoff_requires_a_complete_prompted_link() {
     let parse = |prompt: &str, url: &str| {
         let mut grid = cells(&format!("{prompt:<80}"));
         let mut link = cells(url);
-        for row in link.chunks_exact_mut(80) {
+        for row in link.as_chunks_mut::<80>().0 {
             row[79].flags.insert(CellFlags::WRAPLINE);
         }
         link.resize_with(link.len().next_multiple_of(80), || cells(" ")[0]);
