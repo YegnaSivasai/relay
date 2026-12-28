@@ -70,3 +70,51 @@ fn leaves_platform_shortcuts_and_unmapped_keys_available_to_the_app() {
         assert_eq!(terminal_key_text(&keystroke, || false), None, "{key}");
     }
 }
+
+#[test]
+fn tab_regression_terminal_canvas_only_has_warning_borders() {
+    use gpui_kit::{Styled, rgb};
+    for (production, disconnected, warning) in [
+        (false, false, false),
+        (false, true, true),
+        (true, false, true),
+        (true, true, true),
+    ] {
+        let mut pane = super::terminal_canvas(production, disconnected, rgb(0xff0000).into());
+        let borders = &pane.style().border_widths;
+        for edge in [borders.top, borders.bottom, borders.left, borders.right] {
+            assert_eq!(edge.is_some(), warning);
+        }
+    }
+}
+
+#[test]
+fn tab_regression_terminal_status_uses_exact_unicode_symbols() {
+    assert_eq!(
+        super::ssh_status("dev", "example.invalid"),
+        "SSH \u{2022} dev@example.invalid"
+    );
+    assert_eq!(super::grid_dimensions(176, 45), "176 \u{00d7} 45");
+    assert_eq!(super::CONNECTING_LABEL, "Connecting\u{2026}");
+}
+
+#[test]
+fn tab_regression_connection_and_sftp_labels_keep_utf8_symbols() {
+    let editor = include_str!("../../terminal/src/connections/editor.rs");
+    let browser = include_str!("../../terminal/src/sftp/browser.rs");
+    for label in [
+        "Choose key file\u{2026}",
+        "\u{25be} Advanced",
+        "\u{25b8} Advanced",
+        " \u{2192} ",
+    ] {
+        assert!(editor.contains(label), "Missing connection label {label}");
+    }
+    for label in [
+        "Loading directory\u{2026}",
+        "Preparing transfer\u{2026}",
+        " \u{00b7} ",
+    ] {
+        assert!(browser.contains(label), "Missing SFTP label {label}");
+    }
+}

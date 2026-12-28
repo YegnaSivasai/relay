@@ -430,18 +430,10 @@ impl Workspace {
         let manager = self
             .forward_manager(kube)
             .expect("Forward manager initialized on open");
-        let mut page = ui::page(cx).id("forward-page").overflow_y_scroll().child(
-            ui::page_header(cx)
-                .child(div().page_heading(cx).child(title(kube)))
-                .child(
-                    ui::button("close-forwards")
-                        .ghost()
-                        .label("Back to terminal")
-                        .on_click(cx.listener(move |workspace, _, window, cx| {
-                            workspace.toggle_forwards(kube, window, cx)
-                        })),
-                ),
-        );
+        let mut page = ui::page(cx)
+            .id("forward-page")
+            .overflow_y_scroll()
+            .child(ui::page_header(cx).child(div().page_heading(cx).child(title(kube))));
         if kube {
             let controls = ui::toolbar(cx)
                 .children(self.forward_kubernetes_picker(manager, cx))

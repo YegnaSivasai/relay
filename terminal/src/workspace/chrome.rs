@@ -23,6 +23,19 @@ pub(crate) struct TabReorder {
     started: Instant,
 }
 
+const TAB_RADIUS: Pixels = px(6.);
+
+fn connected_tab(active: bool, surface: Hsla, outline: Hsla) -> Div {
+    // Reserve identical space for the outline so switching tabs never moves the label.
+    div()
+        .border_t_1()
+        .border_l_1()
+        .border_r_1()
+        .rounded_t(TAB_RADIUS)
+        .border_color(outline.opacity(0.))
+        .when(active, |tab| tab.bg(surface).border_color(outline))
+}
+
 fn update_hover<T: Copy + Eq>(target: &mut Option<T>, id: T, hovered: bool) -> bool {
     if hovered == (*target == Some(id)) {
         return false;
@@ -183,6 +196,29 @@ impl Workspace {
             .new_tab_ripple
             .filter(|_| animate_tab)
             .and_then(|started| animation_phase(started, Duration::from_millis(240), frame_time));
+        let bar = cx.theme().title_bar;
+        let outline = cx.theme().title_bar_border;
+        let surface = cx.theme().background;
+        let radius = TAB_RADIUS;
+        // An inverted corner joins each vertical outline to the strip divider.
+        let foot = |left: bool| {
+            div()
+                .absolute()
+                .bottom(px(-1.))
+                .size(radius)
+                .when(left, |corner| corner.left(-radius))
+                .when(!left, |corner| corner.right(-radius))
+                .bg(surface)
+                .child(
+                    div()
+                        .size_full()
+                        .bg(bar)
+                        .border_b_1()
+                        .border_color(outline)
+                        .when(left, |curve| curve.border_r_1().rounded_br(radius))
+                        .when(!left, |curve| curve.border_l_1().rounded_bl(radius)),
+                )
+        };
         let mut tabs = div()
             .id("shared-tabs")
             .role(Role::TabList)
@@ -232,8 +268,8 @@ impl Workspace {
             };
             tabs = tabs.child(
                 // Keep the layout slot still while the tab slides into it.
-                div().flex().h_full().flex_none().child(
-                    div()
+                div().flex().h_full().pt(ui::space::XS).flex_none().child(
+                    connected_tab(active, surface, if disconnected { accent } else { outline })
                         .id(("workspace-tab", id))
                         .role(Role::Tab)
                         .aria_label(tab.title().to_owned())
@@ -250,8 +286,9 @@ impl Workspace {
                         .max_w(px(180.))
                         .px(spacing.xs)
                         .gap(spacing.xs)
-                        .border_r_1()
-                        .border_color(cx.theme().title_bar_border)
+                        .when(!active, |tab| {
+                            tab.hover(|style| style.bg(cx.theme().secondary_hover))
+                        })
                         .body_text(cx)
                         .cursor_pointer()
                         .tab_index(0)
@@ -266,7 +303,7 @@ impl Workspace {
                             }
                         }))
                         .active(|style| style.bg(cx.theme().secondary_active))
-                        .focus_visible(|style| style.border_b_2().border_color(cx.theme().ring))
+                        .focus_visible(|style| style.border_color(cx.theme().ring))
                         .text_color(if disconnected {
                             accent
                         } else if active {
@@ -274,22 +311,12 @@ impl Workspace {
                         } else {
                             cx.theme().tab_foreground
                         })
-                        .when(active, |tab| {
-                            tab.bg(cx.theme().tab_active).child(
-                                div()
-                                    .absolute()
-                                    .left_0()
-                                    .right_0()
-                                    .bottom_0()
-                                    .h(spacing.xxs)
-                                    .bg(accent),
-                            )
-                        })
+                        .when(active, |tab| tab.child(foot(true)).child(foot(false)))
                         .map(|tab| {
                             if !active {
                                 return tab;
                             }
-                            let border = div().absolute().inset_0();
+                            let border = div().absolute().inset_0().mx(radius);
                             if animate_effect {
                                 tab.child(border.with_animation(
                                     (tab_animation.label(), id),
@@ -351,9 +378,24 @@ impl Workspace {
                             tab.child(div().size(spacing.xs).flex_none().rounded_full().bg(accent))
                         })
                         .children(tab.terminal().map(|tab| {
-                            appearance::profile_icon(&tab.profile.transport)
-                                .size(spacing.md)
+                            let color = match &tab.profile.transport {
+                                Transport::Local { .. } => cx.theme().ring,
+                                Transport::Ssh(_) => cx.theme().success,
+                                Transport::Serial { .. } | Transport::Telnet { .. } => {
+                                    cx.theme().warning
+                                }
+                            };
+                            div()
+                                .size(px(18.))
                                 .flex_none()
+                                .rounded(ui::tokens::CONTROL_RADIUS)
+                                .bg(color.opacity(0.18))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    appearance::profile_icon(&tab.profile.transport).size(px(14.)),
+                                )
                         }))
                         .child(div().min_w_0().truncate().child(tab.title().to_owned()))
                         .child(
@@ -390,6 +432,7 @@ impl Workspace {
             let transition = self.tab_hover.transition.filter(|_| animate_tab);
             let painted = self.tab_hover.painted.clone();
             let color = cx.theme().ring.opacity(0.65);
+            let active_index = self.active;
             tabs = tabs.child(
                 canvas(
                     |_, _, _| (),
@@ -416,9 +459,20 @@ impl Workspace {
                         let left = strip.left() + scroll.offset().x + left;
                         let right = (left + width).min(strip.right());
                         let left = left.max(strip.left());
+                        // Keep the hover stroke clear of the curved shoulders.
+                        let inset = if index == active_index {
+                            radius
+                        } else {
+                            px(0.)
+                        };
+                        let left = left + inset;
+                        let right = right - inset;
                         if right > left {
                             window.paint_quad(fill(
-                                Bounds::new(point(left, strip.top()), size(right - left, px(2.))),
+                                Bounds::new(
+                                    point(left, appearance::tab_effect_y(&strip, px(2.))),
+                                    size(right - left, px(2.)),
+                                ),
                                 color,
                             ));
                         }
@@ -437,12 +491,22 @@ impl Workspace {
                 .tooltip(label)
                 .accessibility_label(label)
         };
-        TitleBar::new().h(spacing.xxl).pl_0().child(
+        TitleBar::new().h(px(32.)).border_b(px(0.)).pl_0().child(
             div()
                 .flex()
                 .items_center()
                 .size_full()
                 .min_w_0()
+                .relative()
+                .child(
+                    div()
+                        .absolute()
+                        .bottom_0()
+                        .left_0()
+                        .right_0()
+                        .h(px(1.))
+                        .bg(outline),
+                )
                 .child(tabs)
                 .child(
                     connections_smoke::track(div(), "launcher", 1, cx)

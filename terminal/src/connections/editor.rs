@@ -71,7 +71,7 @@ impl Workspace {
             let input = editor.fields[5].clone();
             form = form.child(
                 ui::button("ec2-key-picker")
-                    .label("Choose key fileâ€¦")
+                    .label("Choose key file…")
                     .on_click(cx.listener(move |_, _, window, cx| {
                         let owner = ec2_key_picker::owner(window);
                         let input = input.clone();
@@ -116,9 +116,9 @@ impl Workspace {
                     .track_focus(&self.profiles_advanced_focus)
                     .ghost()
                     .label(if editor.advanced {
-                        "â–¾ Advanced"
+                        "▾ Advanced"
                     } else {
-                        "â–¸ Advanced"
+                        "▸ Advanced"
                     })
                     .on_click(cx.listener(|view, _, _, cx| {
                         if let Some(editor) = &mut view.login_editor {
@@ -351,7 +351,7 @@ impl Workspace {
                         .map_or_else(|| format!("Unknown login ({id})"), |(_, name)| name.clone())
                 })
                 .collect::<Vec<_>>()
-                .join(" â†’ ")
+                .join(" → ")
         };
         let current = selected;
         let target = cx.entity().downgrade();

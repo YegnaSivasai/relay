@@ -1,6 +1,12 @@
 use super::*;
 use crate::broadcast::plain_rows;
 
+#[cfg(windows)]
+#[path = "screen.rs"]
+mod screen;
+#[cfg(windows)]
+pub(crate) use screen::ScreenFixture;
+
 #[derive(Default)]
 pub(crate) struct FastLineProbe {
     painted: Cell<bool>,
@@ -16,6 +22,28 @@ impl FastLineProbe {
         if animated
             && let Some(previous) = self.animated_phase.replace(Some(phase))
             && (previous - phase).abs() > 0.001
+        {
+            self.advanced.set(true);
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct TabEffectProbe {
+    expected: appearance::TabAnimation,
+    phase: Cell<Option<f32>>,
+    advanced: Cell<bool>,
+}
+
+impl Global for TabEffectProbe {}
+
+impl TabEffectProbe {
+    pub(crate) fn record(&self, effect: appearance::TabAnimation, phase: f32) {
+        if effect == self.expected
+            && self
+                .phase
+                .replace(Some(phase))
+                .is_some_and(|old| old != phase)
         {
             self.advanced.set(true);
         }
@@ -251,6 +279,10 @@ async fn verify_tab_hover(
             highlight == Some(expected),
             "tab hover did not snap to tab {index}"
         );
+    }
+    #[cfg(windows)]
+    if std::env::var_os("RELAY_PIXEL_SMOKE").is_some() {
+        screen::check(workspace, cx).await?;
     }
     cx.update(|window, cx| {
         cx.set_reduce_motion(previous_motion);
@@ -1064,6 +1096,49 @@ async fn check_tab_wave(cx: &mut AsyncWindowContext) -> anyhow::Result<()> {
             .await;
     }
 
+    for effect in [TabAnimation::Fire, TabAnimation::Lightning] {
+        cx.update(|window, cx| {
+            cx.set_global(TabEffectProbe {
+                expected: effect,
+                ..Default::default()
+            });
+            cx.set_global(effect);
+            window.refresh();
+        })?;
+        painted(cx).await?;
+        let started = Instant::now();
+        while !cx.update(|window, cx| {
+            !window.is_window_active() || cx.global::<TabEffectProbe>().advanced.get()
+        })? {
+            anyhow::ensure!(
+                started.elapsed() < Duration::from_secs(2),
+                "{} did not advance on the active tab",
+                effect.label()
+            );
+            cx.background_executor()
+                .timer(Duration::from_millis(40))
+                .await;
+        }
+        cx.update(|window, cx| {
+            cx.set_reduce_motion(true);
+            cx.set_global(TabEffectProbe {
+                expected: effect,
+                ..Default::default()
+            });
+            window.refresh();
+        })?;
+        painted(cx).await?;
+        anyhow::ensure!(
+            cx.update(|_, cx| cx.global::<TabEffectProbe>().phase.get().is_none())?,
+            "{} painted with Reduce motion enabled",
+            effect.label()
+        );
+        cx.update(|_, cx| cx.set_reduce_motion(false))?;
+    }
+    cx.update(|window, cx| {
+        cx.set_global(TabAnimation::Wave);
+        window.refresh();
+    })?;
     cx.update(|window, cx| {
         cx.set_reduce_motion(true);
         cx.set_global(TabWaveProbe::default());
@@ -1093,7 +1168,7 @@ async fn check_tab_wave(cx: &mut AsyncWindowContext) -> anyhow::Result<()> {
         cx.set_reduce_motion(previous_motion);
         window.refresh();
     })?;
-    println!("GPUI active-tab wave loops and tab animations respect Off and Reduce motion");
+    println!("GPUI connected tab animations passed: Wave, Fire, Lightning, Off and Reduce motion");
     Ok(())
 }
 
@@ -1105,6 +1180,15 @@ struct TerminalSplitProbe {
 impl Global for TerminalSplitProbe {}
 
 pub(crate) fn track_terminal(root: Div, id: EntityId, cx: &App) -> Div {
+    #[cfg(windows)]
+    if cx.has_global::<ScreenFixture>() {
+        return root.on_children_prepainted(|children, _, cx| {
+            if let Some(fixture) = cx.try_global::<ScreenFixture>() {
+                fixture.pane.set(children.first().copied());
+                fixture.status.set(children.last().copied());
+            }
+        });
+    }
     if !cx.has_global::<TerminalSplitProbe>() {
         return root;
     }

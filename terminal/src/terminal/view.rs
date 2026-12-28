@@ -136,6 +136,22 @@ pub struct TerminalView {
     scrollbar_timer: Option<Task<()>>,
 }
 
+const CONNECTING_LABEL: &str = "Connecting…";
+
+fn ssh_status(user: &str, host: &str) -> String {
+    format!("SSH • {user}@{host}")
+}
+
+fn grid_dimensions(columns: usize, rows: usize) -> String {
+    format!("{columns} × {rows}")
+}
+
+fn terminal_canvas(production: bool, disconnected: bool, danger: Hsla) -> Div {
+    div().when(production || disconnected, |pane| {
+        pane.border_1().border_color(danger)
+    })
+}
+
 impl TerminalView {
     pub fn new(profile: Profile, smoke: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx));
@@ -507,7 +523,7 @@ impl TerminalView {
         self.readout = None;
         self.disconnected = false;
         self.ssh_reconnected_at = None;
-        self.status = Some("Connectingâ€¦".into());
+        self.status = Some(CONNECTING_LABEL.into());
         self.ssh_prompt = None;
         let (initial_size, geometry) = async_channel::bounded(1);
         self.initial_size = initial_size;
@@ -1120,7 +1136,7 @@ impl TerminalView {
 
     fn status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let connection = match &self.profile.transport {
-            Transport::Ssh(ssh) => format!("SSH â€¢ {}@{}", ssh.user, ssh.host),
+            Transport::Ssh(ssh) => ssh_status(&ssh.user, &ssh.host),
             Transport::Telnet { host, port } => format!("{host}:{port}"),
             _ => self.profile.name.clone(),
         };
@@ -1128,7 +1144,23 @@ impl TerminalView {
             .frame
             .borrow()
             .viewport
-            .map(|view| format!("{} Ã— {}", view.columns, view.rows));
+            .map(|view| grid_dimensions(view.columns, view.rows));
+        #[cfg(windows)]
+        let (connection, size) = match cx.try_global::<crate::workspace_smoke::ScreenFixture>() {
+            Some(fixture) if fixture.missing.get() => (
+                "SSH \u{10ffff} demo@example.invalid".to_owned(),
+                Some("176 \u{10ffff} 45".to_owned()),
+            ),
+            Some(fixture) if fixture.reference.get() => (
+                "SSH \u{2022} demo@example.invalid".to_owned(),
+                Some("176 \u{00d7} 45".to_owned()),
+            ),
+            Some(_) => (
+                ssh_status("demo", "example.invalid"),
+                Some(grid_dimensions(176, 45)),
+            ),
+            None => (connection, size),
+        };
         let focus = self.focus.clone();
         div()
             .id("terminal-statusbar")
@@ -1310,7 +1342,7 @@ impl Render for TerminalView {
             self.reset_cursor_blink();
         }
 
-        let mut terminal = div()
+        let mut terminal = terminal_canvas(self.production, self.disconnected, cx.theme().danger)
             .id("terminal-canvas")
             .role(Role::Terminal)
             .aria_label(format!("{} terminal", self.profile.name))
@@ -1319,13 +1351,6 @@ impl Render for TerminalView {
             )
             .key_context("Terminal")
             .track_focus(&self.focus)
-            .focus(|style| style.border_1().border_color(cx.theme().ring))
-            .border_1()
-            .border_color(cx.theme().background)
-            .when(self.production || self.disconnected, |pane| {
-                pane.border_color(cx.theme().danger)
-                    .focus(|style| style.border_color(cx.theme().danger))
-            })
             .size_full()
             .overflow_hidden()
             .on_key_down(cx.listener(Self::key_down))
@@ -1577,7 +1602,7 @@ impl Render for TerminalView {
         if let Some(status) = self
             .status
             .clone()
-            .or_else(|| connecting.then(|| "Connectingâ€¦".into()))
+            .or_else(|| connecting.then(|| CONNECTING_LABEL.into()))
         {
             pane = pane.child(
                 div()

@@ -295,14 +295,6 @@ impl Workspace {
                             .ghost()
                             .label("Refresh sessions")
                             .on_click(cx.listener(|_, _, _, cx| cx.notify())),
-                    )
-                    .child(
-                        ui::button("close-broadcast")
-                            .ghost()
-                            .label("Back to terminal")
-                            .on_click(cx.listener(|workspace, _, window, cx| {
-                                workspace.toggle_broadcast(window, cx)
-                            })),
                     ),
             )
             .child(ui::preference_heading("Broadcast", cx))

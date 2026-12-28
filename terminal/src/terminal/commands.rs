@@ -458,11 +458,23 @@ impl TerminalView {
         let Some(session) = self.session.as_ref().map(Arc::downgrade) else {
             return;
         };
-        let answer = window.prompt(PromptLevel::Warning, "Production guard",
-            Some("This input may run a destructive command or paste multiple lines. Continue in this pane?"),
-            &["Cancel","Continue"],cx);
+        // The desktop fixture supplies a deterministic dialog response for its local pane.
+        let response = smoke::prompt_response(&text, cx);
+        let prompt = response.is_none().then(|| {
+            window.prompt(
+                PromptLevel::Warning,
+                "Production guard",
+                Some("This input may run a destructive command or paste multiple lines. Continue in this pane?"),
+                &["Cancel", "Continue"],
+                cx,
+            )
+        });
         cx.spawn(async move |view, cx| {
-            if matches!(answer.await, Ok(1)) {
+            let choice = match prompt {
+                Some(prompt) => prompt.await.ok(),
+                None => response,
+            };
+            if choice == Some(1) {
                 let _ = view.update(cx, |view, cx| {
                     if view
                         .session
@@ -490,6 +502,47 @@ impl TerminalView {
             self.open_commands(crate::preference_path("snippets.json"), window, cx);
         }
         cx.notify();
+    }
+
+    fn run_panel_command(&mut self, template: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.accepts_library_command() {
+            self.commands.message = Some("Return to a connected shell to run a command.".into());
+            cx.notify();
+            return;
+        }
+        let (Some(editor), Some(value)) = (&self.commands.editor, &self.commands.value) else {
+            return;
+        };
+        let variable = template.contains(VARIABLE);
+        let named = template.split(VARIABLE).any(|part| part.contains("{{"));
+        if named || variable {
+            if editor.read(cx).value().as_str() != template {
+                editor.update(cx, |input, cx| {
+                    input.set_value(template.to_owned(), window, cx)
+                });
+                value.update(cx, |input, cx| input.set_value("", window, cx));
+            }
+            if named {
+                cx.notify();
+                return;
+            }
+            value.focus_handle(cx).focus(window, cx);
+        }
+        let Some(command) = expand(template, &value.read(cx).value()) else {
+            cx.notify();
+            return;
+        };
+        let text = format!("{command}\r");
+        if self.production && risky(&command) {
+            self.toggle_commands(window, cx);
+            self.confirm_input(text, window, cx);
+            return;
+        }
+        self.send(text, cx);
+        if self.status.is_none() {
+            self.commands.history.remember(template.to_owned(), false);
+            self.toggle_commands(window, cx);
+        }
     }
 
     fn open_commands(
@@ -528,7 +581,7 @@ impl TerminalView {
             let key = &event.keystroke;
             if window.window_handle() != target
                 || key.modifiers != Modifiers::default()
-                || !matches!(key.key.as_str(), "tab" | "escape")
+                || !matches!(key.key.as_str(), "tab" | "escape" | "enter")
                 || !(primary.is_focused(window) || secondary.is_focused(window))
             {
                 return;
@@ -536,6 +589,12 @@ impl TerminalView {
             let _ = owner.update(cx, |view, cx| {
                 if key.key == "escape" {
                     view.toggle_commands(window, cx);
+                    cx.stop_propagation();
+                } else if key.key == "enter" {
+                    if let Some(editor) = &view.commands.editor {
+                        let template = editor.read(cx).value();
+                        view.run_panel_command(&template, window, cx);
+                    }
                     cx.stop_propagation();
                 } else if primary.is_focused(window)
                     && let Some(editor) = &view.commands.editor
@@ -631,23 +690,6 @@ impl TerminalView {
                             })),
                     )
                     .child(
-                        ui::button("insert-command")
-                            .primary()
-                            .label("Insert")
-                            .disabled(
-                                command.is_none() || self.disconnected || self.session.is_none(),
-                            )
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                if let Some(command) = &command {
-                                    view.send(command.clone(), cx);
-                                    if view.status.is_none() {
-                                        view.commands.history.remember(template.clone(), false);
-                                        view.toggle_commands(window, cx);
-                                    }
-                                }
-                            })),
-                    )
-                    .child(
                         ui::button("close-commands")
                             .xsmall()
                             .ghost()
@@ -667,17 +709,18 @@ impl TerminalView {
                 panel.child(
                     div()
                         .text_color(cx.theme().danger)
-                        .child("PROD - Check this destructive command before pressing Enter"),
+                        .child("PROD - Check this destructive command before running it"),
                 )
             })
-            .child(
-                div()
-                    .caption_text()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(self.commands.message.clone().unwrap_or_else(|| {
-                        "Tab completes / Esc closes · Plain text only, no secrets".into()
-                    })),
-            );
+            .when_some(self.commands.message.clone(), |panel, message| {
+                panel.child(
+                    div()
+                        .mt(ui::space::SM)
+                        .caption_text()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(message),
+                )
+            });
         let prefix = editor.read(cx).value();
         panel = panel.child(
             div()
@@ -713,11 +756,11 @@ impl TerminalView {
             .enumerate()
         {
             let item = item.clone();
-            let field = editor.clone();
             panel = panel.child(
-                div()
+                smoke::track_suggestion(div(), &item, is_saved, cx)
                     .id(("suggestion", index))
                     .flex()
+                    .items_center()
                     .gap(ui::space::SM)
                     .px(ui::space::XS)
                     .py(ui::space::XS)
@@ -730,10 +773,10 @@ impl TerminalView {
                             .child(if is_saved { "Saved" } else { "Recent" }),
                     )
                     .child(div().truncate().child(item.clone()))
-                    .on_click(move |_, window, cx| {
-                        field.update(cx, |input, cx| input.set_value(item.clone(), window, cx));
-                        field.focus_handle(cx).focus(window, cx);
-                    }),
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        cx.stop_propagation();
+                        view.run_panel_command(&item, window, cx);
+                    })),
             );
         }
         Some(panel)

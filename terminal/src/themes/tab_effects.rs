@@ -1,15 +1,20 @@
 //! Flame silhouettes and lightning for the active workspace tab.
 
-use gpui_kit::{IntoElement, PathBuilder, Point, Rgba, Styled, canvas, point, px};
+use gpui_kit::{
+    Bounds, ContentMask, IntoElement, PathBuilder, Point, Rgba, Styled, canvas, point, px, size,
+};
 use std::f32::consts::TAU;
 
 pub(super) fn tab_flames(phase: f32, scale: f32) -> impl IntoElement {
     canvas(
         |_, _, _| (),
-        move |bounds, (), window, _| {
+        move |bounds, (), window, cx| {
+            if let Some(probe) = cx.try_global::<crate::workspace_smoke::TabEffectProbe>() {
+                probe.record(super::TabAnimation::Fire, phase);
+            }
             let width = f32::from(bounds.size.width);
             let steps = (width / 2.).ceil() as usize;
-            let base = bounds.bottom() - px(1.);
+            let base = super::tab_effect_y(&bounds, px(1.));
             let time = phase * TAU;
             let max_height = f32::from(bounds.size.height) * 0.42 * scale;
             for (layer, shift, color) in [
@@ -70,7 +75,10 @@ pub(super) fn tab_flames(phase: f32, scale: f32) -> impl IntoElement {
 pub(super) fn tab_lightning(phase: f32, scale: f32) -> impl IntoElement {
     canvas(
         |_, _, _| (),
-        move |bounds, (), window, _| {
+        move |bounds, (), window, cx| {
+            if let Some(probe) = cx.try_global::<crate::workspace_smoke::TabEffectProbe>() {
+                probe.record(super::TabAnimation::Lightning, phase);
+            }
             let flash = (1. - (phase - 0.12).abs() / 0.12)
                 .max(0.)
                 .max(0.65 * (1. - (phase - 0.31).abs() / 0.11).max(0.));
@@ -78,8 +86,15 @@ pub(super) fn tab_lightning(phase: f32, scale: f32) -> impl IntoElement {
                 return;
             }
             let width = f32::from(bounds.size.width);
+            // The highest fork reaches 0.34 + 0.33 of the bolt height.
+            // Reserve space for the outer glow and fractional display scaling.
+            let band = (bounds.size.height - px(4.)).max(px(0.)) * 0.5;
             let height = (f32::from(bounds.size.height).min(30.) * scale)
-                .min(f32::from(bounds.size.height) * 1.4);
+                .min(((f32::from(band) - 2. * scale - 1.) / 0.67).max(0.));
+            let clip = Bounds::new(
+                point(bounds.left(), bounds.bottom() - band),
+                size(bounds.size.width, band),
+            );
             let segments = (width / 8.).ceil().max(2.) as usize;
             let strike = if phase < 0.23 { 0. } else { 2. };
             let bolt = |index: usize| -> Point<_> {
@@ -87,42 +102,44 @@ pub(super) fn tab_lightning(phase: f32, scale: f32) -> impl IntoElement {
                 let jitter = (index as f32 * 12.9898 + strike).sin();
                 point(
                     bounds.left() + px(2. + (width - 4.).max(0.) * progress),
-                    bounds.bottom() - px(height * (0.22 + 0.12 * jitter)),
+                    super::tab_effect_y(&bounds, px(height * (0.22 + 0.12 * jitter))),
                 )
             };
-            for (stroke, color) in [
-                (
-                    4.,
-                    Rgba {
-                        r: 0.17,
-                        g: 0.49,
-                        b: 1.,
-                        a: 0.45 * flash,
-                    },
-                ),
-                (
-                    1.3,
-                    Rgba {
-                        r: 0.75,
-                        g: 0.94,
-                        b: 1.,
-                        a: flash,
-                    },
-                ),
-            ] {
-                let mut path = PathBuilder::stroke(px(stroke * scale));
-                path.move_to(bolt(0));
-                for index in 1..=segments {
-                    path.line_to(bolt(index));
+            window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
+                for (stroke, color) in [
+                    (
+                        4.,
+                        Rgba {
+                            r: 0.17,
+                            g: 0.49,
+                            b: 1.,
+                            a: 0.45 * flash,
+                        },
+                    ),
+                    (
+                        1.3,
+                        Rgba {
+                            r: 0.75,
+                            g: 0.94,
+                            b: 1.,
+                            a: flash,
+                        },
+                    ),
+                ] {
+                    let mut path = PathBuilder::stroke(px(stroke * scale));
+                    path.move_to(bolt(0));
+                    for index in 1..=segments {
+                        path.line_to(bolt(index));
+                    }
+                    let fork = bolt(segments / 2);
+                    path.move_to(fork);
+                    path.line_to(fork + point(px(width * 0.1), px(-height * 0.10)));
+                    path.line_to(fork + point(px(width * 0.17), px(-height * 0.33)));
+                    if let Ok(path) = path.build() {
+                        window.paint_path(path, color);
+                    }
                 }
-                let fork = bolt(segments / 2);
-                path.move_to(fork);
-                path.line_to(fork + point(px(width * 0.1), px(-height * 0.10)));
-                path.line_to(fork + point(px(width * 0.17), px(-height * 0.33)));
-                if let Ok(path) = path.build() {
-                    window.paint_path(path, color);
-                }
-            }
+            });
         },
     )
     .size_full()

@@ -77,6 +77,14 @@ impl TabAnimation {
     }
 }
 
+// Effects grow upward from the open edge of the selected tab.
+pub(crate) fn tab_effect_y(
+    bounds: &Bounds<gpui_kit::Pixels>,
+    depth: gpui_kit::Pixels,
+) -> gpui_kit::Pixels {
+    bounds.bottom() - depth
+}
+
 pub(crate) fn tab_wave(phase: f32, accent: Hsla, scale: f32) -> impl IntoElement {
     canvas(
         |_, _, _| (),
@@ -99,7 +107,7 @@ pub(crate) fn tab_wave(phase: f32, accent: Hsla, scale: f32) -> impl IntoElement
                 let height = px(11. * scale * crest);
                 window.paint_quad(fill(
                     Bounds::new(
-                        point(bounds.left() + px(left), bounds.bottom() - height),
+                        point(bounds.left() + px(left), tab_effect_y(&bounds, height)),
                         size(px(right - left), height),
                     ),
                     accent.opacity(0.2 + 0.55 * crest),
@@ -125,77 +133,57 @@ fn tab_fast_line(phase: f32, scale: f32) -> impl IntoElement {
             if width < 10. || height < 10. {
                 return;
             }
-            let perimeter = 2. * (width + height);
-            let edges = [
-                (width, 0., true, false),
-                (height, width, false, false),
-                (width, width + height, true, true),
-                (height, 2. * width + height, false, true),
-            ];
-
             let mut visible_hotspot = false;
             let clip = window.content_mask().bounds;
-            for (length, offset, horizontal, reverse) in edges {
-                let segments = (length / 3.).ceil() as usize;
-                let step = length / segments as f32;
-                for index in 0..segments {
-                    let start = index as f32 * step;
-                    let position = (offset + start + step * 0.5) / perimeter;
-                    let behind = (phase - position).rem_euclid(1.);
-                    let heat =
-                        (behind / (0.035 * scale)).min(1.) * (1. - behind / (0.55 * scale)).max(0.);
-                    let flicker =
-                        0.88 + 0.12 * (std::f32::consts::TAU * (position * 11. - phase * 3.)).sin();
-                    let along = if reverse {
-                        length - start - step
-                    } else {
-                        start
-                    };
-
-                    for (depth, color) in [
-                        (
-                            5.,
-                            Rgba {
-                                r: 1.,
-                                g: 0.23,
-                                b: 0.02,
-                                a: 0.28 * heat * flicker,
-                            },
-                        ),
-                        (
-                            3.,
-                            Rgba {
-                                r: 1.,
-                                g: 0.34,
-                                b: 0.03,
-                                a: 0.48 * heat * flicker,
-                            },
-                        ),
-                        (
-                            2.,
-                            Rgba {
-                                r: 1.,
-                                g: 0.25 + 0.58 * heat,
-                                b: 0.04 + 0.40 * heat,
-                                a: 0.58 + 0.42 * heat * flicker,
-                            },
-                        ),
-                    ] {
-                        let depth = depth * scale;
-                        let (x, y, w, h) = match (horizontal, reverse) {
-                            (true, false) => (along, 0., step, depth),
-                            (false, false) => (width - depth, along, depth, step),
-                            (true, true) => (along, height - depth, step, depth),
-                            (false, true) => (0., along, depth, step),
-                        };
-                        if color.a == 0. {
-                            continue;
-                        }
-                        let quad =
-                            Bounds::new(bounds.origin + point(px(x), px(y)), size(px(w), px(h)));
-                        visible_hotspot |= heat > 0.5 && quad.intersects(&clip);
-                        window.paint_quad(fill(quad, color));
+            let segments = (width / 3.).ceil() as usize;
+            let step = width / segments as f32;
+            for index in 0..segments {
+                let x = index as f32 * step;
+                let position = (x + step * 0.5) / width;
+                let behind = (phase - position).rem_euclid(1.);
+                let heat =
+                    (behind / (0.035 * scale)).min(1.) * (1. - behind / (0.55 * scale)).max(0.);
+                let flicker =
+                    0.88 + 0.12 * (std::f32::consts::TAU * (position * 11. - phase * 3.)).sin();
+                for (depth, color) in [
+                    (
+                        5.,
+                        Rgba {
+                            r: 1.,
+                            g: 0.23,
+                            b: 0.02,
+                            a: 0.28 * heat * flicker,
+                        },
+                    ),
+                    (
+                        3.,
+                        Rgba {
+                            r: 1.,
+                            g: 0.34,
+                            b: 0.03,
+                            a: 0.48 * heat * flicker,
+                        },
+                    ),
+                    (
+                        2.,
+                        Rgba {
+                            r: 1.,
+                            g: 0.25 + 0.58 * heat,
+                            b: 0.04 + 0.40 * heat,
+                            a: 0.58 + 0.42 * heat * flicker,
+                        },
+                    ),
+                ] {
+                    let depth = depth * scale;
+                    if color.a == 0. {
+                        continue;
                     }
+                    let quad = Bounds::new(
+                        point(bounds.left() + px(x), tab_effect_y(&bounds, px(depth))),
+                        size(px(step), px(depth)),
+                    );
+                    visible_hotspot |= heat > 0.5 && quad.intersects(&clip);
+                    window.paint_quad(fill(quad, color));
                 }
             }
             if visible_hotspot
@@ -272,7 +260,6 @@ const CHROME_SURFACE_TINT: f32 = 0.10;
 const CHROME_HOVER_TINT: f32 = 0.15;
 const CHROME_BORDER_TINT: f32 = 0.24;
 const CHROME_MUTED_TEXT_TINT: f32 = 0.20;
-const CHROME_SELECTED_TAB_TINT: f32 = 0.20;
 
 fn relative_luminance(color: gpui_kit::Hsla) -> f32 {
     fn linear(channel: f32) -> f32 {
@@ -354,7 +341,7 @@ pub fn apply_theme(choice: TerminalTheme, cx: &mut App) {
     let hover = background.blend(foreground.opacity(CHROME_HOVER_TINT));
     let border = background.blend(foreground.opacity(CHROME_BORDER_TINT));
     let muted = foreground.blend(background.opacity(CHROME_MUTED_TEXT_TINT));
-    let selected_tab = bar.blend(accent.opacity(CHROME_SELECTED_TAB_TINT));
+    let selected_tab = background;
     let mode = if background.l >= 0.5 {
         ThemeMode::Light
     } else {

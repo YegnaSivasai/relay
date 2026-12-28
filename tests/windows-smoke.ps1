@@ -1,4 +1,5 @@
 param(
+    [switch]$CheckPixels,
     [string]$Executable = (Join-Path $PSScriptRoot '../target/release/relay.exe')
 )
 
@@ -15,6 +16,9 @@ foreach ($check in $checks.GetEnumerator()) {
     $start.CreateNoWindow = $true
     $start.RedirectStandardOutput = $true
     $start.RedirectStandardError = $true
+    if ($CheckPixels -and $check.Key -eq '--workspace-smoke') {
+        $start.EnvironmentVariables['RELAY_PIXEL_SMOKE'] = '1'
+    }
     $process = [Diagnostics.Process]::Start($start)
     try {
         $stdout = $process.StandardOutput.ReadToEndAsync()
@@ -32,6 +36,10 @@ foreach ($check in $checks.GetEnumerator()) {
         }
         if (-not $stdout.Result.Contains($check.Value)) {
             throw "$($check.Key) exited before reporting success"
+        }
+        if ($CheckPixels -and $check.Key -eq '--workspace-smoke' -and
+            !$stdout.Result.Contains('GPUI screen pixels passed')) {
+            throw 'Relay did not complete the on-screen checks'
         }
     } finally {
         $process.Dispose()
