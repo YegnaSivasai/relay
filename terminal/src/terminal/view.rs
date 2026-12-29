@@ -8,7 +8,9 @@ mod links;
 use crate::appearance::{TabAnimation, TerminalTheme};
 use crate::profiles::{Profile, Transport};
 use crate::sftp_browser::SftpBrowser;
-use crate::terminal_core::ssh::{AuthChallenge, LinuxHealth, LinuxRates, SshConnection};
+use crate::terminal_core::ssh::{
+    AuthChallenge, HostKeyDecision, LinuxHealth, LinuxRates, SshConnection,
+};
 use crate::terminal_core::{CellFlags, DisplayCell, GridPoint, Session, TermMode};
 use crate::terminal_element::{Frame, TerminalGrid, TerminalOverlay, grid_size};
 use crate::terminal_font::{DEFAULT_FONT_SIZE, TerminalTypography, set_font_size};
@@ -2268,12 +2270,18 @@ impl Render for TerminalView {
                 .w_full()
                 .bg(cx.theme().popover)
                 .text_color(cx.theme().popover_foreground)
-                .child("SSH authentication");
+                .child(if prompt.challenge.host_verification {
+                    "SSH host verification"
+                } else {
+                    "SSH authentication"
+                });
             if !prompt.challenge.title.is_empty() {
                 form = form.child(prompt.challenge.title.clone());
             }
             if !prompt.challenge.instructions.is_empty() {
-                form = form.child(prompt.challenge.instructions.clone());
+                for line in prompt.challenge.instructions.lines() {
+                    form = form.child(line.to_owned());
+                }
             }
             for (label, field) in prompt.challenge.prompts.iter().zip(&prompt.fields) {
                 form = form.child(label.prompt.clone()).child(ui::input(field));
@@ -2292,34 +2300,53 @@ impl Render for TerminalView {
                         })),
                 );
             }
+            let mut actions = div().flex().gap(ui::space::SM);
+            if prompt.challenge.host_verification {
+                for (id, label, decision) in [
+                    ("ssh-trust-once", "Trust once", HostKeyDecision::TrustOnce),
+                    (
+                        "ssh-trust-save",
+                        "Trust & Save",
+                        HostKeyDecision::TrustAndSave,
+                    ),
+                ] {
+                    actions = actions.child(ui::button(id).label(label).on_click(cx.listener(
+                        move |view, _, window, cx| {
+                            if let Some(prompt) = view.ssh_prompt.take() {
+                                prompt.challenge.respond_host_key(decision);
+                            }
+                            view.focus.focus(window, cx);
+                            cx.notify();
+                        },
+                    )));
+                }
+            } else {
+                actions = actions.child(ui::button("submit-ssh-auth").label("Continue").on_click(
+                    cx.listener(|view, _, window, cx| {
+                        if let Some(prompt) = view.ssh_prompt.take() {
+                            let answers = prompt
+                                .fields
+                                .iter()
+                                .map(|field| field.read(cx).value().to_string())
+                                .collect();
+                            prompt
+                                .challenge
+                                .respond_with_remember(answers, prompt.remember);
+                        }
+                        view.focus.focus(window, cx);
+                        cx.notify();
+                    }),
+                ));
+            }
             root = root.child(
                 form.child(
-                    div()
-                        .flex()
-                        .gap(ui::space::SM)
-                        .child(ui::button("submit-ssh-auth").label("Continue").on_click(
-                            cx.listener(|view, _, window, cx| {
-                                if let Some(prompt) = view.ssh_prompt.take() {
-                                    let answers = prompt
-                                        .fields
-                                        .iter()
-                                        .map(|field| field.read(cx).value().to_string())
-                                        .collect();
-                                    prompt
-                                        .challenge
-                                        .respond_with_remember(answers, prompt.remember);
-                                }
-                                view.focus.focus(window, cx);
-                                cx.notify();
-                            }),
-                        ))
-                        .child(ui::button("cancel-ssh-auth").label("Cancel").on_click(
-                            cx.listener(|view, _, window, cx| {
-                                view.ssh_prompt = None;
-                                view.focus.focus(window, cx);
-                                cx.notify();
-                            }),
-                        )),
+                    actions.child(ui::button("cancel-ssh-auth").label("Cancel").on_click(
+                        cx.listener(|view, _, window, cx| {
+                            view.ssh_prompt = None;
+                            view.focus.focus(window, cx);
+                            cx.notify();
+                        }),
+                    )),
                 ),
             );
         }

@@ -40,7 +40,7 @@ mod sftp_delete;
 mod sftp_transfer;
 pub use sftp_transfer::{TransferProgress, TransferSnapshot, local_name as sftp_local_name};
 
-pub use authentication::{AuthChallenge, SavedPassword};
+pub use authentication::{AuthChallenge, HostKeyDecision, SavedPassword};
 use known_hosts::HostTrust;
 pub use login_script::LoginStep;
 pub use outbound::{OutboundProxy, ProxyAuthentication, ProxyKind};
@@ -126,6 +126,7 @@ pub struct RemoteForward {
 struct Handler {
     session_forwarding: Arc<SessionForwarding>,
     trust: HostTrust,
+    host_prompts: Option<async_channel::Sender<AuthChallenge>>,
     remote: forwarding::RemoteRoutes,
     cancellation: watch::Receiver<bool>,
     capacity: Arc<Semaphore>,
@@ -135,7 +136,9 @@ impl client::Handler for Handler {
     type Error = anyhow::Error;
 
     async fn check_server_key(&mut self, key: &PublicKeyOrCertificate) -> Result<bool> {
-        self.trust.verify(key)?;
+        self.trust
+            .verify_with_prompt(key, self.host_prompts.as_ref())
+            .await?;
         Ok(true)
     }
 
@@ -544,14 +547,20 @@ impl SshConnection {
         if trust.has_authorities() {
             config.preferred.host_key_certificates = config.preferred.key.clone();
         }
+        let handshake_deadline = if trust.may_prompt() && prompts.is_some() {
+            DEADLINE + Duration::from_secs(120)
+        } else {
+            DEADLINE
+        };
         let mut peer = timeout(
-            DEADLINE,
+            handshake_deadline,
             client::connect_stream(
                 Arc::new(config),
                 stream,
                 Handler {
                     session_forwarding: session_forwarding.clone(),
                     trust,
+                    host_prompts: prompts.clone(),
                     remote: remote.clone(),
                     cancellation,
                     capacity: capacity.clone(),

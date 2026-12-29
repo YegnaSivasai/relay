@@ -782,6 +782,58 @@ fn loopback_ssh_shell_forwards_and_sftp() -> Result<()> {
     SshConnection::connect(certified)?.disconnect();
     cert_server.abort();
 
+    let trust_dir = directory.path().join("confirmed-hosts");
+    let tofu_options = || {
+        let mut options = options(fingerprint.clone());
+        options.host_key_sha256 = None;
+        options.tofu_directory = Some(trust_dir.clone());
+        options.local_forwards.clear();
+        options.remote_forwards.clear();
+        options.socks_ports.clear();
+        options
+    };
+    assert!(SshConnection::connect(tofu_options()).is_err());
+    assert!(!trust_dir.exists());
+    runtime()?.block_on(async {
+        for decision in [
+            None,
+            Some(HostKeyDecision::TrustOnce),
+            Some(HostKeyDecision::TrustAndSave),
+        ] {
+            let (send, receive) = async_channel::bounded(1);
+            let login = SshConnection::connect_with_prompts(tofu_options(), Some(send));
+            let approval = async {
+                let challenge = receive.recv().await?;
+                assert!(challenge.host_verification);
+                assert!(challenge.prompts.is_empty());
+                assert!(challenge.instructions.contains(&fingerprint));
+                assert!(challenge.instructions.contains(&port.to_string()));
+                assert!(!trust_dir.exists());
+                if let Some(decision) = decision {
+                    challenge.respond_host_key(decision);
+                }
+                Ok::<_, anyhow::Error>(())
+            };
+            let (result, approved) = tokio::join!(login, approval);
+            approved?;
+            if decision.is_some() {
+                result?.disconnect();
+            } else {
+                assert!(result.is_err());
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    })?;
+    let saved = std::fs::read_dir(&trust_dir)?
+        .next()
+        .context("Missing saved pin")??
+        .path();
+    assert_eq!(std::fs::read_to_string(&saved)?.trim(), fingerprint);
+    SshConnection::connect(tofu_options())?.disconnect();
+    std::fs::write(&saved, "SHA256:changed")?;
+    assert!(SshConnection::connect(tofu_options()).is_err());
+    assert_eq!(std::fs::read_to_string(&saved)?, "SHA256:changed");
+
     let shared_options = || {
         let mut options = options(fingerprint.clone());
         options.reuse_key = Some(format!("fixture-session-{port}"));
@@ -1037,6 +1089,7 @@ fn loopback_ssh_shell_forwards_and_sftp() -> Result<()> {
             Handler {
                 session_forwarding: SessionForwarding::new(&options(fingerprint.clone()))?,
                 trust: HostTrust::Pin(fingerprint.clone()),
+                host_prompts: None,
                 remote: forwarding::RemoteRoutes::default(),
                 cancellation,
                 capacity: Arc::new(Semaphore::new(1)),

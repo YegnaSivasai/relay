@@ -1,4 +1,4 @@
-use super::SshOptions;
+use super::{AuthChallenge, HostKeyDecision, SshOptions, authentication::confirm_host_key};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use hmac::{Hmac, KeyInit, Mac};
@@ -7,7 +7,11 @@ use sha1::Sha1;
 
 pub(super) enum HostTrust {
     Pin(String),
-    Tofu(std::path::PathBuf),
+    Tofu {
+        path: std::path::PathBuf,
+        endpoint: String,
+        accepted_once: Option<String>,
+    },
     KnownHosts {
         hostname: String,
         authorities: Vec<PublicKey>,
@@ -36,10 +40,15 @@ impl HostTrust {
             (None, None, Some(directory)) => {
                 use sha2::{Digest, Sha256};
                 let name = format!("[{}]:{}", options.host.to_ascii_lowercase(), options.port);
-                Ok(Self::Tofu(directory.join(
-                    format!("{}.pin", base64::engine::general_purpose::URL_SAFE_NO_PAD
-                    .encode(Sha256::digest(name.as_bytes()))),
-                )))
+                Ok(Self::Tofu {
+                    path: directory.join(format!(
+                        "{}.pin",
+                        base64::engine::general_purpose::URL_SAFE_NO_PAD
+                            .encode(Sha256::digest(name.as_bytes()))
+                    )),
+                    endpoint: name,
+                    accepted_once: None,
+                })
             }
             _ => bail!("Choose one SSH host verification mode"),
         }
@@ -101,6 +110,50 @@ impl HostTrust {
         matches!(self, Self::KnownHosts { authorities, .. } if !authorities.is_empty())
     }
 
+    pub(super) fn may_prompt(&self) -> bool {
+        matches!(self, Self::Tofu { path, .. } if !path.exists())
+    }
+
+    pub(super) async fn verify_with_prompt(
+        &mut self,
+        presented: &PublicKeyOrCertificate,
+        prompts: Option<&async_channel::Sender<AuthChallenge>>,
+    ) -> Result<()> {
+        if let Self::Tofu {
+            path,
+            endpoint,
+            accepted_once,
+        } = self
+        {
+            let key = presented.public_key();
+            let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
+            if let Some(previous) = accepted_once.as_ref() {
+                ensure!(
+                    previous == &fingerprint,
+                    "SSH host key changed during this connection"
+                );
+                check_saved_key(path, &fingerprint)?;
+                return Ok(());
+            }
+            if check_saved_key(path, &fingerprint)? {
+                *accepted_once = Some(fingerprint);
+                return Ok(());
+            }
+            let decision =
+                confirm_host_key(prompts, endpoint, key.algorithm().as_str(), &fingerprint).await?;
+            match decision {
+                HostKeyDecision::TrustOnce => {
+                    // A concurrent connection may have saved a different key while prompting.
+                    check_saved_key(path, &fingerprint)?;
+                }
+                HostKeyDecision::TrustAndSave => remember_first_key(path, &fingerprint)?,
+            }
+            *accepted_once = Some(fingerprint);
+            return Ok(());
+        }
+        self.verify(presented)
+    }
+
     pub(super) fn verify(&self, presented: &PublicKeyOrCertificate) -> Result<()> {
         let key = presented.public_key();
         match self {
@@ -108,9 +161,12 @@ impl HostTrust {
                 key.fingerprint(HashAlg::Sha256).to_string() == *pin,
                 "SSH host key does not match the pinned fingerprint"
             ),
-            Self::Tofu(path) => {
+            Self::Tofu { path, .. } => {
                 let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
-                remember_first_key(path, &fingerprint)?;
+                ensure!(
+                    check_saved_key(path, &fingerprint)?,
+                    "Unknown SSH host key; explicit confirmation is required"
+                );
             }
             Self::KnownHosts {
                 hostname,
@@ -216,18 +272,24 @@ fn glob(mut pattern: &[u8], mut host: &[u8]) -> bool {
     pattern.iter().all(|byte| *byte == b'*')
 }
 
-fn remember_first_key(path: &std::path::Path, fingerprint: &str) -> Result<()> {
-    use std::io::{ErrorKind, Write};
+fn check_saved_key(path: &std::path::Path, fingerprint: &str) -> Result<bool> {
     match std::fs::read_to_string(path) {
         Ok(existing) => {
             ensure!(
                 existing.trim() == fingerprint,
-                "SSH host key changed since first use"
+                "SSH host key changed since first use; connection blocked"
             );
-            return Ok(());
+            Ok(true)
         }
-        Err(error) if error.kind() == ErrorKind::NotFound => {}
-        Err(error) => return Err(error).context("Reading the trusted SSH host key"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error).context("Reading the trusted SSH host key"),
+    }
+}
+
+fn remember_first_key(path: &std::path::Path, fingerprint: &str) -> Result<()> {
+    use std::io::{ErrorKind, Write};
+    if check_saved_key(path, fingerprint)? {
+        return Ok(());
     }
     let parent = path.parent().context("Missing trust store directory")?;
     std::fs::create_dir_all(parent).context("Creating the SSH trust store")?;

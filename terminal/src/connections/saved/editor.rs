@@ -8,6 +8,9 @@ pub struct LoginEditor {
     pub ec2: bool,
     pub iam: bool,
     pub advanced: bool,
+    pub manual_gateway: bool,
+    pub multiple_gateways: bool,
+    pub show_proxy: bool,
     pub require_known_hosts: bool,
     pub show_validation: bool,
     _field_observers: Vec<gpui_kit::Subscription>,
@@ -77,22 +80,36 @@ impl LoginEditor {
         let interactive = ssh.is_some_and(SshProfile::uses_interactive);
         let pageant = ssh.is_some_and(|ssh| ssh.pageant);
         let password_first = ssh.is_some_and(|ssh| ssh.password_prompt && ssh.uses_interactive());
+        let examples = [
+            "Production web",
+            "server.example.com",
+            "alice",
+            "22",
+            r"SHA256:… or C:\Users\alice\.ssh\known_hosts",
+            r"C:\Users\alice\.ssh\id_ed25519",
+            "gateway-1, gateway-2",
+            "socks5://proxy.example.com:1080",
+            "alice",
+            "SSH_PROXY_PASSWORD",
+        ];
         let fields = std::array::from_fn(|index| {
             cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder(LOGIN_FIELDS[index])
+                    .placeholder(examples[index])
                     .default_value(values[index].clone())
             })
         });
         let field_observers = fields
             .iter()
-            .take(6)
-            .map(|field| {
-                cx.observe(field, |workspace, _, cx| {
-                    if workspace
-                        .login_editor
-                        .as_ref()
-                        .is_some_and(|editor| editor.show_validation)
+            .enumerate()
+            .filter(|(index, _)| *index < 6 || *index == 7)
+            .map(|(index, field)| {
+                cx.observe(field, move |workspace, _, cx| {
+                    if index == 7
+                        || workspace
+                            .login_editor
+                            .as_ref()
+                            .is_some_and(|editor| editor.show_validation)
                     {
                         cx.notify();
                     }
@@ -108,7 +125,7 @@ impl LoginEditor {
         let jump_fields = std::array::from_fn(|index| {
             cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder(JUMP_FIELDS[index])
+                    .placeholder(["gateway.example.com", "alice", "22"][index])
                     .default_value(jump_values[index].clone())
             })
         });
@@ -116,11 +133,25 @@ impl LoginEditor {
         let require_known_hosts = ec2 && ssh.is_some_and(|ssh| !ssh.trust_on_first_use);
         let iam = ssh.is_some_and(|ssh| ssh.ec2_instance_connect.is_some());
         Self {
-            original: profile,
             folder: None,
             ec2,
             iam,
-            advanced: false,
+            advanced: !ec2
+                && ssh.is_some_and(|profile| {
+                    profile.jump_login.is_some()
+                        || !profile.jump_hosts.is_empty()
+                        || profile.outbound_proxy.is_some()
+                        || !values[4].is_empty()
+                        || profile.identity_file.is_some()
+                        || agent
+                        || interactive
+                        || agent_forward
+                        || reuse_session
+                }),
+            manual_gateway: jump.is_some(),
+            multiple_gateways: ssh.is_some_and(|profile| profile.jump_hosts.len() > 1),
+            show_proxy: ssh.is_some_and(|profile| profile.outbound_proxy.is_some()),
+            original: profile,
             require_known_hosts,
             show_validation: false,
             _field_observers: field_observers,

@@ -80,7 +80,7 @@ Use **Save to folder** in either login form to choose **Default** or a custom fo
 | **Add EC2 login** | Choose Ubuntu, Amazon Linux, or Debian to fill in the username. Enter a reachable host and choose the SSH private key. When opening the saved profile, you can enter a new address or leave it blank to use the saved address. |
 | **Import OpenSSH config** | Choose a trusted OpenSSH configuration file to import named host aliases and supported defaults, keys, and routes. Review any shell-based proxy commands before saving. |
 
-Use a verified fingerprint or a trusted OpenSSH `known_hosts` file when available. With Trust on First Use, Relay records the first host key and rejects later key changes. Use **Advanced settings** for jump hosts, Pageant, agent forwarding, keyboard-interactive prompts, and connection reuse. Select a saved connection in the launcher to open it. The connection’s action menu lets you edit or remove it.
+Use a verified fingerprint or a trusted OpenSSH `known_hosts` file when available. For an unknown host, Relay displays the server address, key algorithm and SHA256 fingerprint before authentication. Choose Trust once, Trust & Save, or Cancel; Relay rejects changes to saved keys. Use **Advanced settings** for jump hosts, Pageant, agent forwarding, keyboard-interactive prompts, and connection reuse. Select a saved connection in the launcher to open it. The connection’s action menu lets you edit or remove it.
 
 ### Broadcast a command to SSH sessions
 

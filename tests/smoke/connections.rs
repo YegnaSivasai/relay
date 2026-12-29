@@ -576,6 +576,54 @@ connections-smoke = "Connections smoke folder"
         );
         Ok::<_, anyhow::Error>(profile.id.clone())
     })??;
+    // Exercise the editor with disposable profiles only. Never connect or store credentials.
+    cx.update(|window, cx| {
+        workspace.update(cx, |view, cx| {
+            for manual in [true, false] {
+                let mut draft =
+                    LoginEditor::new(Some(view.saved_logins.profiles[0].clone()), window, cx);
+                anyhow::ensure!(
+                    !draft.manual_gateway && !draft.multiple_gateways && !draft.show_proxy,
+                    "Direct login exposed unused routing fields"
+                );
+                if manual {
+                    draft.jump_fields[0].update(cx, |field, cx| {
+                        field.set_value("gateway.invalid", window, cx)
+                    });
+                } else {
+                    draft.fields[6]
+                        .update(cx, |field, cx| field.set_value("first, second", window, cx));
+                }
+                for (index, value) in [
+                    (7, "socks5://proxy.invalid:1080"),
+                    (8, "fixture"),
+                    (9, "RELAY_FIXTURE_PROXY"),
+                ] {
+                    draft.fields[index].update(cx, |field, cx| field.set_value(value, window, cx));
+                }
+                draft.agent = true;
+                draft.agent_forward = true;
+                draft.reuse_session = true;
+                let saved = draft.profile(cx)?;
+                let reopened = LoginEditor::new(Some(saved.clone()), window, cx);
+                anyhow::ensure!(
+                    reopened.advanced
+                        && reopened.show_proxy
+                        && reopened.manual_gateway == manual
+                        && reopened.multiple_gateways != manual,
+                    "Configured SSH fields did not expand"
+                );
+                let restored = reopened.profile(cx)?;
+                anyhow::ensure!(
+                    serde_json::to_value(&saved.transport)?
+                        == serde_json::to_value(&restored.transport)?,
+                    "Editing an SSH login changed the saved transport"
+                );
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+    })??;
+    println!("GPUI SSH login retained gateway, proxy and authentication settings");
     check_launcher(cx, &workspace, &[(DESTINATION, &[&direct_save])], &[]).await?;
     cx.update(|_, cx| {
         workspace.update(cx, |view, _| {
