@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 use alacritty_terminal::Term;
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
-use alacritty_terminal::index::Line;
+pub use alacritty_terminal::index::Point as GridPoint;
+use alacritty_terminal::index::{Column, Line, Side};
+use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::{Config, cell::LineLength, color::Colors};
 use alacritty_terminal::vte::ansi::{Color, CursorStyle, NamedColor, Processor, StdSyncHandler};
 use anyhow::{Result, anyhow};
@@ -144,6 +146,33 @@ pub struct Viewport {
     pub background: u32,
     pub cursor_color: u32,
     pub selection_color: Option<u32>,
+    pub(crate) selection: Option<(GridPoint, GridPoint)>,
+}
+
+impl Viewport {
+    pub fn point_at(self, index: usize) -> GridPoint {
+        let mut point = self.viewport_point(index);
+        point.line.0 -= self.display_offset as i32;
+        point
+    }
+
+    pub fn viewport_point(self, index: usize) -> GridPoint {
+        GridPoint::new(
+            Line((index / self.columns) as i32),
+            Column(index % self.columns),
+        )
+    }
+
+    pub fn visible_selection(self) -> Option<(usize, usize)> {
+        let (start, end) = self.selection?;
+        let index = |point: GridPoint| {
+            (point.line.0 as isize + self.display_offset as isize) * self.columns as isize
+                + point.column.0 as isize
+        };
+        let last = (self.rows * self.columns - 1) as isize;
+        let (start, end) = (index(start), index(end));
+        (end >= 0 && start <= last).then(|| (start.max(0) as usize, end.min(last) as usize))
+    }
 }
 
 type Master = Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>;
@@ -471,6 +500,69 @@ impl Session {
         }
     }
 
+    pub fn select(&self, range: Option<(GridPoint, Option<GridPoint>)>) {
+        let mut state = self.state.lock().unwrap();
+        let clamp = |point: GridPoint| {
+            GridPoint::new(
+                Line(
+                    point
+                        .line
+                        .0
+                        .clamp(state.term.topmost_line().0, state.term.bottommost_line().0),
+                ),
+                Column(point.column.0.min(state.term.columns() - 1)),
+            )
+        };
+        let selection = range.map(|(start, end)| {
+            let mut selection = Selection::new(SelectionType::Simple, clamp(start), Side::Left);
+            if let Some(end) = end {
+                selection.update(clamp(end), Side::Right);
+                selection.include_all();
+            }
+            selection
+        });
+        if state.term.selection != selection {
+            state.term.selection = selection;
+            state.revision += 1;
+            let _ = self.updates.try_send(());
+        }
+    }
+
+    pub fn extend_selection(&self, point: GridPoint, viewport_relative: bool) {
+        let mut state = self.state.lock().unwrap();
+        let offset = if viewport_relative {
+            state.term.grid().display_offset() as i32
+        } else {
+            0
+        };
+        let point = GridPoint::new(
+            Line(
+                (point.line.0 - offset)
+                    .clamp(state.term.topmost_line().0, state.term.bottommost_line().0),
+            ),
+            Column(point.column.0.min(state.term.columns() - 1)),
+        );
+        if let Some(selection) = &mut state.term.selection {
+            let before = selection.clone();
+            selection.update(point, Side::Right);
+            selection.include_all();
+            if *selection != before {
+                state.revision += 1;
+                let _ = self.updates.try_send(());
+            }
+        }
+    }
+
+    pub fn copy_selection(&self, clear: bool) -> Option<String> {
+        let mut state = self.state.lock().unwrap();
+        let text = state.term.selection_to_string();
+        if clear && state.term.selection.take().is_some() {
+            state.revision += 1;
+            let _ = self.updates.try_send(());
+        }
+        text
+    }
+
     pub fn history_size(&self) -> u32 {
         self.state.lock().unwrap().term.grid().history_size() as u32
     }
@@ -587,6 +679,7 @@ impl Session {
             mode: content.mode,
             background: default_background,
             selection_color: state.palette.selection,
+            selection: content.selection.map(|range| (range.start, range.end)),
             cursor_color: rgb(
                 content.colors,
                 Color::Named(NamedColor::Cursor),

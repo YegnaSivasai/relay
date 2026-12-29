@@ -98,29 +98,33 @@ pub(super) fn check_painted_marker(
                 }),
                 cx,
             );
-            match grid.read_with(cx, |grid, _| {
-                grid.selection
-                    .and_then(|(start, end)| {
-                        grid.frame.borrow().cells.get(start..=end).map(|cells| {
-                            cells
-                                .iter()
-                                .map(|cell| cell.character)
-                                .eq(SMOKE_MARKER.chars())
+            window.spawn(cx, async move |cx| {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                loop {
+                    crate::workspace_smoke::painted(cx).await?;
+                    let selected = cx.update(|_, cx| {
+                        grid.read_with(cx, |grid, _| {
+                            let frame = grid.frame.borrow();
+                            frame.viewport
+                                .and_then(Viewport::visible_selection)
+                                .and_then(|(start, end)| frame.cells.get(start..=end))
+                                .is_some_and(|cells| cells.iter().map(|cell| cell.character).eq(SMOKE_MARKER.chars()))
                         })
-                    })
-                    .unwrap_or(false)
-            }) {
-                Ok(true) => {
-                    println!("GPUI double-click selected the ConPTY smoke marker");
+                    })??;
+                    if selected || std::time::Instant::now() >= deadline {
+                        cx.update(|_, cx| {
+                            if selected {
+                                println!("GPUI double-click selected the ConPTY smoke marker");
+                                println!("GPUI painted the ConPTY smoke marker");
+                            } else {
+                                eprintln!("GPUI double-click selection did not include the ConPTY smoke marker");
+                            }
+                            cx.quit();
+                        })?;
+                        return Ok::<(), anyhow::Error>(());
+                    }
                 }
-                result => {
-                    eprintln!("GPUI double-click selection failed: {result:?}");
-                    cx.quit();
-                    return;
-                }
-            }
-            println!("GPUI painted the ConPTY smoke marker");
-            cx.quit();
+            }).detach_and_log_err(cx);
         });
     }
 }

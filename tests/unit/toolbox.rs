@@ -172,6 +172,7 @@ fn toolbox_http_request_returns_loopback_response() -> anyhow::Result<()> {
                 Err(error) => return Err(error.into()),
             }
         };
+        socket.set_nonblocking(false)?;
         socket.set_read_timeout(Some(Duration::from_secs(3)))?;
         let mut request = BufReader::new(&mut socket);
         let mut line = String::new();

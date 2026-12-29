@@ -334,26 +334,17 @@ impl Element for TerminalOverlay {
 
 pub struct TerminalGrid {
     pub frame: Rc<RefCell<Frame>>,
-    pub selection: Option<(usize, usize)>,
     pub smoke: bool,
 }
 
 impl Render for TerminalGrid {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let frame = self.frame.clone();
-        let selection = self.selection;
         let smoke = self.smoke.then(|| cx.entity().downgrade());
         canvas(
             |_, _, _| (),
             move |bounds, (), window, cx| {
-                paint_grid(
-                    &mut frame.borrow_mut(),
-                    selection,
-                    smoke.as_ref(),
-                    bounds,
-                    window,
-                    cx,
-                )
+                paint_grid(&mut frame.borrow_mut(), smoke.as_ref(), bounds, window, cx)
             },
         )
         .size_full()
@@ -387,7 +378,6 @@ fn paint_text_run(
 
 fn paint_grid(
     frame: &mut Frame,
-    selection: Option<(usize, usize)>,
     smoke: Option<&WeakEntity<TerminalGrid>>,
     bounds: Bounds<Pixels>,
     window: &mut Window,
@@ -406,6 +396,7 @@ fn paint_grid(
         let default_background = view.background;
         let typography = frame.typography;
         let font = typography.font();
+        let selection = view.visible_selection();
         let selection_colors = view.selection_color.map(|background| {
             let red = background >> 16 & 0xff;
             let green = background >> 8 & 0xff;

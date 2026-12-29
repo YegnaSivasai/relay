@@ -66,6 +66,7 @@ fn powershell_timestamp_survives_delayed_echo_and_prompt_redraw() {
             background: 0x123456,
             cursor_color: 0xffffff,
             selection_color: None,
+            selection: None,
         }),
         ..Default::default()
     };

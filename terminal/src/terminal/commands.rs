@@ -922,4 +922,4 @@ fn row_prefix_http(prefix: &[DisplayCell]) -> bool {
 mod tests;
 
 #[path = "../../../tests/smoke/commands.rs"]
-mod smoke;
+pub(super) mod smoke;
