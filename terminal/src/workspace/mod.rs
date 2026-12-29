@@ -126,18 +126,10 @@ impl Render for Workspace {
                     this.focus_active(window, cx);
                 }))
                 .on_action(cx.listener(|this, _: &NextWorkspaceTab, window, cx| {
-                    if this.tabs.len() > 1 {
-                        this.select_tab((this.active + 1) % this.tabs.len(), window, cx);
-                    }
+                    this.cycle_tab(true, window, cx);
                 }))
                 .on_action(cx.listener(|this, _: &PreviousWorkspaceTab, window, cx| {
-                    if this.tabs.len() > 1 {
-                        this.select_tab(
-                            (this.active + this.tabs.len() - 1) % this.tabs.len(),
-                            window,
-                            cx,
-                        );
-                    }
+                    this.cycle_tab(false, window, cx);
                 }))
                 .on_action(cx.listener(|this, _: &SplitRight, window, cx| {
                     this.open_default_profile(Some(Placement::Right), window, cx);

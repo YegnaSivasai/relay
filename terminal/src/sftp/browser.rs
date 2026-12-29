@@ -615,29 +615,53 @@ impl SftpBrowser {
             if matches!(choice.await, Ok(1)) {
                 let _ = cx.update(|window, cx| {
                     browser.update(cx, |browser, cx| {
-                        if browser
-                            .directory
-                            .as_ref()
-                            .is_some_and(|directory| directory.path == expected_parent)
-                        {
-                            browser.update_directory(
-                                "Deleting remote entry…",
-                                move |connection, parent| {
-                                    if recursive {
-                                        connection.delete_directory_tree(parent, name).map(|_| ())
-                                    } else {
-                                        connection.delete_entry(parent, name)
-                                    }
-                                },
-                                window,
-                                cx,
-                            );
-                        }
+                        browser.delete_confirmed(&expected_parent, name, recursive, window, cx);
                     })
                 });
             }
         })
         .detach();
+    }
+
+    fn delete_confirmed(
+        &mut self,
+        expected_parent: &str,
+        name: String,
+        recursive: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .directory
+            .as_ref()
+            .is_some_and(|directory| directory.path == expected_parent)
+        {
+            self.update_directory(
+                "Deleting remote entry…",
+                move |connection, parent| {
+                    if recursive {
+                        connection.delete_directory_tree(parent, name).map(|_| ())
+                    } else {
+                        connection.delete_entry(parent, name)
+                    }
+                },
+                window,
+                cx,
+            );
+        }
+    }
+
+    fn apply_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((old, input)) = &self.rename {
+            let old = old.clone();
+            let new = input.read(cx).value().to_string();
+            self.update_directory(
+                "Renaming remote entry…",
+                move |connection, parent| connection.rename_entry(parent, old, new),
+                window,
+                cx,
+            );
+        }
     }
 
     fn create_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1031,14 +1055,27 @@ impl SftpBrowser {
 impl Render for SftpBrowser {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let accepting_uploads = !self.busy && self.directory.is_some();
-        let mut panel = div()
+        let control_panel = || {
+            let card = ui::settings_card(cx)
+                .px(ui::space::SM)
+                .py(ui::space::XS)
+                .flex()
+                .items_center()
+                .gap(ui::space::XS);
+            #[cfg(all(test, windows))]
+            let card = gui_test::track_surface(card, "controls", cx);
+            card
+        };
+        let panel = ui::sidebar_card(cx);
+        #[cfg(all(test, windows))]
+        let panel = gui_test::track_surface(panel, "browser", cx);
+        let mut panel = panel
             .id("sftp-browser")
             .flex()
             .flex_col()
             .size_full()
             .gap(ui::space::XS)
             .p(ui::space::XS)
-            .bg(cx.theme().sidebar)
             .drag_over::<ExternalPaths>(move |style, _, _, cx| {
                 if accepting_uploads {
                     style.bg(cx.theme().muted)
@@ -1057,8 +1094,8 @@ impl Render for SftpBrowser {
             let drag = div()
                 .id("sftp-drag-downloads")
                 .p(ui::space::XS)
-                .rounded(ui::tokens::CONTROL_RADIUS)
-                .bg(cx.theme().muted)
+                .rounded(ui::tokens::PANEL_RADIUS)
+                .bg(cx.theme().ring.opacity(0.14))
                 .cursor_grab()
                 .child(format!(
                     "Drag {} prepared items to Explorer",
@@ -1125,11 +1162,8 @@ impl Render for SftpBrowser {
         let directory = self.directory.as_ref();
         let can_go_up = directory.is_some_and(|directory| directory.path != "/");
         panel = panel.child(
-            div()
-                .flex()
+            control_panel()
                 .flex_wrap()
-                .items_center()
-                .gap(ui::space::XS)
                 .child(
                     icon_button("sftp-up", "icons/arrow-up.svg", "Up")
                         .disabled(self.busy || !can_go_up)
@@ -1229,9 +1263,7 @@ impl Render for SftpBrowser {
             }));
         if let Some(input) = &self.new_folder {
             panel = panel.child(
-                div()
-                    .flex()
-                    .gap(ui::space::XS)
+                control_panel()
                     .child(
                         div()
                             .flex_1()
@@ -1259,9 +1291,7 @@ impl Render for SftpBrowser {
         }
         if let Some((_, input)) = &self.rename {
             panel = panel.child(
-                div()
-                    .flex()
-                    .gap(ui::space::XS)
+                control_panel()
                     .child(
                         div()
                             .flex_1()
@@ -1272,18 +1302,7 @@ impl Render for SftpBrowser {
                             .label("Rename")
                             .disabled(self.busy)
                             .on_click(cx.listener(|browser, _, window, cx| {
-                                if let Some((old, input)) = &browser.rename {
-                                    let old = old.clone();
-                                    let new = input.read(cx).value().to_string();
-                                    browser.update_directory(
-                                        "Renaming remote entry…",
-                                        move |connection, parent| {
-                                            connection.rename_entry(parent, old, new)
-                                        },
-                                        window,
-                                        cx,
-                                    );
-                                }
+                                browser.apply_rename(window, cx);
                             })),
                     )
                     .child(
@@ -1298,14 +1317,16 @@ impl Render for SftpBrowser {
             );
         }
         if let Some(transfer) = &self.transfer_result {
-            panel = panel.child(div().body_text(cx).child(transfer.clone()));
+            panel = panel.child(
+                ui::settings_surface(cx)
+                    .p(ui::space::SM)
+                    .body_text(cx)
+                    .child(transfer.clone()),
+            );
         }
         if let Some(status) = &self.status {
             panel = panel.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(ui::space::XS)
+                control_panel()
                     .when(self.busy, |row| {
                         row.child(gpui_kit::component::spinner::Spinner::new().small())
                     })
@@ -1346,10 +1367,7 @@ impl Render for SftpBrowser {
                 );
             }
             panel = panel.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(ui::space::XS)
+                control_panel()
                     .child(div().min_w_0().flex_1().child(breadcrumbs))
                     .child(
                         icon_button("sftp-edit-path", "icons/pencil.svg", "Edit path").on_click(
@@ -1374,8 +1392,8 @@ impl Render for SftpBrowser {
                 .map_or(directory.entries.len(), |entries| entries.len());
             if item_count == 0 {
                 panel = panel.child(
-                    div()
-                        .p(ui::space::XS)
+                    ui::settings_surface(cx)
+                        .p(ui::space::SM)
                         .body_text(cx)
                         .text_color(cx.theme().muted_foreground)
                         .child(if matching.is_none() {
@@ -1408,11 +1426,15 @@ impl Render for SftpBrowser {
                 })
                 .track_scroll(&self.scroll)
                 .size_full();
+                let files = ui::settings_surface(cx).bg(cx.theme().sidebar);
+                #[cfg(all(test, windows))]
+                let files = gui_test::track_surface(files, "files", cx);
                 panel = panel.child(
-                    div()
+                    files
                         .relative()
                         .flex_1()
                         .min_h_0()
+                        .overflow_hidden()
                         .child(list)
                         .child(gpui_kit::base::Scrollbar::vertical(&self.scroll)),
                 );

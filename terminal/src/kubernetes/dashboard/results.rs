@@ -1,6 +1,6 @@
 //! Kubernetes result tabs, comparison layouts, and output cards.
 
-use crate::broadcast::plain_rows;
+use super::{SIDEBAR_HANDLE_WIDTH, sidebar_width_bounds};
 use crate::ui::RelayStyle as _;
 use crate::*;
 
@@ -79,9 +79,11 @@ impl Workspace {
             }))
             .absolute()
             .right_0()
-            .top_0()
-            .bottom_0()
+            .top(ui::space::SM)
+            .bottom(ui::space::SM)
+            .rounded_full()
             .w(px(6.))
+            .map(|handle| crate::workspace_smoke::track_edge(handle, "Kubernetes column", cx))
             .cursor_col_resize()
             .occlude()
             .hover(move |style| style.bg(ring.opacity(0.55)))
@@ -160,13 +162,17 @@ impl Workspace {
                                     .filter(|_| can_resize),
                                 |column, width| column.flex_none().w(width),
                             )
-                            .when(can_resize, |column| {
-                                column.border_r_1().border_color(cx.theme().border)
-                            })
                             .child(
                                 self.kubernetes_comparison_card(run, index, window, cx)
                                     .flex_1(),
                             )
+                            .when(can_resize, |column| {
+                                crate::workspace_smoke::track_seam(
+                                    column,
+                                    "Kubernetes column seam",
+                                    cx,
+                                )
+                            })
                             .when(can_resize, |column| {
                                 column.child(Self::kubernetes_column_divider(
                                     index,
@@ -253,11 +259,12 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let sidebar_max = (window.viewport_size().width * 0.55).min(px(520.));
+        let viewport = window.viewport_size().width;
+        let (min_sidebar, max_sidebar) = sidebar_width_bounds(viewport);
         let sidebar = self
             .kubernetes_sidebar_width
-            .clamp(px(150.).min(sidebar_max), sidebar_max);
-        let available = window.viewport_size().width - sidebar - px(5.);
+            .clamp(min_sidebar, max_sidebar);
+        let available = viewport - sidebar - SIDEBAR_HANDLE_WIDTH;
         let columns = if available >= MIN_KUBERNETES_COLUMN_WIDTH * 2. + px(24.) {
             2
         } else {
@@ -335,21 +342,21 @@ impl Workspace {
             .when(!collapsed, |header| {
                 header.child(Self::open_kubernetes_log(run, index))
             });
-        let card = div()
+        let card = ui::settings_surface(cx)
             .flex()
             .flex_col()
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
-            .child(plain_rows::track(
+            .child(panel_layout::track(
                 header,
-                plain_rows::Part::ContextHeader(index),
+                panel_layout::Part::ContextHeader(index),
                 cx,
             ))
             .when(!collapsed, |card| {
                 card.child(self.kubernetes_context_result(run, index, window, cx))
             });
-        plain_rows::track(card, plain_rows::Part::ContextCard(index), cx)
+        panel_layout::track(card, panel_layout::Part::ContextCard(index), cx)
             .id(("kube-context-column", index))
     }
 
@@ -358,7 +365,6 @@ impl Workspace {
         run: &KubernetesRun,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let border = cx.theme().border;
         let muted = cx.theme().muted_foreground;
         let ring = cx.theme().ring;
         let mut tabs = div()
@@ -373,7 +379,6 @@ impl Workspace {
             let active = run.active == index;
             tabs = tabs.child(
                 div()
-                    .id(("kube-result-tab", index))
                     .flex()
                     .items_center()
                     .gap(ui::space::XS)
@@ -381,11 +386,13 @@ impl Workspace {
                     .py(ui::space::XS)
                     .flex_none()
                     .max_w(px(210.))
-                    .border_b_2()
-                    .border_color(if active { ring } else { border })
+                    .rounded(ui::tokens::CONTROL_RADIUS)
+                    .when(active, |tab| tab.bg(ring.opacity(0.18)))
                     .text_color(if active { cx.theme().foreground } else { muted })
-                    .hover(|style| style.bg(cx.theme().muted))
+                    .when(!active, |tab| tab.hover(|style| style.bg(cx.theme().muted)))
                     .cursor_pointer()
+                    .map(|tab| panel_layout::track_result_tab(tab, index, active, cx))
+                    .id(("kube-result-tab", index))
                     .on_click(cx.listener(move |workspace, _, _, cx| {
                         if let Some(run) = &mut workspace.kubernetes_run {
                             run.active = index;

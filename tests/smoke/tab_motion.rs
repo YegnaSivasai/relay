@@ -29,70 +29,53 @@ pub(crate) async fn verify(
         controls.update(cx, |view, _| view.path = Some(path.clone()));
         Ok::<_, anyhow::Error>((tab, controls))
     })??;
-    settings::tab::smoke::verify_plain_rows(workspace, &tab, cx).await?;
+    settings::tab::smoke::verify_settings_layout(workspace, &tab, cx).await?;
     settings::tab::smoke::verify_search(&tab, cx).await?;
-    for (control, apply, effect, selection_keys) in [
+    for (effect, keys, size, speed) in [
         (
-            "cancel tab animation",
-            false,
             TabAnimation::Fire,
             &["down", "down", "down", "enter"][..],
+            135,
+            75,
         ),
         (
-            "apply tab animation",
-            true,
             TabAnimation::Lightning,
             &["down", "down", "down", "down", "enter"][..],
+            110,
+            125,
         ),
     ] {
         crate::workspace_smoke::painted(cx).await?;
         crate::connections_smoke::click(cx, "tab animation effect").await?;
-        crate::connections_smoke::press(cx, selection_keys).await?;
+        crate::connections_smoke::press(cx, keys).await?;
+        crate::workspace_smoke::painted(cx).await?;
+        let saved: TabMotionSettings = read_json(&path)?;
+        anyhow::ensure!(
+            saved.effect == Some(effect)
+                && cx.update(|_, cx| *cx.global::<TabAnimation>())? == effect,
+            "Effect selection did not apply and persist immediately"
+        );
         cx.update(|window, cx| {
-            let size = controls.read(cx).size.clone();
-            let speed = controls.read(cx).speed.clone();
-            size.update(cx, |state, cx| state.set_value(135., window, cx));
-            speed.update(cx, |state, cx| state.set_value(75., window, cx));
+            let view = controls.read(cx);
+            let sliders = [(view.size.clone(), size), (view.speed.clone(), speed)];
+            for (slider, value) in sliders {
+                slider.update(cx, |state, cx| {
+                    state.set_value(f32::from(value), window, cx);
+                    cx.emit(SliderEvent::Release(state.value()));
+                });
+            }
         })?;
         crate::workspace_smoke::painted(cx).await?;
-        let (preview, committed_effect) =
-            cx.update(|_, cx| (controls.read(cx).settings(cx), *cx.global::<TabAnimation>()))?;
+        let current = cx.update(|_, cx| *cx.global::<TabMotionSettings>())?;
+        let saved: TabMotionSettings = read_json(&path)?;
         anyhow::ensure!(
-            preview.effect == Some(effect) && preview.size == 135 && preview.speed == 75,
-            "tab animation preview did not update"
+            [current, saved]
+                .iter()
+                .all(|item| item.effect == Some(effect)
+                    && item.size == size
+                    && item.speed == speed),
+            "Slider release did not apply and save tab motion"
         );
-        anyhow::ensure!(
-            committed_effect == previous_effect,
-            "preview changed the saved effect"
-        );
-        anyhow::ensure!(
-            !path.exists(),
-            "tab animation preview was saved before Apply"
-        );
-        crate::connections_smoke::click(cx, control).await?;
-        crate::workspace_smoke::painted(cx).await?;
-        let (current, committed_effect) =
-            cx.update(|_, cx| (controls.read(cx).settings(cx), *cx.global::<TabAnimation>()))?;
-        if apply {
-            let saved: TabMotionSettings = read_json(&path)?;
-            anyhow::ensure!(
-                saved.effect == Some(effect)
-                    && committed_effect == effect
-                    && saved.size == 135
-                    && saved.speed == 75
-                    && current.size == 135
-                    && current.speed == 75,
-                "Apply did not save the effect and both slider values"
-            );
-        } else {
-            anyhow::ensure!(
-                !path.exists()
-                    && committed_effect == previous_effect
-                    && current.size == 100
-                    && current.speed == 100,
-                "Cancel did not restore the previous tab animation settings"
-            );
-        }
     }
     cx.update(|window, cx| {
         workspace.update(cx, |view, cx| view.close_tab(view.active, window, cx));
@@ -101,8 +84,6 @@ pub(crate) async fn verify(
         cx.set_reduce_motion(previous_motion);
         window.refresh();
     })?;
-    println!(
-        "GPUI animation settings preview the effect and sliders, Cancel restores them, and Apply saves them together"
-    );
+    println!("GPUI tab effect selection and slider releases saved automatically");
     Ok(())
 }

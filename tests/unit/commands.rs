@@ -223,3 +223,75 @@ fn command_history_prefix_matches_keep_saved_priority_and_skip_duplicates() {
     assert_eq!(commands.matches("", &recent).count(), 4);
     assert!(commands.matches("missing", &recent).next().is_none());
 }
+
+#[test]
+fn completion_reanchors_only_after_the_same_prompt_is_echoed_after_resize() {
+    use super::{Frame, Inline, TermMode, Viewport};
+    use crate::terminal_core::CursorShape;
+
+    let mut frame = Frame::default();
+    let before = Viewport {
+        revision: 0,
+        columns: 10,
+        rows: 2,
+        cursor: Some((0, 3, CursorShape::Block)),
+        cursor_blinking: false,
+        display_offset: 0,
+        history_size: 0,
+        ended: false,
+        mode: TermMode::empty(),
+        background: 0,
+        cursor_color: 0,
+        selection_color: None,
+        selection: None,
+    };
+    let cell = |character| DisplayCell {
+        character,
+        foreground: 0,
+        background: 0,
+        flags: CellFlags::empty(),
+        combining: ['\0'; 4],
+    };
+    frame.viewport = Some(before);
+    frame.cells = vec![cell(' '); before.columns * before.rows];
+    for (cell, character) in frame.cells.iter_mut().zip(">ec".chars()) {
+        cell.character = character;
+    }
+
+    let mut commands = Commands::default();
+    commands.inline = Some(Inline {
+        row: 0,
+        column: 3,
+        start: Some(1),
+        generation: commands.history.generation(),
+        suffix: Some("ho relaysplit".into()),
+        resize_echo: None,
+    });
+
+    let redraw = Viewport {
+        columns: 8,
+        cursor: None,
+        ..before
+    };
+    let mut cells = vec![cell(' '); redraw.columns * redraw.rows];
+    commands.reanchor_inline_on_resize(&frame, redraw, &cells);
+    assert!(commands.inline.as_ref().unwrap().waiting_for_resize_echo());
+
+    frame.viewport = Some(redraw);
+    frame.cells = cells.clone();
+    let repaint = Viewport {
+        cursor: Some((1, 3, CursorShape::Block)),
+        ..redraw
+    };
+    for (cell, character) in cells[redraw.columns..].iter_mut().zip(">ex".chars()) {
+        cell.character = character;
+    }
+    commands.reanchor_inline_on_resize(&frame, repaint, &cells);
+    assert!(commands.inline.as_ref().unwrap().waiting_for_resize_echo());
+
+    cells[redraw.columns + 2].character = 'c';
+    commands.reanchor_inline_on_resize(&frame, repaint, &cells);
+    let inline = commands.inline.unwrap();
+    assert!(!inline.waiting_for_resize_echo());
+    assert_eq!((inline.row, inline.column), (1, 3));
+}

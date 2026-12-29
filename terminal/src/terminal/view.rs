@@ -2,11 +2,13 @@ use crate::ui;
 use crate::ui::RelayStyle as _;
 #[path = "commands.rs"]
 pub(crate) mod commands;
+#[path = "links.rs"]
+mod links;
 use crate::appearance::{TabAnimation, TerminalTheme};
 use crate::profiles::{Profile, Transport};
 use crate::sftp_browser::SftpBrowser;
 use crate::terminal_core::ssh::{AuthChallenge, LinuxHealth, LinuxRates, SshConnection};
-use crate::terminal_core::{CellFlags, DisplayCell, Session, TermMode};
+use crate::terminal_core::{CellFlags, DisplayCell, GridPoint, Session, TermMode};
 use crate::terminal_element::{Frame, TerminalGrid, TerminalOverlay, grid_size};
 use crate::terminal_font::{DEFAULT_FONT_SIZE, TerminalTypography, set_font_size};
 use crate::{
@@ -23,6 +25,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+use links::{BrowserRequest, web_link_at};
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
@@ -58,12 +61,25 @@ enum ScrollRequest {
     Offset(u32),
 }
 
-struct ScrollQueue {
-    requests: async_channel::Sender<ScrollRequest>,
+enum TerminalRequest {
+    Scroll(ScrollRequest, Option<GridPoint>),
+    Select(Option<(GridPoint, Option<GridPoint>)>),
+    Extend(GridPoint),
+    Copy(bool, async_channel::Sender<Option<String>>),
+}
+
+struct SelectionDrag {
+    anchor: GridPoint,
+    pointer: Point<Pixels>,
+    extended: bool,
+}
+
+struct TerminalQueue {
+    requests: async_channel::Sender<TerminalRequest>,
     _task: Task<()>,
 }
 
-impl ScrollQueue {
+impl TerminalQueue {
     fn new(session: &Arc<Session>, cx: &App) -> (Self, async_channel::Receiver<()>) {
         let (requests, pending) = async_channel::unbounded();
         let (completed, scrolled) = async_channel::bounded(1);
@@ -75,8 +91,20 @@ impl ScrollQueue {
                     break;
                 };
                 match request {
-                    ScrollRequest::Lines(lines) => session.scroll(lines),
-                    ScrollRequest::Offset(offset) => session.scroll_to(offset),
+                    TerminalRequest::Scroll(request, end) => {
+                        match request {
+                            ScrollRequest::Lines(lines) => session.scroll(lines),
+                            ScrollRequest::Offset(offset) => session.scroll_to(offset),
+                        }
+                        if let Some(end) = end {
+                            session.extend_selection(end, true);
+                        }
+                    }
+                    TerminalRequest::Select(range) => session.select(range),
+                    TerminalRequest::Extend(end) => session.extend_selection(end, false),
+                    TerminalRequest::Copy(clear, copied) => {
+                        let _ = copied.try_send(session.copy_selection(clear));
+                    }
                 }
                 if output.is_closed() {
                     let _ = completed.try_send(());
@@ -112,8 +140,8 @@ pub struct TerminalView {
     sftp: Option<Entity<SftpBrowser>>,
     sftp_visible: bool,
     sftp_width: Pixels,
-    selection: Option<(usize, usize)>,
-    selection_anchor: Option<usize>,
+    selection_drag: Option<SelectionDrag>,
+    selection_scroll: Option<Task<()>>,
     cursor_visible: bool,
     cursor_timer: Option<Task<()>>,
     search: Entity<InputState>,
@@ -129,8 +157,8 @@ pub struct TerminalView {
     _font_subscription: Subscription,
     applied_theme: TerminalTheme,
     search_task: Option<Task<()>>,
-    scroll_queue: Option<ScrollQueue>,
-    browser_request: Option<(usize, std::time::Instant)>,
+    terminal_queue: Option<TerminalQueue>,
+    browser_request: Option<BrowserRequest>,
     scroll_remainder: f32,
     scrollbar_visible: bool,
     scrollbar_dragging: bool,
@@ -171,9 +199,9 @@ impl TerminalView {
         });
         let font_subscription = cx.observe_global::<TerminalTypography>(|view, cx| {
             view.frame.borrow_mut().typography = TerminalTypography::current(cx);
-            view.selection_anchor = None;
+            view.stop_selection_drag();
             view.scroll_remainder = 0.;
-            view.set_selection(None, cx);
+            view.terminal_request(TerminalRequest::Select(None));
             App::notify(cx, view.grid.entity_id());
             cx.notify();
         });
@@ -182,7 +210,6 @@ impl TerminalView {
         let frame = Rc::new(RefCell::new(Frame::new(TerminalTypography::current(cx))));
         let grid = cx.new(|_| TerminalGrid {
             frame: frame.clone(),
-            selection: None,
             smoke,
         });
         let production = commands::production(&profile.name)
@@ -210,8 +237,8 @@ impl TerminalView {
             sftp: None,
             sftp_visible: false,
             sftp_width: px(350.),
-            selection: None,
-            selection_anchor: None,
+            selection_drag: None,
+            selection_scroll: None,
             cursor_visible: true,
             cursor_timer: None,
             search,
@@ -227,7 +254,7 @@ impl TerminalView {
             _font_subscription: font_subscription,
             applied_theme: TerminalTheme::default(),
             search_task: None,
-            scroll_queue: None,
+            terminal_queue: None,
             browser_request: None,
             scroll_remainder: 0.,
             scrollbar_visible: false,
@@ -389,8 +416,8 @@ impl TerminalView {
                     let updates = session.notifications();
                     let Ok(scrolled) = view.update(cx, |view, cx| {
                         view.ssh_prompt = None;
-                        let (scroll_queue, scrolled) = ScrollQueue::new(&session, cx);
-                        view.scroll_queue = Some(scroll_queue);
+                        let (terminal_queue, scrolled) = TerminalQueue::new(&session, cx);
+                        view.terminal_queue = Some(terminal_queue);
                         view.session = Some(session);
                         view.snapshot_dirty = true;
                         view.status = ssh
@@ -505,7 +532,7 @@ impl TerminalView {
         self.commands = commands::Commands::new(&self.profile, cx);
         self.sftp = None;
         self.sftp_visible = false;
-        self.scroll_queue = None;
+        self.terminal_queue = None;
         self.scroll_remainder = 0.;
         self.session = None;
         self.frame = Rc::new(RefCell::new(Frame::new(TerminalTypography::current(cx))));
@@ -513,13 +540,11 @@ impl TerminalView {
         self.snapshot_task = None;
         self.applied_theme = TerminalTheme::default();
         self.spare_cells = Vec::new();
-        self.selection = None;
         self.grid.update(cx, |grid, cx| {
             grid.frame = self.frame.clone();
-            grid.selection = None;
             cx.notify();
         });
-        self.selection_anchor = None;
+        self.stop_selection_drag();
         self.reset_cursor_blink();
         self.search_task = None;
         self.readout = None;
@@ -564,11 +589,7 @@ impl TerminalView {
             if submitted && self.status.is_none() {
                 let mut frame = self.frame.borrow_mut();
                 frame.command_enter();
-                self.browser_request = frame.viewport.and_then(|v| {
-                    let (row, _, _) = v.cursor?;
-                    (v.display_offset == 0 && !v.mode.contains(TermMode::ALT_SCREEN))
-                        .then(|| (v.history_size + row + 1, std::time::Instant::now()))
-                });
+                self.browser_request = frame.viewport.and_then(BrowserRequest::after_enter);
             }
             self.reset_cursor_blink();
             cx.notify();
@@ -657,32 +678,16 @@ impl TerminalView {
                 match result {
                     Ok(viewport) if Some(viewport.revision) != revision => {
                         let mut frame = view.frame.borrow_mut();
+                        view.commands
+                            .reanchor_inline_on_resize(&frame, viewport, &cells);
                         frame.viewport = Some(viewport);
                         std::mem::swap(&mut frame.cells, &mut cells);
                         view.commands.refresh_inline(&mut frame, cx);
                         frame.resolve_command_time();
-                        if let Some((first, started)) = view.browser_request {
-                            if started.elapsed() > std::time::Duration::from_secs(60)
-                                || viewport.mode.contains(TermMode::ALT_SCREEN)
-                            {
-                                view.browser_request = None;
-                            } else if viewport.display_offset == 0
-                                && let Some((cursor, _, _)) = viewport.cursor
-                                && let Some(rows) = frame.cells.get(
-                                    first.saturating_sub(viewport.history_size) * viewport.columns
-                                        ..cursor * viewport.columns,
-                                )
-                                && let Some(url) = aws_browser_link(rows, viewport.columns)
-                            {
-                                view.browser_request = None;
-                                if let Some(probe) =
-                                    cx.try_global::<crate::workspace_smoke::BrowserProbe>()
-                                {
-                                    probe.0.borrow_mut().push(url);
-                                } else {
-                                    cx.open_url(&url);
-                                }
-                            }
+                        if let Some(url) =
+                            BrowserRequest::poll(&mut view.browser_request, &frame.cells, viewport)
+                        {
+                            open_terminal_url(url, cx);
                         }
                         changed = true;
                         App::notify(cx, view.grid.entity_id());
@@ -717,7 +722,7 @@ impl TerminalView {
             && *modifiers == Modifiers::default()
             && let Some(suffix) = self.commands.suggestion()
             && self.focus.is_focused(window)
-            && self.selection.is_none()
+            && !self.has_selection()
             && self.ssh_prompt.is_none()
         {
             self.send(suffix.to_string(), cx);
@@ -740,9 +745,8 @@ impl TerminalView {
                 || modifiers.control && !modifiers.shift && key.key == "insert";
             let paste_key = modifiers.control && !modifiers.shift && key.key == "v"
                 || modifiers.shift && !modifiers.control && key.key == "insert";
-            if copy_key && self.selected_range().is_some() {
-                self.copy_selection(cx);
-                self.set_selection(None, cx);
+            if copy_key && self.has_selection() {
+                self.copy_selection(true, cx);
                 cx.stop_propagation();
                 return;
             }
@@ -791,53 +795,112 @@ impl TerminalView {
         word_range(&frame.cells, frame.viewport?.columns, index)
     }
 
-    fn selected_range(&self) -> Option<(usize, usize)> {
-        self.selection
-            .map(|(start, end)| (start.min(end), start.max(end)))
+    fn has_selection(&self) -> bool {
+        self.selection_drag
+            .as_ref()
+            .is_some_and(|drag| drag.extended)
+            || self
+                .frame
+                .borrow()
+                .viewport
+                .is_some_and(|view| view.selection.is_some())
     }
 
-    fn set_selection(&mut self, selection: Option<(usize, usize)>, cx: &mut Context<Self>) {
-        if self.selection == selection {
+    fn terminal_request(&self, request: TerminalRequest) {
+        if let Some(queue) = &self.terminal_queue {
+            let _ = queue.requests.try_send(request);
+        }
+    }
+
+    fn move_selection(&mut self, pointer: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(index) = self.cell_at(pointer) else {
+            return;
+        };
+        let Some(view) = self.frame.borrow().viewport else {
+            return;
+        };
+        let point = view.point_at(index);
+        let Some(drag) = self.selection_drag.as_mut() else {
+            return;
+        };
+        drag.pointer = pointer;
+        if drag.extended || drag.anchor != point {
+            drag.extended = true;
+            self.terminal_request(TerminalRequest::Extend(point));
+        }
+        if self.selection_scroll.is_some() || self.selection_scroll_step() == 0 {
             return;
         }
-        self.selection = selection;
-        let range = self.selected_range();
-        self.grid.update(cx, |grid, cx| {
-            ui::update_if_changed(&mut grid.selection, range, || cx.notify());
-        });
+        let executor = cx.background_executor().clone();
+        self.selection_scroll = Some(cx.spawn(async move |view, cx| {
+            loop {
+                executor.timer(Duration::from_millis(45)).await;
+                let Ok(keep_scrolling) = view.update(cx, |view, _| {
+                    let lines = view.selection_scroll_step();
+                    if lines == 0 {
+                        view.selection_scroll = None;
+                        return false;
+                    }
+                    view.queue_scroll(ScrollRequest::Lines(lines));
+                    true
+                }) else {
+                    break;
+                };
+                if !keep_scrolling {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn selection_scroll_step(&self) -> i32 {
+        let frame = self.frame.borrow();
+        let (Some(drag), Some(view), Some(bounds)) =
+            (&self.selection_drag, frame.viewport, frame.bounds)
+        else {
+            return 0;
+        };
+        let row_height = frame.typography.cell.height;
+        let last_row_top = bounds.top() + row_height * view.rows.saturating_sub(1) as f32;
+        if drag.pointer.y < bounds.top() + row_height && view.display_offset < view.history_size {
+            2
+        } else if drag.pointer.y >= last_row_top && view.display_offset > 0 {
+            -2
+        } else {
+            0
+        }
+    }
+
+    fn stop_selection_drag(&mut self) -> Option<SelectionDrag> {
+        self.selection_scroll = None;
+        self.selection_drag.take()
     }
 
     fn copy(&mut self, _: &CopySelection, _: &mut Window, cx: &mut Context<Self>) {
-        self.copy_selection(cx);
+        self.copy_selection(false, cx);
     }
+
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
         self.paste_clipboard(window, cx);
     }
-    fn copy_selection(&mut self, cx: &mut Context<Self>) {
-        let Some((start, end)) = self.selected_range() else {
+
+    fn copy_selection(&mut self, clear: bool, cx: &mut Context<Self>) {
+        if self.terminal_queue.is_none() {
             return;
-        };
-        let frame = self.frame.borrow();
-        let Some(view) = frame.viewport else { return };
-        let Some(cells) = frame.cells.get(start..=end) else {
-            return;
-        };
-        let mut text = String::new();
-        for (offset, cell) in cells.iter().enumerate() {
-            if offset > 0
-                && (start + offset) % view.columns == 0
-                && !frame.cells[start + offset - 1]
-                    .flags
-                    .contains(CellFlags::WRAPLINE)
+        }
+        self.stop_selection_drag();
+        let (reply, copied) = async_channel::bounded(1);
+        self.terminal_request(TerminalRequest::Copy(clear, reply));
+        cx.spawn(async move |view, cx| {
+            if let Ok(Some(text)) = copied.recv().await
+                && !text.is_empty()
             {
-                text.truncate(text.trim_end_matches(' ').len());
-                text.push('\n');
+                let _ = view.update(cx, |_, cx| {
+                    commands::smoke::write_selection_to_clipboard(text, cx)
+                });
             }
-            cell.append_text(&mut text);
-        }
-        if !text.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
-        }
+        })
+        .detach();
     }
 
     fn read_terminal_output(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -929,9 +992,21 @@ impl TerminalView {
         }));
     }
 
+    fn queue_scroll(&mut self, request: ScrollRequest) {
+        let end = self.selection_drag.as_ref().and_then(|drag| {
+            let index = self.cell_at(drag.pointer)?;
+            let view = self.frame.borrow().viewport?;
+            Some(view.viewport_point(index))
+        });
+        if end.is_some()
+            && let Some(drag) = &mut self.selection_drag
+        {
+            drag.extended = true;
+        }
+        self.terminal_request(TerminalRequest::Scroll(request, end));
+    }
+
     fn scroll(&mut self, request: ScrollRequest, cx: &mut Context<Self>) {
-        self.set_selection(None, cx);
-        self.selection_anchor = None;
         self.scrollbar_visible = true;
         let hide = cx.background_executor().timer(Duration::from_millis(1000));
         self.scrollbar_timer = Some(cx.spawn(async move |view, cx| {
@@ -941,9 +1016,7 @@ impl TerminalView {
                 cx.notify();
             });
         }));
-        if let Some(queue) = &self.scroll_queue {
-            let _ = queue.requests.try_send(request);
-        }
+        self.queue_scroll(request);
         cx.notify();
     }
 }
@@ -972,18 +1045,6 @@ impl TerminalView {
             self.focus.focus(window, cx);
         }
         cx.notify();
-    }
-
-    #[cfg(test)]
-    pub(crate) fn open_fixture_sftp(
-        &mut self,
-        connection: SshConnection,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Entity<SftpBrowser> {
-        self.ssh = Some(connection);
-        self.toggle_sftp(window, cx);
-        self.sftp.clone().expect("SFTP browser")
     }
 
     fn scroll_to_pointer(&mut self, pointer: Point<Pixels>, cx: &mut Context<Self>) {
@@ -1418,12 +1479,21 @@ impl Render for TerminalView {
                     view.commands.inline = None;
                     view.focus.focus(window, cx);
                     view.reset_cursor_blink();
+                    view.stop_selection_drag();
+                    let viewport = view.frame.borrow().viewport;
                     if event.click_count >= 2 {
-                        view.selection_anchor = None;
-                        view.set_selection(view.word_at(event.position), cx);
-                    } else {
-                        view.set_selection(None, cx);
-                        view.selection_anchor = view.cell_at(event.position);
+                        let range = viewport.zip(view.word_at(event.position)).map(
+                            |(grid, (start, end))| (grid.point_at(start), Some(grid.point_at(end))),
+                        );
+                        view.terminal_request(TerminalRequest::Select(range));
+                    } else if let Some((grid, index)) = viewport.zip(view.cell_at(event.position)) {
+                        let anchor = grid.point_at(index);
+                        view.selection_drag = Some(SelectionDrag {
+                            anchor,
+                            pointer: event.position,
+                            extended: false,
+                        });
+                        view.terminal_request(TerminalRequest::Select(Some((anchor, None))));
                     }
                     cx.notify();
                 }),
@@ -1434,9 +1504,8 @@ impl Render for TerminalView {
                     view.commands.inline = None;
                     view.focus.focus(window, cx);
                     view.reset_cursor_blink();
-                    if view.selected_range().is_some() {
-                        view.copy_selection(cx);
-                        view.set_selection(None, cx);
+                    if view.has_selection() {
+                        view.copy_selection(true, cx);
                     } else {
                         view.paste_clipboard(window, cx);
                     }
@@ -1444,29 +1513,38 @@ impl Render for TerminalView {
                 }),
             )
             .on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, _, cx| {
-                if event.pressed_button == Some(MouseButton::Left)
-                    && let Some(start) = view.selection_anchor
-                    && let Some(end) = view.cell_at(event.position)
-                    && (start != end || view.selection.is_some())
-                    && view.selection != Some((start, end))
-                {
-                    view.set_selection(Some((start, end)), cx);
+                if event.pressed_button == Some(MouseButton::Left) {
+                    view.move_selection(event.position, cx);
+                } else {
+                    view.stop_selection_drag();
                 }
             }))
+            .on_mouse_exit(cx.listener(|view, event: &MouseExitEvent, _, cx| {
+                if event.pressed_button == Some(MouseButton::Left) {
+                    view.move_selection(event.position, cx);
+                }
+            }))
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|view, _, _, _| {
+                    view.stop_selection_drag();
+                }),
+            )
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|view, event: &MouseUpEvent, _, cx| {
-                    if let Some(index) = view.selection_anchor.take()
-                        && view.selection.is_none()
+                    if let Some(drag) = view.stop_selection_drag()
+                        && !drag.extended
                         && !view.scrollbar_dragging
-                        && view.cell_at(event.position) == Some(index)
+                        && let Some(index) = view.cell_at(event.position)
                     {
                         let frame = view.frame.borrow();
                         if let Some(viewport) = frame.viewport
+                            && viewport.point_at(index) == drag.anchor
                             && !viewport.mode.contains(TermMode::ALT_SCREEN)
                             && let Some(url) = web_link_at(&frame.cells, viewport.columns, index)
                         {
-                            cx.open_url(&url);
+                            open_terminal_url(url, cx);
                         }
                     }
                     view.scrollbar_dragging = false;
@@ -1501,7 +1579,7 @@ impl Render for TerminalView {
                         frame: self.frame.clone(),
                         cursor_visible: self.cursor_visible,
                         suggestion: if self.focus.is_focused(window)
-                            && self.selection.is_none()
+                            && !self.has_selection()
                             && self.ssh_prompt.is_none()
                             && !self.disconnected
                         {
@@ -1795,9 +1873,7 @@ impl Render for TerminalView {
                         .flex_none()
                         .max_w(relative(0.55))
                         .h_full()
-                        .border_l_1()
-                        .border_color(cx.theme().sidebar_border)
-                        .bg(cx.theme().sidebar)
+                        .map(|drawer| crate::workspace_smoke::track_seam(drawer, "SFTP drawer", cx))
                         .child(browser.clone())
                         .child(
                             div()
@@ -1823,12 +1899,16 @@ impl Render for TerminalView {
                                 ))
                                 .absolute()
                                 .left_0()
-                                .top_0()
-                                .bottom_0()
-                                .w(px(4.))
+                                .top(ui::space::SM)
+                                .bottom(ui::space::SM)
+                                .rounded_full()
+                                .w(px(6.))
                                 .occlude()
+                                .map(|handle| {
+                                    crate::workspace_smoke::track_edge(handle, "SFTP", cx)
+                                })
                                 .cursor_col_resize()
-                                .hover(|style| style.bg(cx.theme().secondary_hover))
+                                .hover(|style| style.bg(cx.theme().ring.opacity(0.50)))
                                 .on_drag(
                                     SftpResize {
                                         terminal,
@@ -1891,84 +1971,12 @@ fn terminal_key_text(key: &Keystroke, application_cursor: impl FnOnce() -> bool)
     }
 }
 
-// Only follow the CLI's explicit browser handoff. Banners and ordinary links
-// remain clickable, and a partial network read must never launch a partial URL.
-fn aws_browser_link(cells: &[DisplayCell], columns: usize) -> Option<String> {
-    let mut prompted = false;
-    let mut line = String::new();
-    for row in cells.chunks_exact(columns) {
-        line.extend(row.iter().map(|cell| cell.character));
-        if row[columns - 1].flags.contains(CellFlags::WRAPLINE) {
-            continue;
-        }
-        let text = line.trim();
-        if prompted && !text.is_empty() {
-            let url = text.strip_prefix("https://")?;
-            let (host, path) = url.split_once('/')?;
-            if !host.split('.').all(|label| {
-                !label.is_empty()
-                    && label
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            }) || !text
-                .bytes()
-                .all(|b| b.is_ascii_graphic() && !matches!(b, b'\\' | b'"' | b'<' | b'>'))
-            {
-                return None;
-            }
-            let device = host.ends_with(".portal.amazonaws.com") && path == "#/device";
-            let authorize = host.starts_with("oidc.")
-                && host.ends_with(".amazonaws.com")
-                && path.starts_with("authorize?");
-            return (device || authorize).then(|| text.to_owned());
-        }
-        prompted |=
-            text.ends_with("open the following URL:") || text.ends_with("open the following URL.");
-        line.clear();
-    }
-    None
-}
-
-fn web_link_at(cells: &[DisplayCell], columns: usize, index: usize) -> Option<String> {
-    let separator = |cell: &DisplayCell| {
-        cell.character.is_whitespace()
-            || matches!(cell.character, '<' | '>' | '"' | '\'' | '`' | '\\')
-    };
-    if columns == 0 || separator(cells.get(index)?) {
-        return None;
-    }
-    let mut start = index;
-    while start > 0
-        && !separator(&cells[start - 1])
-        && (!start.is_multiple_of(columns) || cells[start - 1].flags.contains(CellFlags::WRAPLINE))
-    {
-        start -= 1;
-    }
-    let mut end = index + 1;
-    while end < cells.len()
-        && !separator(&cells[end])
-        && (!end.is_multiple_of(columns) || cells[end - 1].flags.contains(CellFlags::WRAPLINE))
-    {
-        end += 1;
-    }
-    let token: String = cells[start..end]
-        .iter()
-        .map(|cell| cell.character)
-        .collect();
-    let url = token
-        .trim_start_matches(['(', '[', '{'])
-        .trim_end_matches(['.', ',', ';', '!', ']', '}']);
-    let url = if url.ends_with(')') && url.matches(')').count() > url.matches('(').count() {
-        &url[..url.len() - 1]
+fn open_terminal_url(url: String, cx: &App) {
+    if let Some(probe) = cx.try_global::<crate::workspace_smoke::BrowserProbe>() {
+        probe.0.borrow_mut().push(url);
     } else {
-        url
-    };
-    let rest = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))?;
-    let host = rest.split(['/', '?', '#']).next()?;
-    (!host.is_empty() && !host.contains('@') && !url.chars().any(char::is_control))
-        .then(|| url.to_owned())
+        cx.open_url(&url);
+    }
 }
 
 fn word_range(cells: &[DisplayCell], columns: usize, index: usize) -> Option<(usize, usize)> {

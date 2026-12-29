@@ -6,7 +6,7 @@ use crate::*;
 #[derive(Clone)]
 struct DraggedTab {
     id: EntityId,
-    title: String,
+    title: SharedString,
     scroll: ScrollHandle,
     last_scroll: Option<Instant>,
 }
@@ -200,29 +200,10 @@ impl Workspace {
             .new_tab_ripple
             .filter(|_| animate_tab)
             .and_then(|started| animation_phase(started, Duration::from_millis(240), frame_time));
-        let bar = cx.theme().title_bar;
         let outline = cx.theme().title_bar_border;
         let surface = cx.theme().background;
         let radius = TAB_RADIUS;
-        // An inverted corner joins each vertical outline to the strip divider.
-        let foot = |left: bool| {
-            div()
-                .absolute()
-                .bottom(px(-1.))
-                .size(radius)
-                .when(left, |corner| corner.left(-radius))
-                .when(!left, |corner| corner.right(-radius))
-                .bg(surface)
-                .child(
-                    div()
-                        .size_full()
-                        .bg(bar)
-                        .border_b_1()
-                        .border_color(outline)
-                        .when(left, |curve| curve.border_r_1().rounded_br(radius))
-                        .when(!left, |curve| curve.border_l_1().rounded_bl(radius)),
-                )
-        };
+        // Keep the strip line continuous right up to both sides of the active tab.
         let strip_width = (window.viewport_size().width - px(330.)).max(px(0.));
         let tab_width = px(180.);
         let overflow = self.tabs.len() > 1 && tab_width * self.tabs.len() as f32 > strip_width;
@@ -242,16 +223,14 @@ impl Workspace {
         let mut hover_index = None;
         for (index, tab) in self.tabs.iter().enumerate() {
             let id = tab.id();
+            let label = SharedString::from(tab.title().to_owned());
             if hover_target == Some(id) {
                 hover_index = Some(index);
             }
             let title_scroll =
                 window.use_keyed_state(("tab-title", id), cx, |_, _| ScrollHandle::new());
             let scroll = title_scroll.read(cx).clone();
-            let title = div()
-                .flex_none()
-                .whitespace_nowrap()
-                .child(tab.title().to_owned());
+            let title = div().flex_none().whitespace_nowrap().child(label.clone());
             let title = if hover_target == Some(id) && animate_tab && scroll.max_offset().x > px(0.)
             {
                 let distance = f32::from(scroll.max_offset().x);
@@ -309,7 +288,7 @@ impl Workspace {
                     connected_tab(active, surface, if disconnected { accent } else { outline })
                         .id(("workspace-tab", id))
                         .role(Role::Tab)
-                        .aria_label(tab.title().to_owned())
+                        .aria_label(label.clone())
                         .aria_selected(active)
                         .when(disconnected, |tab| tab.aria_description("Disconnected"))
                         .group("workspace-tab")
@@ -348,7 +327,6 @@ impl Workspace {
                         } else {
                             cx.theme().tab_foreground
                         })
-                        .when(active, |tab| tab.child(foot(true)).child(foot(false)))
                         .map(|tab| {
                             if !active {
                                 return tab;
@@ -390,7 +368,7 @@ impl Workspace {
                         .on_drag(
                             DraggedTab {
                                 id,
-                                title: tab.title().to_owned(),
+                                title: label,
                                 scroll: self.tab_scroll.clone(),
                                 last_scroll: None,
                             },
@@ -577,15 +555,11 @@ impl Workspace {
                                     )
                                     .on_click(cx.listener(
                                         |workspace, _, window, cx| {
-                                            let index = if window.modifiers().shift {
-                                                0
+                                            if window.modifiers().shift {
+                                                workspace.select_tab(0, window, cx);
                                             } else {
-                                                workspace
-                                                    .active
-                                                    .checked_sub(1)
-                                                    .unwrap_or(workspace.tabs.len() - 1)
-                                            };
-                                            workspace.select_tab(index, window, cx);
+                                                workspace.cycle_tab(false, window, cx);
+                                            }
                                         },
                                     )),
                                 )
@@ -597,12 +571,15 @@ impl Workspace {
                                     )
                                     .on_click(cx.listener(
                                         |workspace, _, window, cx| {
-                                            let index = if window.modifiers().shift {
-                                                workspace.tabs.len() - 1
+                                            if window.modifiers().shift {
+                                                workspace.select_tab(
+                                                    workspace.tabs.len().saturating_sub(1),
+                                                    window,
+                                                    cx,
+                                                );
                                             } else {
-                                                (workspace.active + 1) % workspace.tabs.len()
-                                            };
-                                            workspace.select_tab(index, window, cx);
+                                                workspace.cycle_tab(true, window, cx);
+                                            }
                                         },
                                     )),
                                 )

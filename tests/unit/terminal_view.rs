@@ -144,7 +144,7 @@ fn aws_browser_handoff_requires_a_complete_prompted_link() {
         }
         link.resize_with(link.len().next_multiple_of(80), || cells(" ")[0]);
         grid.extend(link);
-        super::aws_browser_link(&grid, 80)
+        super::links::aws_browser_link(&grid, 80)
     };
     let cue = "If the browser does not open, open the following URL.";
     let device = "https://example.us-east-1.portal.amazonaws.com/#/device";

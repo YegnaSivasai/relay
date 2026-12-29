@@ -37,7 +37,7 @@ impl Workspace {
     fn ec2_key_form(&self, editor: &LoginEditor, cx: &mut Context<Self>) -> impl IntoElement {
         let username = editor.fields[2].clone();
         let selected = username.read(cx).value().to_string();
-        let mut form = div()
+        let mut form = ui::settings_card(cx)
             .flex()
             .flex_col()
             .gap(ui::space::XS)
@@ -405,10 +405,7 @@ impl Workspace {
         mut drawer: Stateful<Div>,
         cx: &mut Context<Self>,
     ) -> (Stateful<Div>, Div) {
-        drawer = drawer
-            .child(ui::preference_heading("Profile", cx))
-            .child(self.login_folder_picker(editor, cx))
-            .child(ui::preference_heading("Server", cx));
+        drawer = drawer.child(self.login_folder_picker(editor, cx));
         if editor.ec2 {
             drawer = drawer.child(self.ec2_key_form(editor, cx));
         } else {
@@ -450,7 +447,7 @@ ui::preference_control(ui::input(&editor.password).aria_label("SSH password")),
                     "Use the SSH port on the intermediate server.",
                 ];
                 drawer = drawer
-.child(ui::preference_heading("Jump host (optional)",cx))
+
 .child(self.saved_jump_picker(editor, cx))
 .children(JUMP_FIELDS.iter().zip(&editor.jump_fields).zip(jump_hints).map(|((label, input),description)| {
 ui::preference_field(cx,label,description,input)
@@ -461,7 +458,7 @@ cx,
 "Save the jump host password in Windows Credential Manager.",
 ui::preference_control(ui::input(&editor.jump_password).aria_label("Jump host password")),
 ))
-.child(ui::preference_heading("Security and proxy",cx))
+
 .child(ui::helper(cx).child("Leave host verification blank to trust the first host key. To verify it in advance, enter a fingerprint or known_hosts file below."));
                 for (index, label) in LOGIN_FIELDS.iter().enumerate().skip(4) {
                     if index != 5 || editor.has_existing_private_key() {

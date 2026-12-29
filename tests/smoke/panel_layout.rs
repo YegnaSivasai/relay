@@ -1,4 +1,3 @@
-use super::{Broadcast, Row};
 use crate::*;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -35,45 +34,126 @@ pub(crate) enum Part {
 }
 
 #[derive(Default)]
-struct PlainRows {
+struct PanelLayout {
+    panels: RefCell<HashMap<&'static str, bool>>,
+    result_tabs: RefCell<HashMap<usize, bool>>,
+    options: std::cell::Cell<(usize, bool)>,
     checks: RefCell<HashMap<Part, bool>>,
     status_left: RefCell<HashMap<Part, Pixels>>,
     child_bounds: RefCell<HashMap<Part, Vec<Bounds<Pixels>>>>,
 }
-impl Global for PlainRows {}
+impl Global for PanelLayout {}
 
 pub(crate) fn begin(cx: &mut App) {
-    cx.set_global(PlainRows::default());
+    cx.set_global(PanelLayout::default());
 }
 
-pub(crate) fn seed_broadcast(panel: &mut Broadcast) {
-    panel.rows = [
-        ("Fixture A", "Exit 0", "sample output"),
-        ("Fixture B", "Exit 1", "sample error"),
-    ]
-    .map(|(label, status, text)| Row {
-        label: label.into(),
-        result: Some((status.into(), text.into())),
-    })
-    .into();
+// Compare against theme tokens independently of the production card builders.
+pub(crate) fn matches_surface(element: &mut Div, color: Hsla, framed: bool, cx: &App) -> bool {
+    let mut expected = div()
+        .rounded(crate::ui::tokens::PANEL_RADIUS)
+        .bg(color)
+        .when(framed, |panel| {
+            panel
+                .border_1()
+                .border_color(cx.theme().border.opacity(0.65))
+        });
+    let actual = element.style();
+    let reference = expected.style();
+    actual.background == reference.background
+        && actual.corner_radii == reference.corner_radii
+        && actual.border_widths == reference.border_widths
+        && actual.border_color == reference.border_color
 }
 
-// Inspect the actual row styles, then require a layout pass with visible children.
-// Selection, status colors and resizable splitters are separate child elements.
+pub(crate) fn track_sidebar(mut card: Div, name: &'static str, cx: &App) -> Div {
+    if let Some(probe) = cx.try_global::<PanelLayout>() {
+        let valid = matches_surface(&mut card, cx.theme().ring.opacity(0.10), true, cx);
+        probe.panels.borrow_mut().insert(name, valid);
+    }
+    card
+}
+
+pub(crate) fn track_panel(mut panel: Div, name: &'static str, color: Hsla, cx: &App) -> Div {
+    if let Some(probe) = cx.try_global::<PanelLayout>() {
+        let mut expected = div().bg(color);
+        let style = panel.style();
+        let valid = style.background == expected.style().background
+            && style.border_widths.top.is_none()
+            && style.border_widths.bottom.is_none();
+        probe.panels.borrow_mut().insert(name, valid);
+    }
+    panel
+}
+
+pub(crate) fn require_panel(cx: &App, name: &'static str) -> anyhow::Result<()> {
+    let panels = cx.global::<PanelLayout>().panels.borrow();
+    anyhow::ensure!(
+        panels.get(name) == Some(&true),
+        "Missing {name}, incorrect panel color, corners or border: {panels:?}"
+    );
+    Ok(())
+}
+
+pub(crate) fn track_result_tab(mut tab: Div, index: usize, active: bool, cx: &App) -> Div {
+    if let Some(probe) = cx.try_global::<PanelLayout>() {
+        let mut expected = div()
+            .rounded(crate::ui::tokens::CONTROL_RADIUS)
+            .when(active, |el| el.bg(cx.theme().ring.opacity(0.18)));
+        let style = tab.style();
+        let valid = style.border_widths.top.is_none()
+            && style.border_widths.bottom.is_none()
+            && style.corner_radii == expected.style().corner_radii
+            && style.background == expected.style().background;
+        probe.result_tabs.borrow_mut().insert(index, valid);
+    }
+    tab
+}
+
+pub(crate) fn track_option(mut row: Div, cx: &App) -> Div {
+    if let Some(probe) = cx.try_global::<PanelLayout>() {
+        let valid = matches_surface(&mut row, cx.theme().secondary.opacity(0.45), true, cx);
+        let (seen, failed) = probe.options.get();
+        probe.options.set((seen + 1, failed || !valid));
+    }
+    row
+}
+
+pub(crate) fn check_cards(cx: &App, require_options: bool) -> anyhow::Result<()> {
+    let probe = cx.global::<PanelLayout>();
+    let (seen, failed) = probe.options.get();
+    anyhow::ensure!(
+        (!require_options || seen > 0) && !failed,
+        "Missing or incorrectly styled option cards ({seen} recorded, failed={failed})"
+    );
+    Ok(())
+}
+
 pub(crate) fn track(mut element: Div, part: Part, cx: &App) -> Div {
-    if !cx.has_global::<PlainRows>() {
+    if !cx.has_global::<PanelLayout>() {
         return element;
     }
-    let style = element.style();
-    let plain = style.background.is_none()
-        && style.border_widths.top.is_none()
-        && style.border_widths.bottom.is_none()
-        && style.border_widths.left.is_none()
-        && style.border_widths.right.is_none()
-        && style.corner_radii.top_left.is_none()
-        && style.corner_radii.top_right.is_none()
-        && style.corner_radii.bottom_left.is_none()
-        && style.corner_radii.bottom_right.is_none();
+    let fill = cx.theme().secondary.opacity(0.45);
+    let surface = match part {
+        Part::SettingsStack("Saved connections list") => {
+            matches_surface(&mut element, cx.theme().ring.opacity(0.10), true, cx)
+        }
+        Part::Toolbar | Part::ContextCard(_) | Part::CheckSummary | Part::ForwardRow(_) => {
+            matches_surface(&mut element, fill, false, cx)
+        }
+        Part::KubernetesForwardRow
+        | Part::ForwardList
+        | Part::CommandPreview
+        | Part::CommandEntry
+        | Part::ToolResult
+        | Part::BroadcastOutput(_) => matches_surface(&mut element, fill, true, cx),
+        _ => {
+            let style = element.style();
+            style.background.is_none()
+                && style.border_widths == div().style().border_widths
+                && style.corner_radii == div().style().corner_radii
+        }
+    };
     element.on_children_prepainted(move |bounds, _, cx| {
         let visible = |rect: &Bounds<Pixels>| rect.size.width > px(0.) && rect.size.height > px(0.);
         let layout = match part {
@@ -81,7 +161,7 @@ pub(crate) fn track(mut element: Div, part: Part, cx: &App) -> Div {
                 if visible(first) && visible(second) && first.right() < second.left()),
             Part::SettingsPage(_) => matches!(bounds.as_slice(), [title, panel]
                 if visible(title) && visible(panel)
-                    && (panel.top() - title.bottom() - crate::ui::density(cx).section_gap()).abs() <= px(1.)
+                    && (panel.top() - title.bottom() - crate::ui::space::SM).abs() <= px(1.)
                     && (title.left() - panel.left()).abs() <= px(1.)),
             Part::SettingsStack(_) => {
                 bounds.len() >= 2
@@ -92,7 +172,8 @@ pub(crate) fn track(mut element: Div, part: Part, cx: &App) -> Div {
             }
             Part::CommandList => matches!(bounds.as_slice(), [first, second, ..]
                 if visible(first) && visible(second) && first.bottom() <= second.top() + px(1.)),
-            Part::SettingsOption(_) | Part::CommandPreview | Part::ToolResult => {
+            Part::CommandPreview => matches!(bounds.as_slice(), [header, code] if visible(header) && visible(code) && header.bottom() <= code.top()),
+            Part::SettingsOption(_) | Part::ToolResult => {
                 matches!(bounds.as_slice(), [content] if visible(content))
             }
             Part::ConnectionFolder | Part::CommandEntry => {
@@ -105,7 +186,9 @@ pub(crate) fn track(mut element: Div, part: Part, cx: &App) -> Div {
                 if visible(label) && visible(status) && label.right() < status.left()
                     && (label.center().y - status.center().y).abs() <= px(1.))
             }
-            Part::TunnelForm | Part::ForwardList => {
+            Part::TunnelForm => matches!(bounds.as_slice(), [session, endpoints]
+                if visible(session) && visible(endpoints) && session.bottom() < endpoints.top()),
+            Part::ForwardList => {
                 matches!(bounds.as_slice(), [first, second, third, ..]
                 if visible(first) && visible(second) && visible(third)
                     && first.bottom() < second.top() && second.bottom() < third.top())
@@ -144,7 +227,7 @@ pub(crate) fn track(mut element: Div, part: Part, cx: &App) -> Div {
                 bounds.len() >= 3 && bounds.iter().take(3).all(visible)
             }
         };
-        let probe = cx.global::<PlainRows>();
+        let probe = cx.global::<PanelLayout>();
         if let (Part::ForwardHeading | Part::ForwardRow(_), Some(status)) = (part, bounds.get(1)) {
             probe.status_left.borrow_mut().insert(part, status.left());
         }
@@ -163,12 +246,12 @@ pub(crate) fn track(mut element: Div, part: Part, cx: &App) -> Div {
         ) {
             probe.child_bounds.borrow_mut().insert(part, bounds);
         }
-        probe.checks.borrow_mut().insert(part, plain && layout);
+        probe.checks.borrow_mut().insert(part, surface && layout);
     })
 }
 
 pub(crate) fn forward_controls(cx: &App) -> anyhow::Result<[Bounds<Pixels>; 10]> {
-    let geometry = cx.global::<PlainRows>().child_bounds.borrow();
+    let geometry = cx.global::<PanelLayout>().child_bounds.borrow();
     let fields = |part| {
         require(cx, part)?;
         geometry
@@ -204,7 +287,7 @@ pub(crate) fn forward_controls(cx: &App) -> anyhow::Result<[Bounds<Pixels>; 10]>
 
 pub(crate) fn kubernetes_view_controls(cx: &App) -> anyhow::Result<[Point<Pixels>; 2]> {
     require(cx, Part::Toolbar)?;
-    let geometry = cx.global::<PlainRows>().child_bounds.borrow();
+    let geometry = cx.global::<PanelLayout>().child_bounds.borrow();
     let Some([_, resources, logs, ..]) = geometry.get(&Part::Toolbar).map(Vec::as_slice) else {
         anyhow::bail!("Missing Resources or Live logs button in Kubernetes toolbar");
     };
@@ -212,8 +295,18 @@ pub(crate) fn kubernetes_view_controls(cx: &App) -> anyhow::Result<[Point<Pixels
 }
 
 pub(crate) fn kubernetes_panels(cx: &App) -> [bool; 2] {
-    let checks = cx.global::<PlainRows>().checks.borrow();
+    let checks = cx.global::<PanelLayout>().checks.borrow();
     [Part::ResourcePanel, Part::LiveLogsPanel].map(|part| checks.get(&part) == Some(&true))
+}
+
+pub(crate) fn option_height(cx: &App, label: &'static str) -> anyhow::Result<Pixels> {
+    cx.global::<PanelLayout>()
+        .child_bounds
+        .borrow()
+        .get(&Part::SettingsOption(label))
+        .and_then(|children| children.first())
+        .map(|bounds| bounds.size.height)
+        .ok_or_else(|| anyhow::anyhow!("Missing Settings option {label}"))
 }
 
 pub(crate) fn check_settings_alignment(
@@ -221,7 +314,7 @@ pub(crate) fn check_settings_alignment(
     page: &'static str,
     content: Bounds<Pixels>,
 ) -> anyhow::Result<Bounds<Pixels>> {
-    let geometry = cx.global::<PlainRows>().child_bounds.borrow();
+    let geometry = cx.global::<PanelLayout>().child_bounds.borrow();
     let panel = geometry
         .get(&Part::SettingsPage(page))
         .and_then(|children| children.get(1))
@@ -242,11 +335,17 @@ pub(crate) fn check_settings_alignment(
         if !matches!(part, Part::SettingsStack(_) | Part::SettingsOption(_)) {
             continue;
         }
+        // The Connections list is a bordered card inside the settings panel.
+        let inset = if matches!(part, Part::SettingsStack("Saved connections list")) {
+            crate::ui::space::SM + px(1.)
+        } else {
+            px(0.)
+        };
         for (index, row) in children.iter().enumerate() {
             // Settings scrolls vertically; horizontal drift and clipping are regressions.
             anyhow::ensure!(
-                (row.left() - panel.left()).abs() <= px(1.)
-                    && row.right() <= panel.right() + px(1.),
+                (row.left() - panel.left() - inset).abs() <= px(1.)
+                    && row.right() <= panel.right() - inset + px(1.),
                 "{page}: {part:?} row {index} is misaligned or too wide: {row:?}, panel {panel:?}"
             );
         }
@@ -255,10 +354,10 @@ pub(crate) fn check_settings_alignment(
 }
 
 pub(crate) fn require(cx: &App, part: Part) -> anyhow::Result<()> {
-    let rows = cx.global::<PlainRows>().checks.borrow();
+    let rows = cx.global::<PanelLayout>().checks.borrow();
     anyhow::ensure!(
         rows.get(&part) == Some(&true),
-        "Plain row check failed for {part:?}: expected visible, aligned content without a panel border, fill or rounded corners. Recorded: {rows:?}"
+        "Panel style or layout mismatch for {part:?}. Recorded: {rows:?}"
     );
     Ok(())
 }
@@ -277,7 +376,7 @@ pub(crate) async fn verify_responsive(
         })?;
         crate::workspace_smoke::resize_and_paint(cx, size(px(width), original.height)).await?;
         cx.update(|window, cx| {
-            let probe = cx.global::<PlainRows>();
+            let probe = cx.global::<PanelLayout>();
             let geometry = probe.child_bounds.borrow();
             let viewport = window.viewport_size().width;
             let metric = if let Some(kube) = forwarding {
@@ -327,6 +426,7 @@ pub(crate) async fn verify_responsive(
 }
 
 pub(crate) fn check_forwards(cx: &App, kube: bool) -> anyhow::Result<()> {
+    check_cards(cx, !kube)?;
     if kube {
         require(cx, Part::KubernetesForwardRow)?;
     } else {
@@ -334,7 +434,7 @@ pub(crate) fn check_forwards(cx: &App, kube: bool) -> anyhow::Result<()> {
     }
     require(cx, Part::ForwardList)?;
     require(cx, Part::ForwardHeading)?;
-    let positions = cx.global::<PlainRows>().status_left.borrow();
+    let positions = cx.global::<PanelLayout>().status_left.borrow();
     let heading = positions[&Part::ForwardHeading];
     for index in 0..2 {
         require(cx, Part::ForwardRow(index))?;
@@ -344,21 +444,39 @@ pub(crate) fn check_forwards(cx: &App, kube: bool) -> anyhow::Result<()> {
             "Forward row {index} did not align with the Status heading: {positions:?}"
         );
     }
-    println!("GPUI {} plain rows passed", crate::forwarding::title(kube));
+    println!(
+        "GPUI {} panel layout passed",
+        crate::forwarding::title(kube)
+    );
     Ok(())
 }
 
 pub(crate) fn check_broadcast(cx: &App) -> anyhow::Result<()> {
+    check_cards(cx, true)?;
     require(cx, Part::BroadcastColumns)?;
     for index in 0..2 {
         require(cx, Part::BroadcastHeader(index))?;
         require(cx, Part::BroadcastOutput(index))?;
     }
-    println!("GPUI SSH broadcast plain rows passed");
+    println!("GPUI SSH broadcast panel layout passed");
+    Ok(())
+}
+
+pub(crate) fn check_result_tabs(cx: &App, count: usize) -> anyhow::Result<()> {
+    let tabs = cx.global::<PanelLayout>().result_tabs.borrow();
+    for index in 0..count {
+        anyhow::ensure!(
+            tabs.get(&index) == Some(&true),
+            "Missing result tab {index} or unexpected divider, corner radius or color: {tabs:?}"
+        );
+    }
     Ok(())
 }
 
 pub(crate) fn check_dashboard(cx: &App) -> anyhow::Result<()> {
+    check_cards(cx, false)?;
+    require_panel(cx, "Cluster sidebar")?;
+
     for part in [
         Part::Toolbar,
         Part::PodRow,
@@ -371,6 +489,6 @@ pub(crate) fn check_dashboard(cx: &App) -> anyhow::Result<()> {
         require(cx, Part::ContextHeader(index))?;
         require(cx, Part::ContextCard(index))?;
     }
-    println!("GPUI Kubernetes dashboard plain rows passed");
+    println!("GPUI Kubernetes dashboard panel layout passed");
     Ok(())
 }

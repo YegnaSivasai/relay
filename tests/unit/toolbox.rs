@@ -137,3 +137,62 @@ fn toolbox_request_config_escapes_each_value_once_and_preserves_header_order() {
         ]
     );
 }
+
+#[test]
+#[ignore = "requires Windows ICMP access for ping and tracert"]
+fn toolbox_windows_diagnostics_return_loopback_output() -> anyhow::Result<()> {
+    for trace in [false, true] {
+        let output = super::network::diagnostic("127.0.0.1", trace)?;
+        assert!(output.contains("127.0.0.1"), "{output}");
+    }
+    Ok(())
+}
+
+#[test]
+fn toolbox_http_request_returns_loopback_response() -> anyhow::Result<()> {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+        time::{Duration, Instant},
+    };
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    listener.set_nonblocking(true)?;
+    let url = format!("http://{}/relay-fixture", listener.local_addr()?);
+    let server = std::thread::spawn(move || -> anyhow::Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut socket = loop {
+            match listener.accept() {
+                Ok((socket, _)) => break socket,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => return Err(error.into()),
+            }
+        };
+        socket.set_nonblocking(false)?;
+        socket.set_read_timeout(Some(Duration::from_secs(3)))?;
+        let mut request = BufReader::new(&mut socket);
+        let mut line = String::new();
+        request.read_line(&mut line)?;
+        assert_eq!(line.trim_end(), "GET /relay-fixture HTTP/1.1");
+        loop {
+            line.clear();
+            if request.read_line(&mut line)? == 0 || line == "\r\n" {
+                break;
+            }
+        }
+        socket.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\nConnection: close\r\n\r\nrelay fixture",
+        )?;
+        Ok(())
+    });
+    let response = super::network::Request::new("GET", &url, "", "", false)?.send();
+    server.join().expect("HTTP fixture panicked")?;
+    let response = response?;
+    assert!(response.starts_with("HTTP/1.1 200 OK"));
+    assert!(response.ends_with("relay fixture"));
+    Ok(())
+}

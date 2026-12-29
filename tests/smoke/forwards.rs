@@ -20,14 +20,14 @@ struct Probe {
 impl Global for Probe {}
 
 /// Exercise the normal form and list layout without opening listeners or running kubectl.
-pub(crate) async fn check_plain_rows(
+pub(crate) async fn check_forward_layout(
     workspace: &Entity<Workspace>,
     kube: bool,
     cx: &mut AsyncWindowContext,
 ) -> anyhow::Result<()> {
     let (stop, _receiver) = mpsc::channel();
     let saved = cx.update(|_, cx| {
-        plain_rows::begin(cx);
+        panel_layout::begin(cx);
         workspace.update(cx, |view, cx| {
             let manager = view
                 .forward_manager_mut(kube)
@@ -55,7 +55,7 @@ pub(crate) async fn check_plain_rows(
         })
     })?;
     let result = async {
-        plain_rows::verify_responsive(cx, Some(kube)).await?;
+        panel_layout::verify_responsive(cx, Some(kube)).await?;
         if kube {
             picker::picker_smoke::verify(workspace, cx).await?;
         }
@@ -98,13 +98,13 @@ struct Fixture {
     kubectl: PathBuf,
 }
 
+pub(crate) const FIXTURE_ENV: &str = "RELAY_FORWARD_SMOKE_FIXTURE";
+
 pub(crate) async fn verify(
+    path: &std::path::Path,
     workspace: &Entity<Workspace>,
     cx: &mut AsyncWindowContext,
-) -> anyhow::Result<()> {
-    let Some(path) = std::env::var_os("RELAY_FORWARD_SMOKE_FIXTURE") else {
-        return Ok(());
-    };
+) -> anyhow::Result<PathBuf> {
     let fixture: Fixture = serde_json::from_slice(&std::fs::read(path)?)?;
     let initial = cx.update(|window, cx| {
         workspace.update(cx, |view, cx| {
@@ -196,7 +196,7 @@ pub(crate) async fn verify(
             view.select_tab(initial, window, cx);
         })
     })?;
-    Ok(())
+    Ok(fixture.kubectl)
 }
 
 async fn check_forward(

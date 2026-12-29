@@ -9,7 +9,9 @@ use gpui_kit::{
         input::{Input, InputState},
         switch::Switch,
     },
-    div, px,
+    div,
+    prelude::FluentBuilder,
+    px,
 };
 
 // Native sizing keeps input padding, placeholder baselines and button geometry
@@ -54,8 +56,19 @@ pub(crate) fn helper(cx: &App) -> Div {
 }
 
 pub(crate) fn toolbar(cx: &App) -> Div {
-    div()
-        .flex()
+    toolbar_layout(div(), cx)
+}
+
+pub(crate) fn settings_toolbar(cx: &App) -> Div {
+    toolbar_layout(settings_surface(cx), cx)
+}
+
+pub(crate) fn card_toolbar(cx: &App) -> Div {
+    toolbar_layout(settings_card(cx), cx)
+}
+
+fn toolbar_layout(row: Div, cx: &App) -> Div {
+    row.flex()
         .items_center()
         .flex_wrap()
         .gap(density(cx).control_gap())
@@ -110,17 +123,6 @@ pub(crate) fn preference_stack() -> Div {
     div().flex().flex_col().gap(space::XS)
 }
 
-pub(crate) fn preference_heading(title: &'static str, cx: &App) -> Div {
-    div()
-        .caption_text()
-        .font_family(tokens::CODE_FONT)
-        .text_color(cx.theme().muted_foreground)
-        .pb(space::SM)
-        .border_b_1()
-        .border_color(cx.theme().border)
-        .child(title)
-}
-
 pub(crate) fn preference_control(control: impl IntoElement) -> Div {
     div().w(px(320.)).max_w_full().min_w_0().child(control)
 }
@@ -151,20 +153,37 @@ pub(crate) fn workspace_controls(cx: &App) -> Div {
         .justify_end()
 }
 
+/// Flush panels keep their own control and table insets.
+pub(crate) fn settings_surface(cx: &App) -> Div {
+    div()
+        .min_w_0()
+        .rounded(tokens::PANEL_RADIUS)
+        .bg(cx.theme().secondary.opacity(0.45))
+}
+
+pub(crate) fn sidebar_card(cx: &App) -> Div {
+    settings_card(cx).bg(cx.theme().ring.opacity(0.10))
+}
+
+pub(crate) fn settings_card(cx: &App) -> Div {
+    settings_surface(cx)
+        .border_1()
+        .border_color(cx.theme().border.opacity(0.65))
+        .px(space::MD)
+        .py(density(cx).panel())
+}
+
 pub(crate) fn setting_row(
     cx: &App,
     label: impl IntoElement,
     description: &'static str,
     control: impl IntoElement,
 ) -> Div {
-    div()
+    crate::panel_layout::track_option(settings_card(cx), cx)
         .flex()
         .items_center()
         .flex_wrap()
         .gap(space::SM)
-        .py(density(cx).panel())
-        .border_b_1()
-        .border_color(cx.theme().border)
         .child(
             div()
                 .flex_1()
@@ -174,12 +193,14 @@ pub(crate) fn setting_row(
                 .flex_col()
                 .gap(space::XS)
                 .child(div().body_text(cx).child(label))
-                .child(
-                    div()
-                        .caption_text()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(description),
-                ),
+                .when(!description.is_empty(), |labels| {
+                    labels.child(
+                        div()
+                            .caption_text()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(description),
+                    )
+                }),
         )
         .child(
             div()
