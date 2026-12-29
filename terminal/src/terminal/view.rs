@@ -65,6 +65,7 @@ enum TerminalRequest {
     Scroll(ScrollRequest, Option<GridPoint>),
     Select(Option<(GridPoint, Option<GridPoint>)>),
     Extend(GridPoint),
+    Output(usize, Option<usize>, async_channel::Sender<Option<String>>),
     Copy(bool, async_channel::Sender<Option<String>>),
 }
 
@@ -102,6 +103,9 @@ impl TerminalQueue {
                     }
                     TerminalRequest::Select(range) => session.select(range),
                     TerminalRequest::Extend(end) => session.extend_selection(end, false),
+                    TerminalRequest::Output(line, next, copied) => {
+                        let _ = copied.try_send(session.command_result(line, next));
+                    }
                     TerminalRequest::Copy(clear, copied) => {
                         let _ = copied.try_send(session.copy_selection(clear));
                     }
@@ -891,6 +895,14 @@ impl TerminalView {
         self.stop_selection_drag();
         let (reply, copied) = async_channel::bounded(1);
         self.terminal_request(TerminalRequest::Copy(clear, reply));
+        self.receive_copy(copied, cx);
+    }
+
+    fn receive_copy(
+        &self,
+        copied: async_channel::Receiver<Option<String>>,
+        cx: &mut Context<Self>,
+    ) {
         cx.spawn(async move |view, cx| {
             if let Ok(Some(text)) = copied.recv().await
                 && !text.is_empty()
@@ -1480,6 +1492,14 @@ impl Render for TerminalView {
                     view.focus.focus(window, cx);
                     view.reset_cursor_blink();
                     view.stop_selection_drag();
+                    let output = view.frame.borrow().output_at(event.position);
+                    if let Some((line, next)) = output {
+                        cx.stop_propagation();
+                        let (reply, copied) = async_channel::bounded(1);
+                        view.terminal_request(TerminalRequest::Output(line, next, reply));
+                        view.receive_copy(copied, cx);
+                        return;
+                    }
                     let viewport = view.frame.borrow().viewport;
                     if event.click_count >= 2 {
                         let range = viewport.zip(view.word_at(event.position)).map(

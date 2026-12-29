@@ -5,7 +5,7 @@ use gpui_kit::{
 };
 use std::f32::consts::TAU;
 
-pub(super) fn tab_flames(phase: f32, scale: f32) -> impl IntoElement {
+pub(super) fn tab_flames(phase: f32, scale: f32, top: bool) -> impl IntoElement {
     canvas(
         |_, _, _| (),
         move |bounds, (), window, cx| {
@@ -14,7 +14,12 @@ pub(super) fn tab_flames(phase: f32, scale: f32) -> impl IntoElement {
             }
             let width = f32::from(bounds.size.width);
             let steps = (width / 2.).ceil() as usize;
-            let base = super::tab_effect_y(&bounds, px(1.));
+            let base = if top {
+                bounds.top() + px(1.)
+            } else {
+                super::tab_effect_y(&bounds, px(1.))
+            };
+            let direction = if top { 1. } else { -1. };
             let time = phase * TAU;
             let max_height = f32::from(bounds.size.height) * 0.42 * scale;
             for (layer, shift, color) in [
@@ -59,7 +64,7 @@ pub(super) fn tab_flames(phase: f32, scale: f32) -> impl IntoElement {
                         .powi(3);
                     let flicker = 0.74 + 0.26 * (time * 3. + x * 0.21).sin();
                     let height = max_height * layer * (0.18 + 0.82 * tongues * flicker);
-                    flame.line_to(point(bounds.left() + px(x), base - px(height)));
+                    flame.line_to(point(bounds.left() + px(x), base + px(direction * height)));
                 }
                 flame.line_to(point(bounds.right(), base));
                 flame.close();
@@ -72,7 +77,7 @@ pub(super) fn tab_flames(phase: f32, scale: f32) -> impl IntoElement {
     .size_full()
 }
 
-pub(super) fn tab_lightning(phase: f32, scale: f32) -> impl IntoElement {
+pub(super) fn tab_lightning(phase: f32, scale: f32, top: bool) -> impl IntoElement {
     canvas(
         |_, _, _| (),
         move |bounds, (), window, cx| {
@@ -92,17 +97,19 @@ pub(super) fn tab_lightning(phase: f32, scale: f32) -> impl IntoElement {
             let height = (f32::from(bounds.size.height).min(30.) * scale)
                 .min(((f32::from(band) - 2. * scale - 1.) / 0.67).max(0.));
             let clip = Bounds::new(
-                point(bounds.left(), bounds.bottom() - band),
+                point(bounds.left(), super::effect_rect_y(&bounds, band, top)),
                 size(bounds.size.width, band),
             );
             let segments = (width / 8.).ceil().max(2.) as usize;
             let strike = if phase < 0.23 { 0. } else { 2. };
+            let direction = if top { 1. } else { -1. };
+            let edge = if top { bounds.top() } else { bounds.bottom() };
             let bolt = |index: usize| -> Point<_> {
                 let progress = index as f32 / segments as f32;
                 let jitter = (index as f32 * 12.9898 + strike).sin();
                 point(
                     bounds.left() + px(2. + (width - 4.).max(0.) * progress),
-                    super::tab_effect_y(&bounds, px(height * (0.22 + 0.12 * jitter))),
+                    edge + px(direction * height * (0.22 + 0.12 * jitter)),
                 )
             };
             window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
@@ -133,8 +140,8 @@ pub(super) fn tab_lightning(phase: f32, scale: f32) -> impl IntoElement {
                     }
                     let fork = bolt(segments / 2);
                     path.move_to(fork);
-                    path.line_to(fork + point(px(width * 0.1), px(-height * 0.10)));
-                    path.line_to(fork + point(px(width * 0.17), px(-height * 0.33)));
+                    path.line_to(fork + point(px(width * 0.1), px(direction * height * 0.10)));
+                    path.line_to(fork + point(px(width * 0.17), px(direction * height * 0.33)));
                     if let Ok(path) = path.build() {
                         window.paint_path(path, color);
                     }

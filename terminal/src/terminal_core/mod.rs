@@ -553,6 +553,32 @@ impl Session {
         }
     }
 
+    pub fn command_result(&self, line: usize, next: Option<usize>) -> Option<String> {
+        let state = self.state.lock().unwrap();
+        let term = &state.term;
+        let grid = term.grid();
+        let history = grid.history_size() as i32;
+        let mut start = Line(line as i32 - history);
+        let last = Column(grid.columns() - 1);
+        let end = next.map_or(grid.cursor.point.line, |row| Line(row as i32 - history));
+        if start < grid.topmost_line() || end > grid.bottommost_line() || start >= end {
+            return None;
+        }
+        // Skip the echoed command and its soft-wrapped continuation rows.
+        while start < end && grid[start][last].flags.contains(CellFlags::WRAPLINE) {
+            start.0 += 1;
+        }
+        start.0 += 1;
+        if start >= end {
+            return None;
+        }
+        let text = term.bounds_to_string(
+            GridPoint::new(start, Column(0)),
+            GridPoint::new(Line(end.0 - 1), last),
+        );
+        Some(text.trim_matches(['\r', '\n']).to_owned())
+    }
+
     pub fn copy_selection(&self, clear: bool) -> Option<String> {
         let mut state = self.state.lock().unwrap();
         let text = state.term.selection_to_string();

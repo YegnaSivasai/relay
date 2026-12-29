@@ -876,6 +876,20 @@ impl TerminalView {
                                 .child(timestamp.clone()),
                         )
                     })
+                    .when(is_saved, |row| {
+                        let command = item.clone();
+                        row.child(
+                            ui::button(("remove-saved-command", index))
+                                .xsmall()
+                                .ghost()
+                                .label("Remove")
+                                .tooltip("Remove from saved commands")
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    cx.stop_propagation();
+                                    view.edit_snippet(&command, true, cx);
+                                })),
+                        )
+                    })
                     .on_click(cx.listener(move |view, _, window, cx| {
                         cx.stop_propagation();
                         view.run_panel_command(&item, window, cx);
