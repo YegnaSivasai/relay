@@ -558,25 +558,27 @@ impl Session {
         let term = &state.term;
         let grid = term.grid();
         let history = grid.history_size() as i32;
-        let mut start = Line(line as i32 - history);
+        let start = Line(line as i32 - history);
         let last = Column(grid.columns() - 1);
         let end = next.map_or(grid.cursor.point.line, |row| Line(row as i32 - history));
         if start < grid.topmost_line() || end > grid.bottommost_line() || start >= end {
             return None;
         }
-        // Skip the echoed command and its soft-wrapped continuation rows.
-        while start < end && grid[start][last].flags.contains(CellFlags::WRAPLINE) {
-            start.0 += 1;
+        // Use the same prompt delimiters as command timestamp detection.
+        let prompt = (0..grid.columns())
+            .find(|&col| matches!(grid[start][Column(col)].c, '$' | '#' | '>' | '%' | '❯'))?;
+        let mut column = prompt + 1;
+        if column < grid.columns() && grid[start][Column(column)].c == ' ' {
+            column += 1;
         }
-        start.0 += 1;
-        if start >= end {
+        if column >= grid.columns() {
             return None;
         }
         let text = term.bounds_to_string(
-            GridPoint::new(start, Column(0)),
+            GridPoint::new(start, Column(column)),
             GridPoint::new(Line(end.0 - 1), last),
         );
-        Some(text.trim_matches(['\r', '\n']).to_owned())
+        Some(command_transcript(&text, grid[start][Column(prompt)].c))
     }
 
     pub fn copy_selection(&self, clear: bool) -> Option<String> {
@@ -861,6 +863,26 @@ fn rgb(colors: &Colors, color: Color, palette: &Palette) -> u32 {
         }
         _ => palette.foreground.unwrap_or(0xe5e5e5),
     }
+}
+
+fn command_transcript(text: &str, prompt: char) -> String {
+    let text = text.trim_matches(['\r', '\n']);
+    // Git Bash prints the user, environment and directory above the next $ prompt.
+    if matches!(prompt, '$' | '#')
+        && let Some((output, header)) = text.rsplit_once('\n')
+    {
+        let mut fields = header.split_whitespace();
+        if fields.next().is_some_and(|host| host.contains('@'))
+            && matches!(
+                fields.next(),
+                Some("MINGW64" | "MINGW32" | "MSYS" | "UCRT64" | "CLANG64" | "CLANGARM64")
+            )
+            && fields.next().is_some()
+        {
+            return output.trim_end_matches(['\r', '\n']).to_owned();
+        }
+    }
+    text.to_owned()
 }
 
 fn pack(red: u8, green: u8, blue: u8) -> u32 {

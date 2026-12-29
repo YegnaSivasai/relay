@@ -895,21 +895,39 @@ impl TerminalView {
         self.stop_selection_drag();
         let (reply, copied) = async_channel::bounded(1);
         self.terminal_request(TerminalRequest::Copy(clear, reply));
-        self.receive_copy(copied, cx);
+        self.receive_copy(copied, None, cx);
     }
 
     fn receive_copy(
         &self,
         copied: async_channel::Receiver<Option<String>>,
+        command_line: Option<usize>,
         cx: &mut Context<Self>,
     ) {
         cx.spawn(async move |view, cx| {
             if let Ok(Some(text)) = copied.recv().await
                 && !text.is_empty()
             {
-                let _ = view.update(cx, |_, cx| {
-                    commands::smoke::write_selection_to_clipboard(text, cx)
+                let feedback = command_line.map(|line| (line, std::time::Instant::now()));
+                let _ = view.update(cx, |view, cx| {
+                    commands::smoke::write_selection_to_clipboard(text, cx);
+                    if feedback.is_some() {
+                        view.frame.borrow_mut().copied_command = feedback;
+                        cx.notify();
+                    }
                 });
+                if feedback.is_some() {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(1600))
+                        .await;
+                    let _ = view.update(cx, |view, cx| {
+                        let mut frame = view.frame.borrow_mut();
+                        if frame.copied_command == feedback {
+                            frame.copied_command = None;
+                            cx.notify();
+                        }
+                    });
+                }
             }
         })
         .detach();
@@ -1497,7 +1515,7 @@ impl Render for TerminalView {
                         cx.stop_propagation();
                         let (reply, copied) = async_channel::bounded(1);
                         view.terminal_request(TerminalRequest::Output(line, next, reply));
-                        view.receive_copy(copied, cx);
+                        view.receive_copy(copied, Some(line), cx);
                         return;
                     }
                     let viewport = view.frame.borrow().viewport;

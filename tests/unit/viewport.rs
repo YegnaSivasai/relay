@@ -1,5 +1,17 @@
 use super::*;
 
+#[test]
+fn command_copy_excludes_git_bash_prompt_header() {
+    let output = "ls\nbuild/  examples/  relay.exe*";
+    let transcript = format!("{output}\n\nuser@host MINGW64 ~/Downloads/relay (inverse)\n");
+    assert_eq!(command_transcript(&transcript, '$'), output);
+    assert_eq!(command_transcript(&transcript, '>'), transcript.trim_end());
+    assert_eq!(
+        command_transcript("ls\nuser@host other file", '$'),
+        "ls\nuser@host other file"
+    );
+}
+
 fn session_from_output(output: &str, history: u32) -> Session {
     let session = Session::start(
         Size::checked(16, 2).unwrap(),

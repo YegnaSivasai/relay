@@ -41,6 +41,7 @@ pub struct Frame {
     pub viewport: Option<Viewport>,
     pub cells: Vec<DisplayCell>,
     pub bounds: Option<Bounds<Pixels>>,
+    pub(super) copied_command: Option<(usize, std::time::Instant)>,
     copy_targets: Vec<(Bounds<Pixels>, usize)>,
     paint_text: String,
     command_times: std::collections::VecDeque<CommandTime>,
@@ -448,10 +449,18 @@ fn paint_grid(
                 {
                     continue;
                 }
+                let copied = frame
+                    .copied_command
+                    .is_some_and(|(line, _)| line == stamp.line);
+                let label = if copied {
+                    SharedString::from("Copied!")
+                } else {
+                    stamp.label.clone()
+                };
                 let run = TextRun {
-                    len: stamp.label.len(),
+                    len: label.len(),
                     font: font.clone(),
-                    color: Hsla::from(rgb(view.cursor_color)).opacity(0.7),
+                    color: cx.theme().primary,
                     background_color: None,
                     underline: None,
                     strikethrough: None,
@@ -471,7 +480,7 @@ fn paint_grid(
                     );
                     frame.copy_targets.push((target, stamp.line));
                     let side = typography.cell.height.min(target.size.width) * 0.46;
-                    let color = Hsla::from(rgb(view.cursor_color)).opacity(0.8);
+                    let color = cx.theme().primary;
                     for delta in [-0.11, 0.11] {
                         let offset = side * delta;
                         let corner = target.center() - point(side * 0.5, side * 0.5)
@@ -491,7 +500,7 @@ fn paint_grid(
                     cx,
                     origin,
                     typography,
-                    stamp.label.clone(),
+                    label,
                     run,
                     Some(typography.cell.width),
                 );
