@@ -2,6 +2,19 @@ use super::{terminal_key_text, word_range};
 use crate::terminal_core::{CellFlags, DisplayCell};
 use gpui_kit::Keystroke;
 
+#[test]
+fn command_library_left_edge_anchors_the_right_edge() {
+    use super::{Bounds, LibraryDrag, LibraryHandle, point, px, size};
+
+    let initial = Bounds::new(point(px(50.), px(40.)), size(px(620.), px(400.)));
+    let pane = size(px(1000.), px(600.));
+    let drag = LibraryDrag::new(gpui_kit::EntityId::from(1), LibraryHandle::Left, initial);
+    let resized = drag.adjusted(point(px(500.), px(0.)), pane);
+    assert_eq!(resized.right(), initial.right());
+    assert_eq!(resized.size.width, px(420.));
+    assert_eq!(resized.size.height, initial.size.height);
+}
+
 fn cells(text: &str) -> Vec<DisplayCell> {
     text.chars()
         .map(|character| DisplayCell {

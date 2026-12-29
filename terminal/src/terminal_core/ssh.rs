@@ -68,6 +68,22 @@ fn runtime() -> Result<&'static Runtime> {
         .map_err(|error| anyhow::anyhow!("Could not start the SSH runtime: {error}"))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Keepalive {
+    pub interval_seconds: u64,
+    pub max_missed: usize,
+}
+
+impl Default for Keepalive {
+    fn default() -> Self {
+        Self {
+            interval_seconds: 30,
+            max_missed: 3,
+        }
+    }
+}
+
 pub struct SshOptions {
     pub ec2_instance_connect: Option<Ec2InstanceConnect>,
     pub host: String,
@@ -316,21 +332,24 @@ impl SshConnection {
     async fn connect_or_share(
         options: SshOptions,
         prompts: Option<async_channel::Sender<AuthChallenge>>,
+        keepalive: Keepalive,
     ) -> Result<Self> {
         type Entry = tokio::sync::Mutex<std::sync::Weak<Connection>>;
-        static POOL: OnceLock<std::sync::Mutex<HashMap<String, std::sync::Weak<Entry>>>> =
-            OnceLock::new();
+        type Pool = HashMap<(String, Keepalive), std::sync::Weak<Entry>>;
+        static POOL: OnceLock<std::sync::Mutex<Pool>> = OnceLock::new();
         let Some(key) = &options.reuse_key else {
-            return Self::connect_route(options, prompts).await;
+            return Self::connect_route(options, prompts, keepalive).await;
         };
+        // A shared transport retains its original timers for its full lifetime.
+        let key = (key.clone(), keepalive);
         let slot = {
             let mut pool = POOL.get_or_init(Default::default).lock().unwrap();
             pool.retain(|_, entry| entry.strong_count() > 0);
-            if let Some(slot) = pool.get(key).and_then(std::sync::Weak::upgrade) {
+            if let Some(slot) = pool.get(&key).and_then(std::sync::Weak::upgrade) {
                 slot
             } else {
                 let slot = Arc::new(Entry::default());
-                pool.insert(key.clone(), Arc::downgrade(&slot));
+                pool.insert(key, Arc::downgrade(&slot));
                 slot
             }
         };
@@ -341,7 +360,7 @@ impl SshConnection {
         {
             return Ok(Self(existing));
         }
-        let mut connection = Self::connect_route(options, prompts).await?;
+        let mut connection = Self::connect_route(options, prompts, keepalive).await?;
         Arc::get_mut(&mut connection.0)
             .context("SSH connection published before sharing")?
             .pool_entry = Some(slot.clone());
@@ -366,13 +385,25 @@ impl SshConnection {
         options: SshOptions,
         prompts: Option<async_channel::Sender<AuthChallenge>>,
     ) -> Result<Self> {
+        Self::connect_with_keepalive(options, prompts, Keepalive::default()).await
+    }
+
+    pub async fn connect_with_keepalive(
+        options: SshOptions,
+        prompts: Option<async_channel::Sender<AuthChallenge>>,
+        keepalive: Keepalive,
+    ) -> Result<Self> {
         ensure!(!options.user.trim().is_empty(), "Set an SSH username");
+        ensure!(
+            keepalive.interval_seconds <= 3600 && (1..=10).contains(&keepalive.max_missed),
+            "Invalid SSH keep-alive settings"
+        );
         let (result, receiver) = async_channel::bounded(1);
         runtime()?.spawn(async move {
             tokio::select! {
                 _ = result.closed() => {},
                 outcome = async {
-                    Self::connect_or_share(options, prompts).await
+                    Self::connect_or_share(options, prompts, keepalive).await
                 } => {
                     let _ = result.try_send(outcome);
                 }
@@ -387,6 +418,7 @@ impl SshConnection {
     async fn connect_route(
         mut options: SshOptions,
         prompts: Option<async_channel::Sender<AuthChallenge>>,
+        keepalive: Keepalive,
     ) -> Result<Self> {
         ensure!(
             options.jump_hosts.len() <= 8,
@@ -423,6 +455,7 @@ impl SshConnection {
                 command.as_ref(),
                 prompts.clone(),
                 Vec::new(),
+                keepalive,
             )
             .await
             .with_context(|| format!("SSH jump host {}", index + 1))?;
@@ -436,6 +469,7 @@ impl SshConnection {
             command.as_ref(),
             prompts,
             hops,
+            keepalive,
         )
         .await
     }
@@ -447,6 +481,7 @@ impl SshConnection {
         command: Option<&ProxyCommand>,
         prompts: Option<async_channel::Sender<AuthChallenge>>,
         jumps: Vec<SshConnection>,
+        keepalive: Keepalive,
     ) -> Result<Self> {
         ensure!(
             options.port > 0 && !options.user.trim().is_empty(),
@@ -499,7 +534,13 @@ impl SshConnection {
         let remote = forwarding::RemoteRoutes::default();
         let capacity = Arc::new(Semaphore::new(64));
         let session_forwarding = SessionForwarding::new(&options)?;
-        let mut config = client::Config::default();
+        // SSH global requests probe the encrypted transport without writing to the shell.
+        let mut config = client::Config {
+            keepalive_interval: (keepalive.interval_seconds != 0)
+                .then(|| Duration::from_secs(keepalive.interval_seconds)),
+            keepalive_max: keepalive.max_missed,
+            ..Default::default()
+        };
         if trust.has_authorities() {
             config.preferred.host_key_certificates = config.preferred.key.clone();
         }
@@ -633,7 +674,24 @@ impl SshConnection {
         history: u32,
         transcript: Option<std::fs::File>,
     ) -> Result<Session> {
-        let mut script = login_script::compile(&self.0.login_script)?;
+        self.open_shell(size, history, transcript, false)
+            .map(|(session, _)| session)
+    }
+
+    /// True when the transport closed without a local disconnect request.
+    pub fn transport_lost(&self) -> bool {
+        self.0.peer.is_closed() && !*self.0.cancel.borrow()
+    }
+
+    pub(crate) fn open_shell(
+        &self,
+        size: Size,
+        history: u32,
+        transcript: Option<std::fs::File>,
+        automatic: bool,
+    ) -> Result<(Session, Arc<std::sync::atomic::AtomicBool>)> {
+        // A login script can have side effects. Only run it on explicit opens.
+        let mut script = login_script::compile(if automatic { &[] } else { &self.0.login_script })?;
         let channel = runtime()?.block_on(async {
             timeout(DEADLINE, async {
                 let mut channel = self.0.peer.channel_open_session().await?;
@@ -686,6 +744,8 @@ impl SshConnection {
             .await?
         })?;
         let (mut read, write) = channel.split();
+        let shell_ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ended = shell_ended.clone();
         let (outbound, input) = async_channel::bounded::<Vec<u8>>(32);
         let (output, inbound) = async_channel::bounded::<bytes::Bytes>(32);
         let (geometry, mut sizes) = watch::channel(size);
@@ -706,7 +766,13 @@ impl SshConnection {
                                     if write.data_bytes(command).await.is_err() { return; }
                                 }
                             }
-                            ChannelMsg::Eof | ChannelMsg::Close => break,
+                            ChannelMsg::ExitStatus { .. } | ChannelMsg::ExitSignal { .. } => {
+                                ended.store(true, std::sync::atomic::Ordering::Release);
+                            }
+                            ChannelMsg::Eof | ChannelMsg::Close => {
+                                ended.store(true, std::sync::atomic::Ordering::Release);
+                                break;
+                            }
                             _ => {}
                         }
                     }
@@ -736,7 +802,7 @@ impl SshConnection {
                 .map_err(|_| io::ErrorKind::BrokenPipe.into())
         });
         let keep_alive = self.clone();
-        Session::start(
+        let session = Session::start(
             size,
             history,
             TransportIo {
@@ -755,7 +821,8 @@ impl SshConnection {
                 })),
             },
             transcript,
-        )
+        )?;
+        Ok((session, shell_ended))
     }
 
     pub fn list_directory(&self, path: String) -> Result<SftpDirectory> {

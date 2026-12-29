@@ -23,10 +23,13 @@ foreach ($check in $checks.GetEnumerator()) {
     try {
         $stdout = $process.StandardOutput.ReadToEndAsync()
         $stderr = $process.StandardError.ReadToEndAsync()
-        $timeoutMs = if ($check.Key -eq '--workspace-smoke') { 100000 } else { 30000 }
+        # Allow the 180s workspace watchdog to report the last paint and shut down.
+        $timeoutMs = if ($check.Key -eq '--workspace-smoke') { 200000 } else { 30000 }
         if (-not $process.WaitForExit($timeoutMs)) {
             $process.Kill()
             $process.WaitForExit()
+            Write-Output $stdout.Result
+            if ($stderr.Result) { Write-Output $stderr.Result }
             throw "$($check.Key) timed out"
         }
         Write-Output $stdout.Result

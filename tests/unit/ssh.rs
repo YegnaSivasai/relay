@@ -282,6 +282,16 @@ impl server::Handler for Fixture {
         bytes: &[u8],
         session: &mut server::Session,
     ) -> Result<()> {
+        if bytes == b"fixture-exit" {
+            session.exit_status_request(channel, 0)?;
+            session.eof(channel)?;
+            session.close(channel)?;
+            return Ok(());
+        }
+        if bytes == b"fixture-drop" {
+            session.disconnect(Disconnect::ConnectionLost, "fixture transport loss", "en")?;
+            return Ok(());
+        }
         if self.channels.contains_key(&channel) {
             session.data(channel, bytes.to_vec())?;
         }
@@ -788,11 +798,46 @@ fn loopback_ssh_shell_forwards_and_sftp() -> Result<()> {
     })?;
     assert!(Arc::ptr_eq(&first.0, &second.0));
     drop(first);
-    second.terminal(Size::checked(80, 24)?, 100)?;
-    second.disconnect();
+    // Changing settings must not reuse a live transport with the previous timers.
+    let changed = runtime()?.block_on(SshConnection::connect_with_keepalive(
+        shared_options(),
+        None,
+        Keepalive {
+            interval_seconds: 0,
+            max_missed: 1,
+        },
+    ))?;
+    assert!(!Arc::ptr_eq(&second.0, &changed.0));
+    changed.disconnect();
+    let size = Size::checked(80, 24)?;
+    let (shell, ended) = second.open_shell(size, 100, None, false)?;
+    shell.input("fixture-exit".into())?;
+    runtime()?.block_on(async {
+        let updates = shell.notifications();
+        timeout(Duration::from_secs(5), async {
+            while updates.recv().await.is_ok() {}
+        })
+        .await
+    })?;
+    assert!(ended.load(std::sync::atomic::Ordering::Acquire));
+    assert!(!second.transport_lost());
+
+    let (interrupted, ended) = second.open_shell(size, 100, None, false)?;
+    interrupted.input("fixture-drop".into())?;
+    runtime()?.block_on(async {
+        let updates = interrupted.notifications();
+        timeout(Duration::from_secs(5), async {
+            while updates.recv().await.is_ok() {}
+        })
+        .await
+    })?;
+    assert!(!ended.load(std::sync::atomic::Ordering::Acquire));
+    assert!(second.transport_lost());
     let replacement = SshConnection::connect(shared_options())?;
     assert!(!Arc::ptr_eq(&second.0, &replacement.0));
+    let (_fresh, _) = replacement.open_shell(size, 100, None, true)?;
     replacement.disconnect();
+    assert!(!replacement.transport_lost());
 
     let jump_options = |destination_pin| {
         let mut destination = options(destination_pin);

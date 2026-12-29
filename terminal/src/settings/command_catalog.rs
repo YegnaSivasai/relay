@@ -11,43 +11,37 @@ pub(super) struct Entry {
     pub group: &'static str,
 }
 
-pub(super) const MY_COMMANDS: &str = "My commands";
-pub(super) const GROUPS: [&str; 9] = [
-    "System",
-    "Files and disk",
-    "Services",
-    "Network",
-    "Users",
-    "Web server",
-    "Docker",
-    "Git",
-    MY_COMMANDS,
-];
+pub(super) const MY_COMMANDS: &str = "Saved";
+pub(super) const GROUPS: [&str; 4] = ["Docker", "Git", "Linux", "Windows"];
 
 const BUILT_INS: &[(&str, &str, &str)] = &[
-    ("System", "System information", "systeminfo"),
-    ("System", "Running processes", "tasklist"),
-    ("Files and disk", "List files", "Get-ChildItem"),
+    ("Windows", "System information", "systeminfo"),
+    ("Windows", "Running processes", "tasklist"),
+    ("Windows", "List files", "Get-ChildItem"),
     (
-        "Files and disk",
+        "Windows",
         "File system drives",
         "Get-PSDrive -PSProvider FileSystem",
     ),
-    ("Services", "List services", "Get-Service"),
+    ("Windows", "List services", "Get-Service"),
+    ("Windows", "Show a service", "Get-Service -Name {{service}}"),
+    ("Windows", "Network configuration", "ipconfig /all"),
+    ("Windows", "Resolve a hostname", "nslookup {{hostname}}"),
+    ("Windows", "Current user", "whoami"),
+    ("Windows", "Local accounts", "net user"),
     (
-        "Services",
-        "Show a service",
-        "Get-Service -Name {{service}}",
-    ),
-    ("Network", "Network configuration", "ipconfig /all"),
-    ("Network", "Resolve a hostname", "nslookup {{hostname}}"),
-    ("Users", "Current user", "whoami"),
-    ("Users", "Local accounts", "net user"),
-    (
-        "Web server",
+        "Windows",
         "Fetch response headers",
         "curl.exe --head https://{{hostname}}",
     ),
+    ("Linux", "List files", "ls -lah"),
+    ("Linux", "Current directory", "pwd"),
+    ("Linux", "Disk usage", "df -h"),
+    ("Linux", "Memory usage", "free -h"),
+    ("Linux", "Running processes", "ps aux"),
+    ("Linux", "System information", "uname -a"),
+    ("Linux", "Network addresses", "ip address show"),
+    ("Linux", "Service status", "systemctl status {{service}}"),
     ("Docker", "All containers", "docker ps -a"),
     (
         "Docker",

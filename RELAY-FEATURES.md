@@ -22,7 +22,7 @@ From the repository root, pass a workspace file.
 cargo run --locked -p relay -- --workspace layout.json
 ```
 
-Use **Ctrl+Shift+S** or **Settings > Connections > Save workspace layout** to save. Launch with the same layout file to restore the tab order, selected tab, and split geometry. The layout starts fresh sessions using the saved profile IDs.
+Use **Ctrl+Shift+S** or **Settings > SSH & Cloud > Save workspace layout** to save. Launch with the same layout file to restore the tab order, selected tab, and split geometry. The layout starts fresh sessions using the saved profile IDs.
 
 ### Selection, search, and shortcuts
 
@@ -56,7 +56,15 @@ Double-click a word or filename to select it, or drag to select a range. Scroll 
 
 ## SSH and EC2 connections
 
-Open **Settings > Connections > Add connection** and choose an option.
+In **Settings → SSH & Cloud**, set **SSH auto-reconnect** and **Reconnect attempts** (1–10). Turning it off cancels pending countdowns. The default is five retries after 2, 4, 8, 16 and 30 seconds. Further retries wait 30 seconds each. Authentication and host-key failures stop retries.
+
+**Keep-alive** sets the idle interval for new SSH connections, including jump hosts. Choose **Off** to disable probes. **Missed probes** controls how many unanswered probes Relay allows before dropping the connection. Defaults are 30 seconds and three missed probes. Reconnect an existing shell to apply new keep-alive settings.
+
+Use **Cancel retry** during the countdown or **Reconnect** to start manually. Closing the pane or exiting the shell stops automatic retries.
+
+An automatic reconnect skips login scripts and never resends terminal input. To keep a remote process running across network interruptions, start it in a server-side session such as `tmux` and reattach after reconnecting.
+
+Open **Settings > SSH & Cloud > Add connection** and choose an option.
 
 SSH and EC2 logins share the **Default** folder unless you assign them to a custom folder. Click the eye beside a folder to hide it when empty in Connections and the terminal launcher. Click the folder’s crossed-out eye at the bottom of Connections to show it again. Saving a login in the folder brings it back automatically.
 

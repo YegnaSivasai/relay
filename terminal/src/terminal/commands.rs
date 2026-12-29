@@ -583,7 +583,9 @@ impl TerminalView {
 
     pub(super) fn toggle_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.commands.inline = None;
-        if self.commands.editor.take().is_some() {
+        if self.library.is_some() {
+            self.dismiss_command_library(window, cx);
+        } else if self.commands.editor.take().is_some() {
             self.commands.path = None;
             self.commands.keys = None;
             self.commands.saved = Vec::new();
@@ -591,7 +593,7 @@ impl TerminalView {
             self.commands.message = None;
             self.focus.focus(window, cx);
         } else {
-            self.open_commands(crate::preference_path("snippets.json"), window, cx);
+            window.dispatch_action(Box::new(crate::OpenCommandLibrary), cx);
         }
         cx.notify();
     }
