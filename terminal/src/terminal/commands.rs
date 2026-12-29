@@ -153,6 +153,25 @@ pub(super) struct Inline {
     suffix: Option<SharedString>,
     generation: u64,
     start: Option<usize>,
+    resize_echo: Option<ResizeEcho>,
+}
+
+struct ResizeEcho {
+    prefix: Vec<DisplayCell>,
+    deadline: Instant,
+    pending: bool,
+}
+
+impl Inline {
+    fn waiting_for_resize_echo(&self) -> bool {
+        self.resize_echo.as_ref().is_some_and(|echo| echo.pending)
+    }
+}
+
+fn cursor_prefix(view: Viewport, cells: &[DisplayCell]) -> Option<&[DisplayCell]> {
+    let (row, column, _) = view.cursor?;
+    let start = row * view.columns;
+    cells.get(start..start + column)
 }
 
 struct Submitted {
@@ -290,7 +309,10 @@ impl Commands {
             return None;
         }
         let (row, col, _) = view.cursor?;
-        let previous = self.inline.as_ref().filter(|i| i.row == row);
+        let previous = self
+            .inline
+            .as_ref()
+            .filter(|i| i.row == row && !i.waiting_for_resize_echo());
         let current = previous.map_or(col, |i| i.column);
         let column = match text {
             "\x7f" => current.checked_sub(1)?,
@@ -313,6 +335,7 @@ impl Commands {
             column,
             suffix: None,
             generation: self.history.generation(),
+            resize_echo: None,
         })
     }
 
@@ -320,7 +343,10 @@ impl Commands {
     // The final echo can arrive after Enter, particularly over SSH.
     pub(super) fn submitted(&mut self, frame: &mut Frame, inline: Inline) {
         let Some(start) = inline.start else { return };
-        if inline.column <= start || inline.generation != self.history.generation() {
+        if inline.column <= start
+            || inline.generation != self.history.generation()
+            || inline.waiting_for_resize_echo()
+        {
             return;
         }
         self.pending = Some(Submitted {
@@ -374,29 +400,53 @@ impl Commands {
         let (Some(inline), Some(previous)) = (self.inline.as_mut(), frame.viewport) else {
             return;
         };
-        if (previous.columns, previous.rows) == (next.columns, next.rows)
-            || previous.display_offset != 0
-            || next.display_offset != 0
-            || next.ended
-            || next.mode.contains(TermMode::ALT_SCREEN)
-        {
+        if next.display_offset != 0 || next.ended || next.mode.contains(TermMode::ALT_SCREEN) {
+            self.inline = None;
             return;
         }
-        let (Some((old_row, old_col, _)), Some((row, col, _))) = (previous.cursor, next.cursor)
-        else {
+        let resizing = frame.resize_in_flight()
+            || (previous.columns, previous.rows) != (next.columns, next.rows);
+        if !resizing && inline.resize_echo.is_none() {
+            return;
+        }
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(2);
+        // ConPTY can temporarily erase or move the cursor before repainting the
+        // prompt. Remember the echoed input across those snapshots.
+        if resizing {
+            if let Some(echo) = &mut inline.resize_echo {
+                echo.deadline = deadline;
+            } else if previous
+                .cursor
+                .is_some_and(|(row, column, _)| row == inline.row && column == inline.column)
+                && let Some(prefix) = cursor_prefix(previous, &frame.cells)
+            {
+                inline.resize_echo = Some(ResizeEcho {
+                    prefix: prefix.to_vec(),
+                    deadline,
+                    pending: false,
+                });
+            }
+        }
+        let Some(echo) = &mut inline.resize_echo else {
             return;
         };
-        if old_row != inline.row || old_col != inline.column || old_col != col || row == old_row {
+        if now >= echo.deadline {
+            if echo.pending {
+                self.inline = None;
+            } else {
+                inline.resize_echo = None;
+            }
             return;
         }
-        let start = old_row * previous.columns;
-        let end = row * next.columns;
-        // ConPTY can move the prompt to a new row when it reflows the grid.
-        // Reuse the anchor only for the same echoed prompt and input.
-        if frame.cells[start..start + col]
-            .iter()
-            .zip(&cells[end..end + col])
-            .all(|(old, new)| old.character == new.character && old.combining == new.combining)
+        echo.pending = !cursor_prefix(next, cells).is_some_and(|prefix| {
+            prefix.len() == echo.prefix.len()
+                && prefix.iter().zip(&echo.prefix).all(|(new, old)| {
+                    new.character == old.character && new.combining == old.combining
+                })
+        });
+        if !echo.pending
+            && let Some((row, _, _)) = next.cursor
         {
             inline.row = row;
         }
@@ -408,6 +458,9 @@ impl Commands {
             return;
         };
         inline.suffix = None;
+        if inline.waiting_for_resize_echo() {
+            return;
+        }
         let Some(view) = frame.viewport else { return };
         let Some((row, col, _)) = view.cursor else {
             self.inline = None;

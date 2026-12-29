@@ -57,6 +57,10 @@ impl Frame {
         }
     }
 
+    pub(crate) fn resize_in_flight(&self) -> bool {
+        self.resizing
+    }
+
     pub fn has_blinking_cursor(&self) -> bool {
         self.viewport
             .is_some_and(|view| view.cursor.is_some() && view.cursor_blinking && !view.ended)

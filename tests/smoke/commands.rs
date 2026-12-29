@@ -841,8 +841,11 @@ impl TerminalView {
         wait_for_terminal(
             terminal,
             cx,
-            "Split shell grid did not reach the expected column count",
-            |view| sized_columns(view).is_some_and(&check_columns),
+            "Resized split did not recover its prompt and inline suggestion",
+            |view| {
+                sized_columns(view).is_some_and(&check_columns)
+                    && view.commands.suggestion().as_deref() == Some("ho relaysplit")
+            },
         )
         .await?;
         // Start recording only after ConPTY has acknowledged the new grid size.
@@ -985,9 +988,11 @@ impl TerminalView {
 fn sized_columns(view: &TerminalView) -> Option<usize> {
     let frame = view.frame.borrow();
     let viewport = frame.viewport?;
-    let expected =
-        ((frame.bounds?.size.width / frame.typography.cell.width) as usize).clamp(2, 500);
-    (viewport.columns == expected).then_some(expected)
+    let bounds = frame.bounds?.size;
+    let cell = frame.typography.cell;
+    let columns = ((bounds.width / cell.width) as usize).clamp(2, 500);
+    let rows = ((bounds.height / cell.height) as usize).clamp(1, 300);
+    (viewport.columns == columns && viewport.rows == rows).then_some(columns)
 }
 
 fn at_end(view: &TerminalView, suffix: &str) -> bool {
