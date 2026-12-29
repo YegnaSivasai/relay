@@ -341,6 +341,7 @@ impl Workspace {
                                             phase,
                                             accent,
                                             tab_motion.scale(),
+                                            tab_motion.top,
                                         ))
                                     },
                                 ))
@@ -349,6 +350,7 @@ impl Workspace {
                                     0.25,
                                     accent,
                                     tab_motion.scale(),
+                                    tab_motion.top,
                                 )))
                             } else {
                                 tab

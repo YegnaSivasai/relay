@@ -18,6 +18,7 @@ const MAX_SPEED: u16 = 200;
 #[serde(default)]
 pub(crate) struct TabMotionSettings {
     pub(crate) effect: Option<TabAnimation>,
+    pub(crate) top: bool,
     size: u16,
     speed: u16,
 }
@@ -26,6 +27,7 @@ impl Default for TabMotionSettings {
     fn default() -> Self {
         Self {
             effect: None,
+            top: false,
             size: 100,
             speed: 100,
         }
@@ -39,6 +41,7 @@ impl TabMotionSettings {
         let settings: Self = read_json(&preference_path(PREFERENCE)?)?;
         Ok(Self {
             effect: settings.effect,
+            top: settings.top,
             size: settings.size.clamp(MIN, MAX_SIZE),
             speed: settings.speed.clamp(MIN, MAX_SPEED),
         })
@@ -57,6 +60,7 @@ pub(crate) struct TabMotionSliders {
     path: Option<PathBuf>,
     save_error: Option<String>,
     effect: TabAnimation,
+    top: bool,
     size: Entity<SliderState>,
     speed: Entity<SliderState>,
 }
@@ -90,6 +94,7 @@ impl TabMotionSliders {
             path: None,
             save_error: None,
             effect,
+            top: settings.top,
             size,
             speed,
         }
@@ -98,6 +103,7 @@ impl TabMotionSliders {
     fn settings(&self, cx: &App) -> TabMotionSettings {
         TabMotionSettings {
             effect: Some(self.effect),
+            top: self.top,
             size: self.size.read(cx).value().end() as u16,
             speed: self.speed.read(cx).value().end() as u16,
         }
@@ -215,6 +221,7 @@ impl Render for TabMotionSliders {
                                                 phase,
                                                 accent,
                                                 settings.scale(),
+                                                settings.top,
                                             ))
                                         },
                                     )
@@ -226,12 +233,29 @@ impl Render for TabMotionSliders {
                                     0.5
                                 };
                                 preview
-                                    .child(effect.effect(phase, accent, settings.scale()))
+                                    .child(effect.effect(
+                                        phase,
+                                        accent,
+                                        settings.scale(),
+                                        settings.top,
+                                    ))
                                     .into_any_element()
                             }
                         }),
                 )
             })
+            .child(ui::setting_row(
+                cx,
+                "Effect position",
+                "",
+                ui::button("tab-motion-position")
+                    .outline()
+                    .label(if settings.top { "Top" } else { "Bottom" })
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.top = !view.top;
+                        view.save(cx);
+                    })),
+            ))
             .child(row("Size", "", settings.size, &self.size, cx))
             .child(row("Speed", "", settings.speed, &self.speed, cx))
     }

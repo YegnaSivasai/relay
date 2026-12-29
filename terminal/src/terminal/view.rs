@@ -65,6 +65,7 @@ enum TerminalRequest {
     Scroll(ScrollRequest, Option<GridPoint>),
     Select(Option<(GridPoint, Option<GridPoint>)>),
     Extend(GridPoint),
+    Output(usize, Option<usize>, async_channel::Sender<Option<String>>),
     Copy(bool, async_channel::Sender<Option<String>>),
 }
 
@@ -102,6 +103,9 @@ impl TerminalQueue {
                     }
                     TerminalRequest::Select(range) => session.select(range),
                     TerminalRequest::Extend(end) => session.extend_selection(end, false),
+                    TerminalRequest::Output(line, next, copied) => {
+                        let _ = copied.try_send(session.command_result(line, next));
+                    }
                     TerminalRequest::Copy(clear, copied) => {
                         let _ = copied.try_send(session.copy_selection(clear));
                     }
@@ -891,13 +895,39 @@ impl TerminalView {
         self.stop_selection_drag();
         let (reply, copied) = async_channel::bounded(1);
         self.terminal_request(TerminalRequest::Copy(clear, reply));
+        self.receive_copy(copied, None, cx);
+    }
+
+    fn receive_copy(
+        &self,
+        copied: async_channel::Receiver<Option<String>>,
+        command_line: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
         cx.spawn(async move |view, cx| {
             if let Ok(Some(text)) = copied.recv().await
                 && !text.is_empty()
             {
-                let _ = view.update(cx, |_, cx| {
-                    commands::smoke::write_selection_to_clipboard(text, cx)
+                let feedback = command_line.map(|line| (line, std::time::Instant::now()));
+                let _ = view.update(cx, |view, cx| {
+                    commands::smoke::write_selection_to_clipboard(text, cx);
+                    if feedback.is_some() {
+                        view.frame.borrow_mut().copied_command = feedback;
+                        cx.notify();
+                    }
                 });
+                if feedback.is_some() {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(1600))
+                        .await;
+                    let _ = view.update(cx, |view, cx| {
+                        let mut frame = view.frame.borrow_mut();
+                        if frame.copied_command == feedback {
+                            frame.copied_command = None;
+                            cx.notify();
+                        }
+                    });
+                }
             }
         })
         .detach();
@@ -1480,6 +1510,14 @@ impl Render for TerminalView {
                     view.focus.focus(window, cx);
                     view.reset_cursor_blink();
                     view.stop_selection_drag();
+                    let output = view.frame.borrow().output_at(event.position);
+                    if let Some((line, next)) = output {
+                        cx.stop_propagation();
+                        let (reply, copied) = async_channel::bounded(1);
+                        view.terminal_request(TerminalRequest::Output(line, next, reply));
+                        view.receive_copy(copied, Some(line), cx);
+                        return;
+                    }
                     let viewport = view.frame.borrow().viewport;
                     if event.click_count >= 2 {
                         let range = viewport.zip(view.word_at(event.position)).map(

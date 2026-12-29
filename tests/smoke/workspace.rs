@@ -337,27 +337,41 @@ async fn verify_tab_hover(
     })?;
     painted(cx).await?;
     for index in [0, 1] {
-        let expected = cx.update(|window, cx| {
-            let scroll = &workspace.read(cx).tab_scroll;
-            let tab = scroll
-                .bounds_for_item(index)
-                .context("hover fixture tab missing")?;
-            let expected = (tab.left() - scroll.bounds().left(), tab.size.width);
-            window.dispatch_event(
-                PlatformInput::MouseMove(MouseMoveEvent {
-                    position: tab.center() + scroll.offset(),
-                    ..Default::default()
-                }),
-                cx,
+        let started = Instant::now();
+        loop {
+            let (expected, pointer) = cx.update(|window, cx| {
+                let scroll = &workspace.read(cx).tab_scroll;
+                let tab = scroll
+                    .bounds_for_item(index)
+                    .context("hover fixture tab missing")?;
+                let pointer = tab.center() + scroll.offset();
+                let expected = (tab.left() - scroll.bounds().left(), tab.size.width);
+                window.dispatch_event(
+                    PlatformInput::MouseMove(MouseMoveEvent {
+                        position: pointer,
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+                Ok::<_, anyhow::Error>((expected, pointer))
+            })??;
+            painted(cx).await?;
+            let (highlight, cursor) = cx.update(|window, cx| {
+                (
+                    workspace.read(cx).tab_hover.painted.get(),
+                    window.mouse_position(),
+                )
+            })?;
+            // Only retry when desktop input displaced the simulated hover.
+            if cursor != pointer && started.elapsed() < Duration::from_secs(5) {
+                continue;
+            }
+            anyhow::ensure!(
+                cursor == pointer && highlight == Some(expected),
+                "tab hover did not snap to tab {index}: expected {expected:?}, painted {highlight:?}, cursor {cursor:?}, requested {pointer:?}"
             );
-            Ok::<_, anyhow::Error>(expected)
-        })??;
-        painted(cx).await?;
-        let highlight = cx.update(|_, cx| workspace.read(cx).tab_hover.painted.get())?;
-        anyhow::ensure!(
-            highlight == Some(expected),
-            "tab hover did not snap to tab {index}"
-        );
+            break;
+        }
     }
     #[cfg(windows)]
     if std::env::var_os("RELAY_PIXEL_SMOKE").is_some() {
@@ -2373,7 +2387,11 @@ async fn drag_overflow_tab(
         let mut best_offset = initial_offset;
         loop {
             painted(cx).await?;
-            let (strip, offset, position) = cx.update(|_, cx| {
+            let (strip, offset, position, cursor) = cx.update(|window, cx| {
+                anyhow::ensure!(
+                    cx.has_active_drag(),
+                    "Tab drag {source} -> {destination} ended before drop"
+                );
                 let scroll = &workspace.read(cx).tab_scroll;
                 let tab = scroll
                     .bounds_for_item(destination)
@@ -2382,6 +2400,7 @@ async fn drag_overflow_tab(
                     scroll.bounds(),
                     scroll.offset().x,
                     tab.center() + scroll.offset(),
+                    window.mouse_position(),
                 ))
             })??;
             let advanced = if destination > source {
@@ -2403,10 +2422,14 @@ async fn drag_overflow_tab(
             anyhow::ensure!(
                 last_progress.elapsed() < Duration::from_secs(5)
                     && started.elapsed() < Duration::from_secs(20),
-                "Edge drag {source} -> {destination} failed to reveal target after {:?} (idle {:?}): offset {initial_offset:?} -> {offset:?}, target {position:?}, strip {strip:?}",
+                "Edge drag {source} -> {destination} failed to reveal target after {:?} (idle {:?}): offset {initial_offset:?} -> {offset:?}, target {position:?}, strip {strip:?}, cursor {cursor:?}, expected {end:?}",
                 started.elapsed(),
                 last_progress.elapsed()
             );
+            // Native mouse moves can overwrite the synthetic edge position between frames.
+            if cursor != end {
+                move_held_tab(cx, end).await?;
+            }
         }
         move_held_tab(cx, end).await?;
     }

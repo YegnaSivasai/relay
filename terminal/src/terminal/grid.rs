@@ -41,6 +41,8 @@ pub struct Frame {
     pub viewport: Option<Viewport>,
     pub cells: Vec<DisplayCell>,
     pub bounds: Option<Bounds<Pixels>>,
+    pub(super) copied_command: Option<(usize, std::time::Instant)>,
+    copy_targets: Vec<(Bounds<Pixels>, usize)>,
     paint_text: String,
     command_times: std::collections::VecDeque<CommandTime>,
     pending_command: Option<CommandSubmission>,
@@ -101,6 +103,15 @@ fn command_fingerprint(cells: &[DisplayCell]) -> u64 {
 }
 
 impl Frame {
+    pub(super) fn output_at(&self, position: Point<Pixels>) -> Option<(usize, Option<usize>)> {
+        let (_, line) = self
+            .copy_targets
+            .iter()
+            .find(|(bounds, _)| bounds.contains(&position))?;
+        let next = self.command_times.iter().find(|stamp| stamp.line > *line);
+        Some((*line, next.map(|stamp| stamp.line)))
+    }
+
     pub(super) fn command_enter(&mut self) {
         self.pending_command = None;
         let Some(view) = self.viewport else { return };
@@ -412,6 +423,7 @@ fn paint_grid(
             };
             (background, foreground)
         });
+        frame.copy_targets.clear();
         // Paint separately so copying a command never includes its time.
         if !view
             .mode
@@ -437,10 +449,18 @@ fn paint_grid(
                 {
                     continue;
                 }
+                let copied = frame
+                    .copied_command
+                    .is_some_and(|(line, _)| line == stamp.line);
+                let label = if copied {
+                    SharedString::from("Copied!")
+                } else {
+                    stamp.label.clone()
+                };
                 let run = TextRun {
-                    len: stamp.label.len(),
+                    len: label.len(),
                     font: font.clone(),
-                    color: Hsla::from(rgb(view.cursor_color)).opacity(0.7),
+                    color: cx.theme().primary,
                     background_color: None,
                     underline: None,
                     strikethrough: None,
@@ -449,12 +469,38 @@ fn paint_grid(
                     bounds.origin.x + typography.cell.width * (view.columns - 8) as f32,
                     bounds.origin.y + typography.cell.height * row as f32,
                 );
+                if view.columns >= 13
+                    && cells[view.columns - 13..view.columns - 10]
+                        .iter()
+                        .all(|c| c.character == ' ' && c.background == default_background)
+                {
+                    let target = Bounds::new(
+                        point(origin.x - typography.cell.width * 3., origin.y),
+                        size(typography.cell.width * 3., typography.cell.height),
+                    );
+                    frame.copy_targets.push((target, stamp.line));
+                    let side = typography.cell.height.min(target.size.width) * 0.46;
+                    let color = cx.theme().primary;
+                    for delta in [-0.11, 0.11] {
+                        let offset = side * delta;
+                        let corner = target.center() - point(side * 0.5, side * 0.5)
+                            + point(offset, -offset);
+                        window.paint_quad(fill(Bounds::new(corner, size(side, side)), color));
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                corner + point(px(1.), px(1.)),
+                                size(side - px(2.), side - px(2.)),
+                            ),
+                            rgb(default_background),
+                        ));
+                    }
+                }
                 paint_text_run(
                     window,
                     cx,
                     origin,
                     typography,
-                    stamp.label.clone(),
+                    label,
                     run,
                     Some(typography.cell.width),
                 );

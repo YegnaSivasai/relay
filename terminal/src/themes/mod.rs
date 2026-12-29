@@ -66,18 +66,29 @@ impl TabAnimation {
             .with_max_fps(fps)
     }
 
-    pub(crate) fn effect(self, phase: f32, accent: Hsla, scale: f32) -> AnyElement {
+    pub(crate) fn effect(self, phase: f32, accent: Hsla, scale: f32, top: bool) -> AnyElement {
         match self {
-            Self::FastLine => tab_fast_line(phase, scale).into_any_element(),
-            Self::Wave => tab_wave(phase, accent, scale).into_any_element(),
-            Self::Fire => tab_flames(phase, scale).into_any_element(),
-            Self::Lightning => tab_lightning(phase, scale).into_any_element(),
+            Self::FastLine => tab_fast_line(phase, scale, top).into_any_element(),
+            Self::Wave => tab_wave(phase, accent, scale, top).into_any_element(),
+            Self::Fire => tab_flames(phase, scale, top).into_any_element(),
+            Self::Lightning => tab_lightning(phase, scale, top).into_any_element(),
             Self::Off => Empty.into_any_element(),
         }
     }
 }
 
-// Effects grow upward from the open edge of the selected tab.
+fn effect_rect_y(
+    bounds: &Bounds<gpui_kit::Pixels>,
+    height: gpui_kit::Pixels,
+    top: bool,
+) -> gpui_kit::Pixels {
+    if top {
+        bounds.top()
+    } else {
+        tab_effect_y(bounds, height)
+    }
+}
+
 pub(crate) fn tab_effect_y(
     bounds: &Bounds<gpui_kit::Pixels>,
     depth: gpui_kit::Pixels,
@@ -85,7 +96,7 @@ pub(crate) fn tab_effect_y(
     bounds.bottom() - depth
 }
 
-pub(crate) fn tab_wave(phase: f32, accent: Hsla, scale: f32) -> impl IntoElement {
+pub(crate) fn tab_wave(phase: f32, accent: Hsla, scale: f32, top: bool) -> impl IntoElement {
     canvas(
         |_, _, _| (),
         move |bounds, (), window, cx| {
@@ -107,7 +118,10 @@ pub(crate) fn tab_wave(phase: f32, accent: Hsla, scale: f32) -> impl IntoElement
                 let height = px(11. * scale * crest);
                 window.paint_quad(fill(
                     Bounds::new(
-                        point(bounds.left() + px(left), tab_effect_y(&bounds, height)),
+                        point(
+                            bounds.left() + px(left),
+                            effect_rect_y(&bounds, height, top),
+                        ),
                         size(px(right - left), height),
                     ),
                     accent.opacity(0.2 + 0.55 * crest),
@@ -119,7 +133,7 @@ pub(crate) fn tab_wave(phase: f32, accent: Hsla, scale: f32) -> impl IntoElement
     .size_full()
 }
 
-fn tab_fast_line(phase: f32, scale: f32) -> impl IntoElement {
+fn tab_fast_line(phase: f32, scale: f32, top: bool) -> impl IntoElement {
     canvas(
         |_, _, _| (),
         move |bounds, (), window, cx| {
@@ -179,7 +193,10 @@ fn tab_fast_line(phase: f32, scale: f32) -> impl IntoElement {
                         continue;
                     }
                     let quad = Bounds::new(
-                        point(bounds.left() + px(x), tab_effect_y(&bounds, px(depth))),
+                        point(
+                            bounds.left() + px(x),
+                            effect_rect_y(&bounds, px(depth), top),
+                        ),
                         size(px(step), px(depth)),
                     );
                     visible_hotspot |= heat > 0.5 && quad.intersects(&clip);
