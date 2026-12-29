@@ -874,6 +874,14 @@ impl TerminalView {
         terminal: &Entity<Self>,
         cx: &mut AsyncWindowContext,
     ) -> anyhow::Result<()> {
+        wait_for_terminal_with_timeout(
+            terminal,
+            cx,
+            "No fixture shell prompt",
+            Duration::from_secs(15),
+            |view| at_end(view, ">") && sized_columns(view).is_some(),
+        )
+        .await?;
         let fixture = tempfile::tempdir()?;
         let path = fixture.path().join("snippets.json");
         let template = "echo {{value}}";
@@ -909,10 +917,6 @@ impl TerminalView {
             );
             Ok::<_, anyhow::Error>(())
         })??;
-        wait_for_terminal(terminal, cx, "No fixture shell prompt", |view| {
-            at_end(view, ">")
-        })
-        .await?;
         // Dispatch Enter in the same turn to cover delayed ConPTY echo.
         type_letters(cx, "ver", true)?;
         wait_for_terminal(terminal, cx, "Unsaved command was not learned", |view| {
@@ -1006,13 +1010,36 @@ async fn wait_for_terminal(
     message: &str,
     check: impl Fn(&TerminalView) -> bool,
 ) -> anyhow::Result<()> {
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    wait_for_terminal_with_timeout(terminal, cx, message, Duration::from_secs(5), check).await
+}
+
+async fn wait_for_terminal_with_timeout(
+    terminal: &Entity<TerminalView>,
+    cx: &mut AsyncWindowContext,
+    message: &str,
+    timeout: Duration,
+    check: impl Fn(&TerminalView) -> bool,
+) -> anyhow::Result<()> {
+    let deadline = Instant::now() + timeout;
     loop {
         crate::workspace_smoke::painted(cx).await?;
         if cx.update(|_, cx| check(terminal.read(cx)))? {
             return Ok(());
         }
-        anyhow::ensure!(std::time::Instant::now() < deadline, "{message}");
+        if Instant::now() >= deadline {
+            return cx.update(|_, cx| {
+                let terminal = terminal.read(cx);
+                let viewport = terminal.frame.borrow().viewport;
+                anyhow::bail!(
+                    "{message} after {timeout:?} (session open: {}, disconnected: {}, status: {:?}, grid: {:?}, cursor: {:?})",
+                    terminal.session.is_some(),
+                    terminal.disconnected,
+                    terminal.status.as_deref(),
+                    viewport.map(|grid| (grid.columns, grid.rows)),
+                    viewport.and_then(|grid| grid.cursor)
+                )
+            })?;
+        }
     }
 }
 

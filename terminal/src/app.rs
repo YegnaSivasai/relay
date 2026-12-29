@@ -537,7 +537,7 @@ pub(super) fn run() {
                         }
                     });
                     if !restored {
-                        let profile = if let Some(directory) = directory {
+                        let mut profile = if let Some(directory) = directory {
                             let mut profile = workspace.profiles.default_profile().clone();
                             // cmd.exe falls back to the Windows directory for UNC paths.
                             if cfg!(windows)
@@ -553,6 +553,10 @@ pub(super) fn run() {
                         } else {
                             workspace.default_launch_profile()
                         };
+                        if workspace_smoke {
+                            // Use a short cmd prompt independent of the runner's PROMPT and cwd.
+                            profile.env.insert("PROMPT".into(), "$G".into());
+                        }
                         let split_profile =
                             (split && !smoke && !workspace_smoke).then(|| profile.clone());
                         workspace.new_tab(profile, smoke, window, cx);
