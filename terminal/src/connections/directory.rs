@@ -313,31 +313,35 @@ impl Workspace {
                     )
                 });
             let header = header.when(!self.profiles_open && builtin, |row| {
-                broadcast::plain_rows::track(row, broadcast::plain_rows::Part::ConnectionFolder, cx)
+                crate::panel_layout::track(row, crate::panel_layout::Part::ConnectionFolder, cx)
             });
-            let section = div()
-                .flex()
-                .flex_col()
-                .gap(ui::space::XS)
-                .child(header)
-                .when(!collapsed && !rows.is_empty(), |section| {
-                    section.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .px(ui::space::SM)
-                            .gap(ui::space::XS)
-                            .children(rows.into_iter().map(|(managed, profile)| {
-                                self.connection_row(
-                                    profile,
-                                    managed,
-                                    selected == Some((managed, profile.id.as_str())),
-                                    narrow,
-                                    cx,
-                                )
-                            })),
-                    )
-                });
+            let section = if self.profiles_open {
+                div()
+            } else {
+                ui::settings_surface(cx).p(ui::space::SM)
+            }
+            .flex()
+            .flex_col()
+            .gap(ui::space::XS)
+            .child(header)
+            .when(!collapsed && !rows.is_empty(), |section| {
+                section.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .px(ui::space::SM)
+                        .gap(ui::space::XS)
+                        .children(rows.into_iter().map(|(managed, profile)| {
+                            self.connection_row(
+                                profile,
+                                managed,
+                                selected == Some((managed, profile.id.as_str())),
+                                narrow,
+                                cx,
+                            )
+                        })),
+                )
+            });
             drawer = drawer.child(section);
         }
         if !searching && !hidden.is_empty() {

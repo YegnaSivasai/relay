@@ -157,7 +157,8 @@ impl Workspace {
             .iter()
             .map(|run| format!("{} · {} clusters", run.plan.label(), run.rows.len()))
             .collect();
-        let sidebar = div()
+        let sidebar = ui::sidebar_card(cx)
+            .map(|panel| crate::panel_layout::track_sidebar(panel, "Cluster sidebar", cx))
             .flex()
             .flex_col()
             .flex_none()
@@ -165,7 +166,6 @@ impl Workspace {
             .min_h_0()
             .p(ui::space::SM)
             .gap(ui::space::SM)
-            .child(ui::preference_heading("Clusters", cx))
             .children(
                 self.kubernetes_filter
                     .as_ref()

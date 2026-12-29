@@ -1,4 +1,4 @@
-use crate::broadcast::plain_rows::{self, Part};
+use crate::panel_layout::{self, Part};
 use crate::ui::RelayStyle as _;
 use crate::*;
 
@@ -153,11 +153,7 @@ impl CommandLibrary {
 
     fn editor(&self, cx: &mut Context<Self>) -> Div {
         let existing = matches!(self.editing, Some(Edit::Existing(_)));
-        div()
-            .flex()
-            .flex_col()
-            .gap(ui::space::SM)
-            .child(ui::preference_heading("My commands", cx))
+        ui::preference_stack()
             .child(ui::preference_field(
                 cx,
                 if existing {
@@ -227,24 +223,48 @@ impl CommandLibrary {
         let copy = command;
         let edit = template.clone();
         let delete = template.clone();
-        div()
-            .flex()
-            .flex_col()
-            .gap(ui::space::SM)
-            .child(ui::preference_heading("Command preview", cx))
+        ui::preference_stack()
             .children(self.fields.iter().map(|(name, input)| {
                 ui::setting_row(
                     cx,
                     name.clone(),
-                    "Enter a value to substitute in the command.",
+                    "Replaces the placeholder in the command.",
                     ui::preference_control(ui::input(input).aria_label(name.clone())),
                 )
             }))
-            .child(plain_rows::track(
-                div()
-                    .py(ui::space::XS)
-                    .font_family(ui::tokens::CODE_FONT)
-                    .child(preview),
+            .child(panel_layout::track(
+                ui::settings_card(cx)
+                    .flex()
+                    .flex_col()
+                    .gap(ui::space::SM)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .caption_text()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("PowerShell"),
+                            )
+                            .child(
+                                ui::button("command-library-copy")
+                                    .ghost()
+                                    .icon(Icon::new(IconName::Copy))
+                                    .tooltip("Copy command")
+                                    .accessibility_label("Copy command")
+                                    .disabled(copy.is_none())
+                                    .on_click(move |_, _, cx| {
+                                        if let Some(command) = &copy {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                command.to_string(),
+                                            ));
+                                        }
+                                    }),
+                            ),
+                    )
+                    .child(ui::code_output(cx).min_w_0().child(preview)),
                 Part::CommandPreview,
                 cx,
             ))
@@ -285,19 +305,6 @@ impl CommandLibrary {
                                     });
                                 }
                             })),
-                    )
-                    .child(
-                        ui::button("command-library-copy")
-                            .outline()
-                            .label("Copy")
-                            .disabled(copy.is_none())
-                            .on_click(move |_, _, cx| {
-                                if let Some(command) = &copy {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        command.to_string(),
-                                    ));
-                                }
-                            }),
                     )
                     .when(entry.group == MY_COMMANDS, |actions| {
                         actions
@@ -350,21 +357,20 @@ impl Render for CommandLibrary {
                 .as_ref()
                 .map(|entry| self.preview(entry, window, cx))
         };
-        div()
-            .flex()
-            .flex_col()
-            .gap(ui::space::XS)
-            .child(ui::preference_heading("Browse commands", cx))
+        ui::preference_stack()
+            .size_full()
+            .min_h_0()
+            .min_w_0()
             .child(ui::setting_row(
                 cx,
                 "Search commands",
-                "Filter by command name or template.",
+                "Search by name or template.",
                 ui::preference_control(ui::search(&self.search, "Search commands")),
             ))
             .child(ui::setting_row(
                 cx,
                 "Group",
-                "Limit the list to a group or choose My commands to manage saved entries.",
+                "Edit saved entries in My commands.",
                 ui::toolbar(cx)
                     .justify_end()
                     .child(self.group_picker(cx))
@@ -377,16 +383,20 @@ impl Render for CommandLibrary {
                             })),
                     ),
             ))
-            .child(ui::preference_heading("Commands", cx).mt(ui::space::SM))
             .child(
                 div()
-                    .max_h(px(340.))
+                    .flex_1()
+                    .min_h(px(132.))
+                    .flex()
+                    .flex_col()
+                    .gap(ui::space::XS)
                     .when(entries.is_empty(), |list| {
                         list.child(ui::empty_state(cx).child("No matching commands"))
                     })
                     .children(entries.into_iter().enumerate().map(|(index, entry)| {
                         let selected = self.selected.as_ref() == Some(&entry);
-                        div()
+                        ui::settings_card(cx)
+                            .flex_none()
                             .flex()
                             .items_center()
                             .justify_between()
@@ -394,7 +404,10 @@ impl Render for CommandLibrary {
                             .py(ui::density(cx).control_gap())
                             .cursor_pointer()
                             .hover(|style| style.bg(cx.theme().secondary_hover))
-                            .when(selected, |row| row.bg(cx.theme().secondary))
+                            .when(selected, |row| {
+                                row.bg(cx.theme().ring.opacity(0.14))
+                                    .border_color(cx.theme().ring)
+                            })
                             .child(
                                 div()
                                     .flex()
@@ -426,7 +439,7 @@ impl Render for CommandLibrary {
                                     .child(entry.group),
                             )
                             .when(!selected && index == 1, |row| {
-                                plain_rows::track(row, Part::CommandEntry, cx)
+                                panel_layout::track(row, Part::CommandEntry, cx)
                             })
                             .id(("command-library-entry", index))
                             .on_click(cx.listener(move |view, _, window, cx| {
@@ -434,11 +447,11 @@ impl Render for CommandLibrary {
                                 view.choose(entry.clone(), window, cx);
                             }))
                     }))
-                    .map(|list| plain_rows::track(list, Part::CommandList, cx))
+                    .map(|list| panel_layout::track(list, Part::CommandList, cx))
                     .id("command-library-list")
                     .overflow_y_scroll(),
             )
-            .children(details.map(|panel| panel.mt(ui::density(cx).section_gap())))
+            .children(details.map(|panel| panel.flex_none()))
             .children(
                 self.status
                     .clone()

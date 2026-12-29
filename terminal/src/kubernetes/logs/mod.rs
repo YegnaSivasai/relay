@@ -329,7 +329,7 @@ impl Workspace {
                 .then_some("No pods found. Check the namespace and select Find pods.")
         };
         let workspace = cx.entity().downgrade();
-        broadcast::plain_rows::track(div(), broadcast::plain_rows::Part::LiveLogsPanel, cx)
+        crate::panel_layout::track(div(), crate::panel_layout::Part::LiveLogsPanel, cx)
             .flex()
             .flex_col()
             .flex_1()

@@ -36,6 +36,13 @@ impl Render for KubernetesSidebarDrag {
     }
 }
 
+const SIDEBAR_HANDLE_WIDTH: Pixels = px(6.);
+
+fn sidebar_width_bounds(viewport: Pixels) -> (Pixels, Pixels) {
+    let max = (viewport * 0.55).min(px(520.));
+    (px(150.).min(max), max)
+}
+
 pub(crate) const MIN_KUBERNETES_COLUMN_WIDTH: Pixels = px(320.);
 
 #[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]

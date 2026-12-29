@@ -1,5 +1,6 @@
 //! Kubernetes context selection, command entry, and dashboard controls.
 
+use super::{SIDEBAR_HANDLE_WIDTH, sidebar_width_bounds};
 use crate::*;
 
 impl Workspace {
@@ -8,13 +9,11 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let border = cx.theme().border;
         let running = self
             .kubernetes_run
             .as_ref()
             .is_some_and(KubernetesRun::running);
-        let max_width = (window.viewport_size().width * 0.55).min(px(520.));
-        let min_width = px(150.).min(max_width);
+        let (min_width, max_width) = sidebar_width_bounds(window.viewport_size().width);
         let width = self.kubernetes_sidebar_width.clamp(min_width, max_width);
         let (sidebar, can_run) = self.kubernetes_sidebar(running, width, cx);
         let divider = div()
@@ -36,13 +35,16 @@ impl Workspace {
                 cx.stop_propagation();
                 cx.notify();
             }))
-            .w(px(5.))
+            .w(SIDEBAR_HANDLE_WIDTH)
             .flex_none()
-            .border_l_1()
-            .border_color(border)
+            .ml(-SIDEBAR_HANDLE_WIDTH * 0.5)
+            .mr(SIDEBAR_HANDLE_WIDTH * 0.5)
+            .my(ui::space::SM)
+            .rounded_full()
             .occlude()
+            .map(|handle| crate::workspace_smoke::track_edge(handle, "Kubernetes sidebar", cx))
             .cursor_col_resize()
-            .hover(|style| style.bg(cx.theme().ring))
+            .hover(|style| style.bg(cx.theme().ring.opacity(0.50)))
             .on_drag(
                 KubernetesSidebarDrag {
                     width,
@@ -145,6 +147,7 @@ impl Workspace {
                     .flex()
                     .flex_col()
                     .overflow_hidden()
+                    .pt(ui::space::SM)
                     .child(
                         div()
                             .flex()

@@ -1,5 +1,53 @@
 use super::*;
 
+#[derive(Default)]
+pub(crate) struct SharedTextPaint {
+    output: std::cell::Cell<bool>,
+    timestamp: std::cell::RefCell<Option<String>>,
+    suggestion: std::cell::Cell<bool>,
+}
+
+impl Global for SharedTextPaint {}
+
+pub(super) fn record_shared_text(text: &str, cx: &App) {
+    let Some(probe) = cx.try_global::<SharedTextPaint>() else {
+        return;
+    };
+    if text == "relaysplit" {
+        probe.output.set(true);
+    }
+    if matches!(text.as_bytes(), [h1, h2, b':', m1, m2, b':', s1, s2]
+        if [h1, h2, m1, m2, s1, s2].into_iter().all(u8::is_ascii_digit))
+    {
+        probe.timestamp.replace(Some(text.to_owned()));
+    }
+    if text == "ho relaysplit" {
+        probe.suggestion.set(true);
+    }
+}
+
+pub(crate) fn verify_shared_text(cx: &mut App) -> anyhow::Result<String> {
+    let probe = cx.remove_global::<SharedTextPaint>();
+    let timestamp = probe.timestamp.into_inner();
+    anyhow::ensure!(
+        probe.output.get() && timestamp.is_some() && probe.suggestion.get(),
+        "Shared paint missing output={}, timestamp={}, suggestion={}",
+        probe.output.get(),
+        timestamp.is_some(),
+        probe.suggestion.get()
+    );
+    timestamp.ok_or_else(|| anyhow::anyhow!("Missing painted timestamp"))
+}
+
+pub(crate) fn verify_hidden_timestamp(cx: &mut App) -> anyhow::Result<()> {
+    let probe = cx.remove_global::<SharedTextPaint>();
+    anyhow::ensure!(
+        probe.output.get() && probe.timestamp.into_inner().is_none() && probe.suggestion.get(),
+        "Turning off timestamps changed the output or suggestions, or still painted a timestamp"
+    );
+    Ok(())
+}
+
 fn marker_row(frame: &Frame) -> Option<usize> {
     frame
         .cells

@@ -263,7 +263,7 @@ impl Workspace {
                 })
         };
         [
-            plain_rows::track(div(), Part::ContextPicker, cx)
+            panel_layout::track(div(), Part::ContextPicker, cx)
                 .flex()
                 .items_center()
                 .gap(ui::space::XS)
@@ -274,7 +274,7 @@ impl Workspace {
                         .child(ui::input(&manager.context).aria_label("Kubernetes context")),
                 )
                 .into_any_element(),
-            plain_rows::track(div(), Part::NamespacePicker, cx)
+            panel_layout::track(div(), Part::NamespacePicker, cx)
                 .flex()
                 .items_center()
                 .gap(ui::space::XS)
@@ -320,7 +320,7 @@ impl Workspace {
         }
         let remote = manager.remote.clone();
         let ports = ports.to_vec();
-        plain_rows::track(div(), Part::DestinationPicker, cx)
+        panel_layout::track(div(), Part::DestinationPicker, cx)
             .flex()
             .items_center()
             .gap(ui::space::XS)

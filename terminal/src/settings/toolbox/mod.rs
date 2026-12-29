@@ -1,4 +1,4 @@
-use crate::broadcast::plain_rows::{self, Part};
+use crate::panel_layout::{self, Part};
 use crate::*;
 
 mod calculators;
@@ -139,11 +139,10 @@ impl Toolbox {
 
     fn network_panel(&self, cx: &mut Context<Self>) -> Div {
         ui::preference_stack()
-            .child(ui::preference_heading("Target", cx))
             .child(ui::preference_field(
                 cx,
                 "Host name or address",
-                "Check reachability with Ping or trace the route to this host.",
+                "",
                 &self.host,
             ))
             .child(ui::preference_actions(cx).children(
@@ -166,23 +165,22 @@ impl Toolbox {
 
     fn subnet_panel(&self, cx: &mut Context<Self>) -> Div {
         ui::preference_stack()
-            .child(ui::preference_heading("IPv4 network", cx))
             .child(ui::preference_field(
                 cx,
                 "Address with prefix or netmask",
-                "Enter an IPv4 network such as 192.168.1.0/24.",
+                "Example: 192.168.1.0/24",
                 &self.subnet,
             ))
             .child(ui::preference_field(
                 cx,
                 "Membership address (optional)",
-                "Check whether an IPv4 address belongs to this network.",
+                "Check if this IP is in the network.",
                 &self.member,
             ))
             .child(ui::preference_field(
                 cx,
                 "Split prefix (optional)",
-                "Use a longer prefix to divide the network into smaller subnets.",
+                "Use a longer prefix for smaller subnets.",
                 &self.split,
             ))
             .child(
@@ -207,11 +205,10 @@ impl Toolbox {
     fn api_panel(&self, cx: &mut Context<Self>) -> Div {
         let entity = cx.entity().downgrade();
         ui::preference_stack()
-            .child(ui::preference_heading("HTTP request", cx))
             .child(ui::setting_row(
                 cx,
                 "Method",
-                "Choose the HTTP method for this request.",
+                "",
                 ui::button("api-method")
                     .outline()
                     .label(self.method)
@@ -230,25 +227,25 @@ impl Toolbox {
             .child(ui::preference_field(
                 cx,
                 "Request URL",
-                "Enter the complete URL, including http:// or https://.",
+                "Include http:// or https://.",
                 &self.url,
             ))
             .child(ui::setting_row(
                 cx,
                 "Headers",
-                "Enter one header per line, such as Accept: application/json.",
+                "One per line, e.g. Accept: application/json.",
                 ui::preference_control(Textarea::new(&self.headers).aria_label("Request headers")),
             ))
             .child(ui::setting_row(
                 cx,
                 "Request body",
-                "Enter the data to send with the request.",
+                "",
                 ui::preference_control(Textarea::new(&self.body).aria_label("Request body")),
             ))
             .child(ui::setting_row(
                 cx,
                 "Follow redirects",
-                "Continue to the new URL when the server redirects the request.",
+                "",
                 ui::switch("api-redirects")
                     .checked(self.redirects)
                     .accessibility_label("Follow redirects")
@@ -288,11 +285,10 @@ impl Toolbox {
 
     fn cron_panel(&self, cx: &mut Context<Self>) -> Div {
         ui::preference_stack()
-            .child(ui::preference_heading("Schedule", cx))
             .child(ui::preference_field(
                 cx,
                 "Cron expression",
-                "Enter minute, hour, day, month and weekday, or choose a preset.",
+                "Minute, hour, day, month, weekday.",
                 &self.schedule,
             ))
             .child(
@@ -313,7 +309,7 @@ impl Toolbox {
             .child(ui::preference_field(
                 cx,
                 "Command",
-                "Enter the command to include in the copied crontab line.",
+                "Included in the copied crontab line.",
                 &self.command,
             ))
             .child(
@@ -370,7 +366,7 @@ impl Render for Toolbox {
             Tool::Cron => self.cron_panel(cx),
         };
         ui::stack(cx)
-            .child(plain_rows::track(
+            .child(panel_layout::track(
                 panel,
                 Part::SettingsStack(self.tool.label()),
                 cx,
@@ -382,26 +378,24 @@ impl Render for Toolbox {
                 let copied = result.clone();
                 panel
                     .child(
-                        ui::page_header(cx)
-                            .child(ui::preference_heading("Result", cx).flex_1())
-                            .child(
-                                ui::button("copy-toolbox-result")
-                                    .ghost()
-                                    .label("Copy result")
-                                    .on_click(move |_, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            copied.to_string(),
-                                        ))
-                                    }),
-                            ),
+                        ui::page_header(cx).justify_end().child(
+                            ui::button("copy-toolbox-result")
+                                .ghost()
+                                .label("Copy result")
+                                .on_click(move |_, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        copied.to_string(),
+                                    ))
+                                }),
+                        ),
                     )
-                    .child(plain_rows::track(
-                        ui::code_output(cx).child(result),
+                    .child(panel_layout::track(
+                        ui::settings_card(cx).child(ui::code_output(cx).child(result)),
                         Part::ToolResult,
                         cx,
                     ))
             })
-            .map(|body| plain_rows::track(body, Part::SettingsStack("Tool results"), cx))
+            .map(|body| panel_layout::track(body, Part::SettingsStack("Tool results"), cx))
     }
 }
 

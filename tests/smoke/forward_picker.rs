@@ -52,14 +52,14 @@ fn seed(workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Workspa
 }
 
 fn controls(viewport: Size<Pixels>, cx: &App) -> anyhow::Result<[Bounds<Pixels>; 10]> {
-    let controls = plain_rows::forward_controls(cx)?;
+    let controls = panel_layout::forward_controls(cx)?;
     dropdown_smoke::check_controls(&controls, &LABELS, viewport)?;
     Ok(controls)
 }
 
 async fn verify_width(cx: &mut AsyncWindowContext, target: Size<Pixels>) -> anyhow::Result<()> {
     cx.update(|window, cx| {
-        plain_rows::begin(cx);
+        panel_layout::begin(cx);
         window.refresh();
     })?;
     resize_and_paint(cx, target).await?;

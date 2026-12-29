@@ -20,16 +20,18 @@ pub(crate) fn grid_size(
     bounds: Bounds<Pixels>,
     typography: TerminalTypography,
 ) -> crate::terminal_core::Size {
-    let bounds = grid_bounds(bounds, typography);
-    let cell = typography.cell;
+    cells_that_fit(grid_bounds(bounds, typography).size, typography.cell)
+}
+
+fn cells_that_fit(bounds: Size<Pixels>, cell: Size<Pixels>) -> crate::terminal_core::Size {
     crate::terminal_core::Size {
-        columns: ((bounds.size.width / cell.width) as u16).clamp(2, 500),
-        rows: ((bounds.size.height / cell.height) as u16).clamp(1, 300),
+        columns: ((bounds.width / cell.width) as u16).clamp(2, 500),
+        rows: ((bounds.height / cell.height) as u16).clamp(1, 300),
     }
 }
 
 #[path = "../../../tests/smoke/terminal.rs"]
-mod terminal_smoke;
+pub(crate) mod terminal_smoke;
 
 pub const SMOKE_MARKER: &str = "__RELAY_GPUI_SMOKE__";
 
@@ -83,6 +85,15 @@ fn line_fingerprint(cells: &[DisplayCell]) -> u64 {
         cell.character.hash(&mut hash);
     }
     hash.finish()
+}
+
+// Empty cells on the right change when a pane resizes, even if the command stays put.
+fn command_fingerprint(cells: &[DisplayCell]) -> u64 {
+    let end = cells
+        .iter()
+        .rposition(|cell| cell.character != ' ')
+        .map_or(0, |index| index + 1);
+    line_fingerprint(&cells[..end])
 }
 
 impl Frame {
@@ -164,7 +175,7 @@ impl Frame {
         let Some(view) = self.viewport else { return };
         let line = view.history_size + row;
         let cells = &self.cells[row * view.columns..(row + 1) * view.columns];
-        let fingerprint = line_fingerprint(cells);
+        let fingerprint = command_fingerprint(cells);
         while self
             .command_times
             .back()
@@ -226,8 +237,8 @@ impl Element for TerminalOverlay {
         cx: &mut App,
     ) {
         let mut frame = self.frame.borrow_mut();
-        let size = grid_size(bounds, frame.typography);
         let bounds = grid_bounds(bounds, frame.typography);
+        let size = cells_that_fit(bounds.size, frame.typography.cell);
         frame.bounds = Some(bounds);
         let desired = (size.columns, size.rows);
         if !frame.resizing
@@ -291,14 +302,16 @@ impl Element for TerminalOverlay {
                     underline: None,
                     strikethrough: None,
                 };
-                let line = window.text_system().shape_line(
-                    text.clone(),
-                    frame.typography.font_size_px(),
-                    &[run],
-                    Some(cell.width),
-                );
                 window.with_content_mask(Some(ContentMask { bounds: grid }), |window| {
-                    let _ = line.paint(origin, cell.height, TextAlign::Left, None, window, cx);
+                    paint_text_run(
+                        window,
+                        cx,
+                        origin,
+                        frame.typography,
+                        text.clone(),
+                        run,
+                        Some(cell.width),
+                    );
                 });
             }
             if !self.cursor_visible && view.cursor_blinking {
@@ -344,6 +357,31 @@ impl Render for TerminalGrid {
             },
         )
         .size_full()
+    }
+}
+
+fn paint_text_run(
+    window: &mut Window,
+    cx: &mut App,
+    origin: Point<Pixels>,
+    typography: TerminalTypography,
+    text: SharedString,
+    run: TextRun,
+    cell_width: Option<Pixels>,
+) {
+    let line = window
+        .text_system()
+        .shape_line(text, typography.font_size_px(), &[run], cell_width);
+    let painted = line.paint(
+        origin,
+        typography.cell.height,
+        TextAlign::Left,
+        None,
+        window,
+        cx,
+    );
+    if painted.is_ok() {
+        terminal_smoke::record_shared_text(&line.text, cx);
     }
 }
 
@@ -400,35 +438,30 @@ fn paint_grid(
                 if cells[view.columns - 10..]
                     .iter()
                     .any(|c| c.character != ' ' || c.background != default_background)
-                    || line_fingerprint(cells) != stamp.fingerprint
+                    || command_fingerprint(cells) != stamp.fingerprint
                 {
                     continue;
                 }
                 let run = TextRun {
                     len: stamp.label.len(),
-                    font: typography.font(),
+                    font: font.clone(),
                     color: Hsla::from(rgb(view.cursor_color)).opacity(0.7),
                     background_color: None,
                     underline: None,
                     strikethrough: None,
                 };
-                let line = window.text_system().shape_line(
-                    stamp.label.clone(),
-                    typography.font_size_px(),
-                    &[run],
-                    Some(typography.cell.width),
-                );
                 let origin = point(
                     bounds.origin.x + typography.cell.width * (view.columns - 8) as f32,
                     bounds.origin.y + typography.cell.height * row as f32,
                 );
-                let _ = line.paint(
-                    origin,
-                    typography.cell.height,
-                    TextAlign::Left,
-                    None,
+                paint_text_run(
                     window,
                     cx,
+                    origin,
+                    typography,
+                    stamp.label.clone(),
+                    run,
+                    Some(typography.cell.width),
                 );
             }
         }
@@ -593,19 +626,14 @@ fn paint_row(
                 }),
             strikethrough: None,
         };
-        let line = window.text_system().shape_line(
-            text.as_str().into(),
-            typography.font_size_px(),
-            &[run],
-            text.is_ascii().then_some(cell_size.width),
-        );
-        let _ = line.paint(
-            point(origin.x + cell_size.width * start as f32, origin.y),
-            cell_size.height,
-            TextAlign::Left,
-            None,
+        paint_text_run(
             window,
             cx,
+            point(origin.x + cell_size.width * start as f32, origin.y),
+            typography,
+            text.as_str().into(),
+            run,
+            text.is_ascii().then_some(cell_size.width),
         );
     }
 }

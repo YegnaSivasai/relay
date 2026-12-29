@@ -60,6 +60,12 @@ impl Render for ConnectionDividerDrag {
 }
 
 fn divider(drag: ConnectionDividerDrag, cx: &mut Context<Workspace>) -> impl IntoElement + use<> {
+    // Keep the original layout width, placing the splitter over the card edge.
+    let shift = match drag.target {
+        Sidebar::Settings => ui::space::SM + DIVIDER * 0.5,
+        Sidebar::ConnectionList => DIVIDER * 0.5,
+        Sidebar::ConnectionDrawer => -DIVIDER * 0.5,
+    };
     let ring = cx.theme().ring;
     let (id, label) = match drag.target {
         Sidebar::ConnectionDrawer => ("connections-drawer-divider", "Connections panel width"),
@@ -76,9 +82,12 @@ fn divider(drag: ConnectionDividerDrag, cx: &mut Context<Workspace>) -> impl Int
         .tab_index(0)
         .w(DIVIDER)
         .flex_none()
-        .border_l_1()
-        .border_color(cx.theme().border)
+        .ml(-shift)
+        .mr(shift)
+        .my(ui::space::SM)
+        .rounded_full()
         .occlude()
+        .map(|handle| crate::workspace_smoke::track_edge(handle, label, cx))
         .cursor_col_resize()
         .hover(move |style| style.bg(ring.opacity(0.50)))
         .focus_visible(move |style| style.bg(ring))
@@ -126,7 +135,6 @@ impl Workspace {
         available: Pixels,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let border = cx.theme().border;
         let editor = self.login_editor.as_ref();
         let max_list = available - MIN_EDITOR - DIVIDER;
         let side_by_side = max_list >= MIN_LIST;
@@ -156,8 +164,6 @@ impl Workspace {
                     .items_center()
                     .gap(ui::space::SM)
                     .p(ui::space::SM)
-                    .border_b_1()
-                    .border_color(border)
                     .child(div().flex_1().body_text(cx).child(notice.clone()))
                     .child(
                         ui::button("dismiss-import-notice")
@@ -193,18 +199,11 @@ impl Workspace {
             .min_w_0()
             .min_h_0();
         if side_by_side || (editor.is_none() && !narrow_details) {
-            let mut list = div()
+            let mut list = ui::sidebar_card(cx)
                 .min_h_0()
-                .min_w_0()
                 .flex()
                 .flex_col()
-                .when(self.profiles_open, |list| {
-                    list.p(ui::density(cx).panel())
-                        .bg(cx.theme().secondary.opacity(0.28))
-                })
-                .when(!self.profiles_open && side_by_side, |list| {
-                    list.pr(ui::density(cx).panel())
-                })
+                .when(!self.profiles_open, |list| list.p(ui::space::SM))
                 .gap(ui::space::SM)
                 .when(side_by_side, |list| {
                     list.w(self.connection_list_width.clamp(MIN_LIST, max_list))
@@ -212,9 +211,9 @@ impl Workspace {
                 })
                 .when(!side_by_side, |list| list.flex_1())
                 .when(!self.profiles_open, |list| {
-                    broadcast::plain_rows::track(
+                    crate::panel_layout::track(
                         list,
-                        broadcast::plain_rows::Part::SettingsStack("Saved connections list"),
+                        crate::panel_layout::Part::SettingsStack("Saved connections list"),
                         cx,
                     )
                 })
@@ -284,8 +283,6 @@ impl Workspace {
                         div()
                             .px(ui::density(cx).panel())
                             .py(ui::density(cx).control_gap())
-                            .border_b_1()
-                            .border_color(border)
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(if editor.ec2 || editor.iam {
                                 "EC2 login"
@@ -309,7 +306,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let muted = cx.theme().muted_foreground;
-        let body = div()
+        let body = ui::settings_surface(cx)
             .id("connection-details")
             .flex_1()
             .min_w_0()
@@ -421,18 +418,13 @@ impl Workspace {
                                 ),
                         ),
                 )
-                .when(!fields.is_empty(), |body| {
-                    body.child(ui::preference_heading("Connection details", cx))
-                })
                 .children(fields.into_iter().map(|(label, value)| {
                     let description = match label {
-                        "Host" => "The server address used for this connection.",
-                        "Username" => "The account used to sign in.",
-                        "Baud rate" => "The serial line speed in bits per second.",
+                        "Baud rate" => "Bits per second.",
                         "Port" if matches!(&profile.transport, Transport::Serial { .. }) => {
-                            "The serial device on this computer."
+                            "Local serial device."
                         }
-                        _ => "The destination port on the server.",
+                        _ => "",
                     };
                     ui::setting_row(
                         cx,
@@ -486,8 +478,6 @@ impl Workspace {
                             .justify_between()
                             .px(ui::space::MD)
                             .py(ui::density(cx).control_gap())
-                            .border_b_1()
-                            .border_color(cx.theme().border)
                             .child(div().section_heading(cx).child("Connections"))
                             .child(
                                 ui::button("close-profile-drawer")

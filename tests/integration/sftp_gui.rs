@@ -5,7 +5,7 @@ use crate::{App, AsyncWindowContext, Bounds, Div, Global, Pixels, point, px, siz
 use gpui_kit::{AppContext, WindowOptions};
 
 use russh::{
-    Channel, ChannelId,
+    Channel, ChannelId, Pty,
     keys::{Algorithm, HashAlg, PrivateKey, PublicKey},
     server::{self, Auth, VerifiedPublicKey},
 };
@@ -27,6 +27,8 @@ type Received = Arc<Mutex<HashMap<SftpHandle, Vec<u8>>>>;
 const FILE: &str = "drop.txt";
 const FOLDER: &str = "drop folder";
 const NESTED_FILE: &str = "nested.txt";
+const NEW_FOLDER: &str = "relay-new-folder";
+const RENAMED: &str = "relay-renamed.txt";
 const FILE_BYTES: &[u8] = b"Windows native GPUI SFTP drop";
 const NESTED_BYTES: &[u8] = b"Nested file from Explorer";
 
@@ -63,6 +65,52 @@ impl server::Handler for Server {
         Ok(())
     }
 
+    async fn pty_request(
+        &mut self,
+        channel: ChannelId,
+        _: &str,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: &[(Pty, u32)],
+        session: &mut server::Session,
+    ) -> anyhow::Result<()> {
+        session.channel_success(channel)?;
+        Ok(())
+    }
+
+    async fn shell_request(
+        &mut self,
+        channel: ChannelId,
+        session: &mut server::Session,
+    ) -> anyhow::Result<()> {
+        session.channel_success(channel)?;
+        session.data(channel, b"relay SSH fixture> ".to_vec())?;
+        Ok(())
+    }
+
+    async fn exec_request(
+        &mut self,
+        channel: ChannelId,
+        command: &[u8],
+        session: &mut server::Session,
+    ) -> anyhow::Result<()> {
+        if !command
+            .windows(b"RELAY_HEALTH_V1".len())
+            .any(|chunk| chunk == b"RELAY_HEALTH_V1")
+        {
+            session.channel_failure(channel)?;
+            return Ok(());
+        }
+        session.channel_success(channel)?;
+        session.data(channel, b"RELAY_HEALTH_V1\nuptime 3602.5\nload 0.42\nmemory 4096 1024\ndisk 75%\ncpu 100 0 20 880 0 0 0 0\nRELAY_HEALTH_END\n".to_vec())?;
+        session.exit_status_request(channel, 0)?;
+        session.eof(channel)?;
+        session.close(channel)?;
+        Ok(())
+    }
+
     async fn subsystem_request(
         &mut self,
         channel: ChannelId,
@@ -84,7 +132,7 @@ impl server::Handler for Server {
 struct Files(Received, bool, bool);
 
 fn fixture_attrs(path: &[u8]) -> FileAttributes {
-    let directory = path == b"/files/drop folder";
+    let directory = matches!(path, b"/files/drop folder" | b"/files/relay-new-folder");
     FileAttributes {
         permissions: Some(if directory { 0o040755 } else { 0o100644 }),
         size: Some(match path {
@@ -128,10 +176,26 @@ impl Handler for Files {
             return Err(StatusCode::Eof);
         }
         let files = match handle.as_bytes() {
-            b"/files" => vec![
-                File::new("drop.txt", fixture_attrs(b"/files/drop.txt")),
-                File::new("drop folder", fixture_attrs(b"/files/drop folder")),
-            ],
+            b"/files" => {
+                let changes = self.0.lock().unwrap();
+                let mut entries = vec![File::new(FOLDER, fixture_attrs(b"/files/drop folder"))];
+                if changes.contains_key(&SftpHandle::from("/files/relay-new-folder")) {
+                    entries.push(File::new(
+                        NEW_FOLDER,
+                        fixture_attrs(b"/files/relay-new-folder"),
+                    ));
+                }
+                if !changes.contains_key(&SftpHandle::from("/files/.deleted")) {
+                    let name =
+                        if changes.contains_key(&SftpHandle::from("/files/relay-renamed.txt")) {
+                            RENAMED
+                        } else {
+                            FILE
+                        };
+                    entries.push(File::new(name, fixture_attrs(b"/files/drop.txt")));
+                }
+                entries
+            }
             b"/files/drop folder" => vec![File::new(
                 "nested.txt",
                 fixture_attrs(b"/files/drop folder/nested.txt"),
@@ -201,9 +265,41 @@ impl Handler for Files {
         path: SftpString,
         _: FileAttributes,
     ) -> Result<Status, StatusCode> {
-        if path.as_bytes() != b"/files/drop folder" {
+        match path.as_bytes() {
+            b"/files/drop folder" => {}
+            b"/files/relay-new-folder" if self.1 => {
+                self.0.lock().unwrap().insert(path.into(), Vec::new());
+            }
+            _ => return Err(StatusCode::PermissionDenied),
+        }
+        Ok(ok(id))
+    }
+
+    async fn rename(
+        &mut self,
+        id: u32,
+        old: SftpString,
+        new: SftpString,
+    ) -> Result<Status, StatusCode> {
+        if !self.1
+            || old.as_bytes() != b"/files/drop.txt"
+            || new.as_bytes() != b"/files/relay-renamed.txt"
+        {
             return Err(StatusCode::PermissionDenied);
         }
+        self.0.lock().unwrap().insert(new.into(), Vec::new());
+        Ok(ok(id))
+    }
+
+    async fn remove(&mut self, id: u32, path: SftpString) -> Result<Status, StatusCode> {
+        if !self.1 || path.as_bytes() != b"/files/relay-renamed.txt" {
+            return Err(StatusCode::PermissionDenied);
+        }
+        let mut changes = self.0.lock().unwrap();
+        changes
+            .remove(&SftpHandle::from("/files/relay-renamed.txt"))
+            .ok_or(StatusCode::NoSuchFile)?;
+        changes.insert(SftpHandle::from("/files/.deleted"), Vec::new());
         Ok(ok(id))
     }
 
@@ -264,12 +360,27 @@ fn windows_sftp_opens_inside_terminal_view() -> anyhow::Result<()> {
 
 #[derive(Default)]
 struct Layout {
+    surfaces: std::cell::RefCell<HashMap<&'static str, bool>>,
     split: std::cell::Cell<Option<[Bounds<Pixels>; 2]>>,
     entries: std::cell::RefCell<[Option<Bounds<Pixels>>; 2]>,
     fields_aligned: std::cell::RefCell<[bool; 2]>,
 }
 
 impl Global for Layout {}
+
+pub(super) fn track_surface(mut panel: Div, name: &'static str, cx: &App) -> Div {
+    use crate::panel_layout::matches_surface;
+    use gpui_kit::component::ActiveTheme;
+    if let Some(probe) = cx.try_global::<Layout>() {
+        let valid = match name {
+            "browser" => matches_surface(&mut panel, cx.theme().ring.opacity(0.10), true, cx),
+            "files" => matches_surface(&mut panel, cx.theme().sidebar, false, cx),
+            _ => matches_surface(&mut panel, cx.theme().secondary.opacity(0.45), true, cx),
+        };
+        probe.surfaces.borrow_mut().insert(name, valid);
+    }
+    panel
+}
 
 pub(crate) fn track_split(row: Div, cx: &App) -> Div {
     if !cx.has_global::<Layout>() {
@@ -315,12 +426,20 @@ pub(super) fn track_entry(row: Div, index: usize, cx: &App) -> Div {
 async fn measure(cx: &mut AsyncWindowContext, width: Pixels) -> anyhow::Result<Bounds<Pixels>> {
     let height = cx.update(|window, cx| {
         cx.set_global(Layout::default());
+        cx.set_global(crate::workspace_smoke::PanelEdges::default());
         window.refresh();
         window.viewport_size().height
     })?;
     crate::workspace_smoke::resize_and_paint(cx, size(width, height)).await?;
     cx.update(|window, cx| {
+        crate::workspace_smoke::require_edge(cx, "SFTP drawer")?;
+        crate::workspace_smoke::require_edge(cx, "SFTP")?;
         let probe = cx.global::<Layout>();
+        let surfaces = probe.surfaces.borrow();
+        for name in ["browser", "controls", "files"] {
+            anyhow::ensure!(surfaces.get(name) == Some(&true),
+                "SFTP {name} missing or incorrect panel color, radius or divider at {width:?}: {surfaces:?}");
+        }
         let Some([terminal, drawer]) = probe.split.get() else {
             anyhow::bail!("Missing embedded SFTP split at {width:?}");
         };
@@ -362,7 +481,7 @@ async fn check_resize(cx: &mut AsyncWindowContext) -> anyhow::Result<()> {
     let wide_width = crate::workspace_smoke::WIDE_WIDTH;
     let wide = measure(cx, wide_width).await?;
     cx.update(|window, cx| {
-        let start = point(wide.left() + px(2.), wide.center().y);
+        let start = point(wide.left() + px(3.), wide.center().y);
         window.dispatch_event(
             PlatformInput::MouseDown(MouseDownEvent {
                 position: start,
@@ -420,6 +539,65 @@ impl gpui_kit::Render for FixtureView {
     ) -> impl gpui_kit::IntoElement {
         self.0.clone()
     }
+}
+
+async fn check_file_actions(
+    browser: &gpui_kit::Entity<SftpBrowser>,
+    cx: &mut AsyncWindowContext,
+) -> anyhow::Result<()> {
+    for (step, expected) in [
+        ["drop folder", NEW_FOLDER, FILE].as_slice(),
+        ["drop folder", NEW_FOLDER, RENAMED].as_slice(),
+        ["drop folder", NEW_FOLDER].as_slice(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        cx.update(|window, cx| {
+            browser.update(cx, |browser, cx| match step {
+                0 => {
+                    browser.new_folder =
+                        Some(cx.new(|cx| {
+                            super::InputState::new(window, cx).default_value(NEW_FOLDER)
+                        }));
+                    browser.create_folder(window, cx);
+                }
+                1 => {
+                    browser.begin_rename(FILE.into(), window, cx);
+                    browser.rename.as_ref().unwrap().1.update(cx, |input, cx| {
+                        input.set_value(RENAMED, window, cx);
+                    });
+                    browser.apply_rename(window, cx);
+                }
+                _ => browser.delete_confirmed("/files", RENAMED.into(), false, window, cx),
+            });
+        })?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let done = cx.update(|_, cx| {
+                let browser = browser.read(cx);
+                !browser.busy
+                    && browser.directory.as_ref().is_some_and(|dir| {
+                        dir.entries.len() == expected.len()
+                            && expected
+                                .iter()
+                                .all(|name| dir.entries.iter().any(|entry| entry.name == *name))
+                    })
+            })?;
+            if done {
+                break;
+            }
+            anyhow::ensure!(
+                Instant::now() < deadline,
+                "SFTP listing did not update to {expected:?}"
+            );
+            cx.background_executor()
+                .timer(Duration::from_millis(50))
+                .await;
+        }
+        crate::workspace_smoke::painted(cx).await?;
+    }
+    Ok(())
 }
 
 fn run_fixture(download: bool, embedded: bool) -> anyhow::Result<()> {
@@ -488,33 +666,48 @@ fn run_fixture(download: bool, embedded: bool) -> anyhow::Result<()> {
             let _ = server::run_stream(config.clone(), socket, handler).await;
         }
     });
-    let connection = SshConnection::connect(SshOptions {
-        tofu_directory: None,
-        ec2_instance_connect: None,
-        host: "127.0.0.1".into(),
-        port,
-        user: "fixture".into(),
-        host_key_sha256: Some(pin),
-        identity_file: Some(key),
-        jump_hosts: vec![],
-        outbound_proxy: None,
-        proxy_command: None,
-        known_hosts: None,
-        agent: false,
-        pageant: false,
-        agent_forward: false,
-        x11: None,
-        reuse_key: None,
-        login_script: vec![],
-        keyboard_interactive: false,
-        socks_ports: vec![],
-        passphrase_env: None,
-        password_env: None,
-        saved_password: None,
-        saved_key_passphrase: None,
-        local_forwards: vec![],
-        remote_forwards: vec![],
-    })?;
+    let ssh_profile = embedded.then(|| {
+        let mut profile = crate::Profiles::default().default_profile().clone();
+        profile.transport = crate::Transport::Ssh(
+            serde_json::from_value(serde_json::json!({
+                "host": "127.0.0.1", "user": "fixture", "port": port,
+                "host_key_sha256": pin, "identity_file": key
+            }))
+            .expect("SSH fixture profile"),
+        );
+        profile
+    });
+    let connection = if embedded {
+        None
+    } else {
+        Some(SshConnection::connect(SshOptions {
+            tofu_directory: None,
+            ec2_instance_connect: None,
+            host: "127.0.0.1".into(),
+            port,
+            user: "fixture".into(),
+            host_key_sha256: Some(pin),
+            identity_file: Some(key),
+            jump_hosts: vec![],
+            outbound_proxy: None,
+            proxy_command: None,
+            known_hosts: None,
+            agent: false,
+            pageant: false,
+            agent_forward: false,
+            x11: None,
+            reuse_key: None,
+            login_script: vec![],
+            keyboard_interactive: false,
+            socks_ports: vec![],
+            passphrase_env: None,
+            password_env: None,
+            saved_password: None,
+            saved_key_passphrase: None,
+            local_forwards: vec![],
+            remote_forwards: vec![],
+        })?)
+    };
     let report = received.clone();
     let outcome = std::rc::Rc::new(std::cell::Cell::new(false));
     let outcome_in_app = outcome.clone();
@@ -551,6 +744,8 @@ fn run_fixture(download: bool, embedded: bool) -> anyhow::Result<()> {
             let installed = target.clone();
             let embedded_browser = std::rc::Rc::new(std::cell::OnceCell::new());
             let installed_browser = embedded_browser.clone();
+            let ssh_terminal = std::rc::Rc::new(std::cell::OnceCell::new());
+            let installed_terminal = ssh_terminal.clone();
             let browser_window = gpui_kit::open_window(
                 WindowOptions {
                     window_bounds: (explorer && download).then(|| {
@@ -577,22 +772,20 @@ fn run_fixture(download: bool, embedded: bool) -> anyhow::Result<()> {
                     let drop_target =
                         crate::explorer_drop::install(window, cx).expect("Windows drop target");
                     assert!(installed.set(drop_target).is_ok());
-                    if embedded {
-                        let view = cx.new(|cx| {
-                            crate::TerminalView::new(
-                                crate::Profiles::default().default_profile().clone(),
-                                false,
+                    if let Some(profile) = ssh_profile {
+                        let view =
+                            cx.new(|cx| crate::TerminalView::new(profile, false, window, cx));
+                        assert!(installed_terminal.set(view.clone()).is_ok());
+                        cx.new(|_| FixtureView(view.into()))
+                    } else {
+                        let browser = cx.new(|cx| {
+                            SftpBrowser::new(
+                                connection.expect("SFTP fixture connection"),
+                                None,
                                 window,
                                 cx,
                             )
                         });
-                        let browser = view.update(cx, |view, cx| {
-                            view.open_fixture_sftp(connection, window, cx)
-                        });
-                        assert!(installed_browser.set(browser).is_ok());
-                        cx.new(|_| FixtureView(view.into()))
-                    } else {
-                        let browser = cx.new(|cx| SftpBrowser::new(connection, None, window, cx));
                         assert!(installed_browser.set(browser.clone()).is_ok());
                         cx.new(|_| FixtureView(browser.into()))
                     }
@@ -601,7 +794,22 @@ fn run_fixture(download: bool, embedded: bool) -> anyhow::Result<()> {
             let executor = cx.background_executor().clone();
             cx.spawn(async move |cx| {
                 let (browser_window, _) = browser_window.await.expect("native SFTP window");
-                let browser = embedded_browser.get().expect("SFTP browser").clone();
+                let browser = if let Some(terminal) = ssh_terminal.get() {
+                    let mut window_cx = browser_window
+                        .update(cx, |_, window, cx| window.to_async(cx))
+                        .expect("SFTP window");
+                    match crate::TerminalView::verify_ssh_lifecycle(terminal, &mut window_cx).await
+                    {
+                        Ok(browser) => browser,
+                        Err(error) => {
+                            eprintln!("SSH lifecycle failed: {error:#}");
+                            cx.update(|cx| cx.quit());
+                            return;
+                        }
+                    }
+                } else {
+                    embedded_browser.get().expect("SFTP browser").clone()
+                };
                 let mut dispatched = false;
                 let mut reported_directory = false;
                 let mut stage_index = 0;
@@ -742,6 +950,13 @@ fn run_fixture(download: bool, embedded: bool) -> anyhow::Result<()> {
                                 break;
                             }
                             println!("SFTP divider, narrow rows and restored width passed");
+                            if let Err(error) = check_file_actions(&browser, &mut window_cx).await {
+                                eprintln!("SFTP file actions failed: {error:#}");
+                                break;
+                            }
+                            println!(
+                                "SFTP listing refreshed after folder creation, rename and delete"
+                            );
                         }
                         outcome_in_app.set(true);
                         // Allow the completion frame and its accessibility notifications to settle.
@@ -756,7 +971,7 @@ fn run_fixture(download: bool, embedded: bool) -> anyhow::Result<()> {
     if embedded {
         anyhow::ensure!(
             outcome.get(),
-            "Embedded SFTP failed to load or resize both entries"
+            "Embedded SSH and SFTP lifecycle fixture failed"
         );
         println!("Native terminal rendered its SFTP panel with both entries");
         return Ok(());

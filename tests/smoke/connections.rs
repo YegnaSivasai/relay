@@ -138,8 +138,8 @@ fn check_editor(cx: &App, split: bool) -> anyhow::Result<Bounds<Pixels>> {
         (true, [list, divider, editor]) => {
             anyhow::ensure!(
                 divider.size.width > px(0.)
-                    && close(list.right(), divider.left())
-                    && close(divider.right(), editor.left())
+                    && close(list.right(), divider.center().x)
+                    && close(list.right() + divider.size.width, editor.left())
                     && close(list.top(), editor.top()),
                 "Connections list and editor do not meet at the divider: {columns:?}"
             );
@@ -193,7 +193,9 @@ async fn check_editor_resize(
     workspace_smoke::resize_and_paint(cx, wide).await?;
     let (before, start) = cx.update(|_, cx| {
         let before = check_editor(cx, true)?;
-        let start = cx.global::<Probe>().columns.borrow()[1].center();
+        crate::workspace_smoke::require_edge(cx, "Connection list width")?;
+        let columns = cx.global::<Probe>().columns.borrow();
+        let start = point(columns[0].right(), columns[0].center().y);
         Ok::<_, anyhow::Error>((before, start))
     })??;
     reset_layout(cx)?;
@@ -305,6 +307,7 @@ connections-smoke = "Connections smoke folder"
             .get("connections divider")
             .copied()
             .ok_or_else(|| anyhow::anyhow!("Connections divider did not render"))?;
+        crate::workspace_smoke::require_edge(cx, "Connections panel width")?;
         let old = workspace.read(cx).connection_drawer_width;
         window.dispatch_event(
             PlatformInput::MouseDown(MouseDownEvent {

@@ -2,6 +2,8 @@ use crate::ui;
 use crate::ui::RelayStyle as _;
 #[path = "commands.rs"]
 pub(crate) mod commands;
+#[path = "links.rs"]
+mod links;
 use crate::appearance::{TabAnimation, TerminalTheme};
 use crate::profiles::{Profile, Transport};
 use crate::sftp_browser::SftpBrowser;
@@ -23,6 +25,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+use links::{BrowserRequest, web_link_at};
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
@@ -130,7 +133,7 @@ pub struct TerminalView {
     applied_theme: TerminalTheme,
     search_task: Option<Task<()>>,
     scroll_queue: Option<ScrollQueue>,
-    browser_request: Option<(usize, std::time::Instant)>,
+    browser_request: Option<BrowserRequest>,
     scroll_remainder: f32,
     scrollbar_visible: bool,
     scrollbar_dragging: bool,
@@ -564,11 +567,7 @@ impl TerminalView {
             if submitted && self.status.is_none() {
                 let mut frame = self.frame.borrow_mut();
                 frame.command_enter();
-                self.browser_request = frame.viewport.and_then(|v| {
-                    let (row, _, _) = v.cursor?;
-                    (v.display_offset == 0 && !v.mode.contains(TermMode::ALT_SCREEN))
-                        .then(|| (v.history_size + row + 1, std::time::Instant::now()))
-                });
+                self.browser_request = frame.viewport.and_then(BrowserRequest::after_enter);
             }
             self.reset_cursor_blink();
             cx.notify();
@@ -661,28 +660,10 @@ impl TerminalView {
                         std::mem::swap(&mut frame.cells, &mut cells);
                         view.commands.refresh_inline(&mut frame, cx);
                         frame.resolve_command_time();
-                        if let Some((first, started)) = view.browser_request {
-                            if started.elapsed() > std::time::Duration::from_secs(60)
-                                || viewport.mode.contains(TermMode::ALT_SCREEN)
-                            {
-                                view.browser_request = None;
-                            } else if viewport.display_offset == 0
-                                && let Some((cursor, _, _)) = viewport.cursor
-                                && let Some(rows) = frame.cells.get(
-                                    first.saturating_sub(viewport.history_size) * viewport.columns
-                                        ..cursor * viewport.columns,
-                                )
-                                && let Some(url) = aws_browser_link(rows, viewport.columns)
-                            {
-                                view.browser_request = None;
-                                if let Some(probe) =
-                                    cx.try_global::<crate::workspace_smoke::BrowserProbe>()
-                                {
-                                    probe.0.borrow_mut().push(url);
-                                } else {
-                                    cx.open_url(&url);
-                                }
-                            }
+                        if let Some(url) =
+                            BrowserRequest::poll(&mut view.browser_request, &frame.cells, viewport)
+                        {
+                            open_terminal_url(url, cx);
                         }
                         changed = true;
                         App::notify(cx, view.grid.entity_id());
@@ -972,18 +953,6 @@ impl TerminalView {
             self.focus.focus(window, cx);
         }
         cx.notify();
-    }
-
-    #[cfg(test)]
-    pub(crate) fn open_fixture_sftp(
-        &mut self,
-        connection: SshConnection,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Entity<SftpBrowser> {
-        self.ssh = Some(connection);
-        self.toggle_sftp(window, cx);
-        self.sftp.clone().expect("SFTP browser")
     }
 
     fn scroll_to_pointer(&mut self, pointer: Point<Pixels>, cx: &mut Context<Self>) {
@@ -1466,7 +1435,7 @@ impl Render for TerminalView {
                             && !viewport.mode.contains(TermMode::ALT_SCREEN)
                             && let Some(url) = web_link_at(&frame.cells, viewport.columns, index)
                         {
-                            cx.open_url(&url);
+                            open_terminal_url(url, cx);
                         }
                     }
                     view.scrollbar_dragging = false;
@@ -1795,9 +1764,7 @@ impl Render for TerminalView {
                         .flex_none()
                         .max_w(relative(0.55))
                         .h_full()
-                        .border_l_1()
-                        .border_color(cx.theme().sidebar_border)
-                        .bg(cx.theme().sidebar)
+                        .map(|drawer| crate::workspace_smoke::track_seam(drawer, "SFTP drawer", cx))
                         .child(browser.clone())
                         .child(
                             div()
@@ -1823,12 +1790,16 @@ impl Render for TerminalView {
                                 ))
                                 .absolute()
                                 .left_0()
-                                .top_0()
-                                .bottom_0()
-                                .w(px(4.))
+                                .top(ui::space::SM)
+                                .bottom(ui::space::SM)
+                                .rounded_full()
+                                .w(px(6.))
                                 .occlude()
+                                .map(|handle| {
+                                    crate::workspace_smoke::track_edge(handle, "SFTP", cx)
+                                })
                                 .cursor_col_resize()
-                                .hover(|style| style.bg(cx.theme().secondary_hover))
+                                .hover(|style| style.bg(cx.theme().ring.opacity(0.50)))
                                 .on_drag(
                                     SftpResize {
                                         terminal,
@@ -1891,84 +1862,12 @@ fn terminal_key_text(key: &Keystroke, application_cursor: impl FnOnce() -> bool)
     }
 }
 
-// Only follow the CLI's explicit browser handoff. Banners and ordinary links
-// remain clickable, and a partial network read must never launch a partial URL.
-fn aws_browser_link(cells: &[DisplayCell], columns: usize) -> Option<String> {
-    let mut prompted = false;
-    let mut line = String::new();
-    for row in cells.chunks_exact(columns) {
-        line.extend(row.iter().map(|cell| cell.character));
-        if row[columns - 1].flags.contains(CellFlags::WRAPLINE) {
-            continue;
-        }
-        let text = line.trim();
-        if prompted && !text.is_empty() {
-            let url = text.strip_prefix("https://")?;
-            let (host, path) = url.split_once('/')?;
-            if !host.split('.').all(|label| {
-                !label.is_empty()
-                    && label
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            }) || !text
-                .bytes()
-                .all(|b| b.is_ascii_graphic() && !matches!(b, b'\\' | b'"' | b'<' | b'>'))
-            {
-                return None;
-            }
-            let device = host.ends_with(".portal.amazonaws.com") && path == "#/device";
-            let authorize = host.starts_with("oidc.")
-                && host.ends_with(".amazonaws.com")
-                && path.starts_with("authorize?");
-            return (device || authorize).then(|| text.to_owned());
-        }
-        prompted |=
-            text.ends_with("open the following URL:") || text.ends_with("open the following URL.");
-        line.clear();
-    }
-    None
-}
-
-fn web_link_at(cells: &[DisplayCell], columns: usize, index: usize) -> Option<String> {
-    let separator = |cell: &DisplayCell| {
-        cell.character.is_whitespace()
-            || matches!(cell.character, '<' | '>' | '"' | '\'' | '`' | '\\')
-    };
-    if columns == 0 || separator(cells.get(index)?) {
-        return None;
-    }
-    let mut start = index;
-    while start > 0
-        && !separator(&cells[start - 1])
-        && (!start.is_multiple_of(columns) || cells[start - 1].flags.contains(CellFlags::WRAPLINE))
-    {
-        start -= 1;
-    }
-    let mut end = index + 1;
-    while end < cells.len()
-        && !separator(&cells[end])
-        && (!end.is_multiple_of(columns) || cells[end - 1].flags.contains(CellFlags::WRAPLINE))
-    {
-        end += 1;
-    }
-    let token: String = cells[start..end]
-        .iter()
-        .map(|cell| cell.character)
-        .collect();
-    let url = token
-        .trim_start_matches(['(', '[', '{'])
-        .trim_end_matches(['.', ',', ';', '!', ']', '}']);
-    let url = if url.ends_with(')') && url.matches(')').count() > url.matches('(').count() {
-        &url[..url.len() - 1]
+fn open_terminal_url(url: String, cx: &App) {
+    if let Some(probe) = cx.try_global::<crate::workspace_smoke::BrowserProbe>() {
+        probe.0.borrow_mut().push(url);
     } else {
-        url
-    };
-    let rest = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))?;
-    let host = rest.split(['/', '?', '#']).next()?;
-    (!host.is_empty() && !host.contains('@') && !url.chars().any(char::is_control))
-        .then(|| url.to_owned())
+        cx.open_url(&url);
+    }
 }
 
 fn word_range(cells: &[DisplayCell], columns: usize, index: usize) -> Option<(usize, usize)> {

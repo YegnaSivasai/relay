@@ -19,13 +19,16 @@ fn command(executable: &Path, placeholder: &str) -> OsString {
 
 pub(crate) fn enabled() -> io::Result<bool> {
     let executable = std::env::current_exe()?;
-    let user = RegKey::predef(HKEY_CURRENT_USER);
+    registered(&RegKey::predef(HKEY_CURRENT_USER), &executable)
+}
+
+fn registered(user: &RegKey, executable: &Path) -> io::Result<bool> {
     for (key, placeholder) in VERBS {
         match user
             .open_subkey(format!(r"{key}\command"))
             .and_then(|key| key.get_value::<OsString, _>(""))
         {
-            Ok(value) if value == command(&executable, placeholder) => {}
+            Ok(value) if value == command(executable, placeholder) => {}
             Ok(_) => return Ok(false),
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(error) => return Err(error),
@@ -39,6 +42,13 @@ const OPEN_WITH: &str = "OpenWithRelay";
 
 pub(crate) fn apply_default() -> io::Result<()> {
     let user = RegKey::predef(HKEY_CURRENT_USER);
+    if apply_preference(&user, &std::env::current_exe()?)? {
+        notify_explorer();
+    }
+    Ok(())
+}
+
+fn apply_preference(user: &RegKey, executable: &Path) -> io::Result<bool> {
     let wanted = match user
         .open_subkey(PREFERENCE)
         .and_then(|key| key.get_value::<u32, _>(OPEN_WITH))
@@ -47,29 +57,35 @@ pub(crate) fn apply_default() -> io::Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => true,
         Err(error) => return Err(error),
     };
-    if wanted && !enabled()? {
-        register(true)?;
+    if wanted && !registered(user, executable)? {
+        register(user, executable, true)?;
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 pub(crate) fn set_enabled(enabled: bool) -> io::Result<()> {
-    let (settings, _) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(PREFERENCE)?;
-    register(enabled)?;
+    let user = RegKey::predef(HKEY_CURRENT_USER);
+    save_preference(&user, &std::env::current_exe()?, enabled)?;
+    notify_explorer();
+    Ok(())
+}
+
+fn save_preference(user: &RegKey, executable: &Path, enabled: bool) -> io::Result<()> {
+    let (settings, _) = user.create_subkey(PREFERENCE)?;
+    register(user, executable, enabled)?;
     settings.set_value(OPEN_WITH, &u32::from(enabled))
 }
 
-fn register(enabled: bool) -> io::Result<()> {
-    let user = RegKey::predef(HKEY_CURRENT_USER);
+fn register(user: &RegKey, executable: &Path, enabled: bool) -> io::Result<()> {
     if enabled {
-        let executable = std::env::current_exe()?;
         let mut icon = OsString::from("\"");
-        icon.push(&executable);
+        icon.push(executable);
         icon.push("\",0");
         for (key, placeholder) in VERBS {
             let (verb, _) = user.create_subkey(key)?;
             let (subkey, _) = verb.create_subkey("command")?;
-            subkey.set_value("", &command(&executable, placeholder))?;
+            subkey.set_value("", &command(executable, placeholder))?;
             verb.set_value("", &"Open with Relay")?;
             verb.set_value("Icon", &icon)?;
         }
@@ -82,7 +98,14 @@ fn register(enabled: bool) -> io::Result<()> {
             }
         }
     }
-    // SAFETY: an association-change notification takes no item pointers.
-    unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None) };
     Ok(())
 }
+
+fn notify_explorer() {
+    // SAFETY: an association-change notification takes no item pointers.
+    unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None) };
+}
+
+#[cfg(test)]
+#[path = "../../../tests/unit/explorer.rs"]
+mod tests;

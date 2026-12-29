@@ -20,14 +20,14 @@ struct Probe {
 impl Global for Probe {}
 
 /// Exercise the normal form and list layout without opening listeners or running kubectl.
-pub(crate) async fn check_plain_rows(
+pub(crate) async fn check_forward_layout(
     workspace: &Entity<Workspace>,
     kube: bool,
     cx: &mut AsyncWindowContext,
 ) -> anyhow::Result<()> {
     let (stop, _receiver) = mpsc::channel();
     let saved = cx.update(|_, cx| {
-        plain_rows::begin(cx);
+        panel_layout::begin(cx);
         workspace.update(cx, |view, cx| {
             let manager = view
                 .forward_manager_mut(kube)
@@ -55,7 +55,7 @@ pub(crate) async fn check_plain_rows(
         })
     })?;
     let result = async {
-        plain_rows::verify_responsive(cx, Some(kube)).await?;
+        panel_layout::verify_responsive(cx, Some(kube)).await?;
         if kube {
             picker::picker_smoke::verify(workspace, cx).await?;
         }

@@ -1,9 +1,9 @@
-//! Shared active-tab animation preferences and the slider dialog.
+//! Shared active-tab animation preferences and inline controls.
 
 use crate::ui::RelayStyle as _;
 use crate::*;
 use appearance::TabAnimation;
-use gpui_component::slider::{Slider, SliderState};
+use gpui_component::slider::{Slider, SliderEvent, SliderState};
 
 #[path = "../../../tests/smoke/tab_motion.rs"]
 pub(crate) mod smoke;
@@ -55,6 +55,7 @@ impl TabMotionSettings {
 
 pub(crate) struct TabMotionSliders {
     path: Option<PathBuf>,
+    save_error: Option<String>,
     effect: TabAnimation,
     size: Entity<SliderState>,
     speed: Entity<SliderState>,
@@ -78,10 +79,16 @@ impl TabMotionSliders {
                 .step(5.)
                 .default_value(f32::from(settings.speed))
         });
-        cx.observe(&size, |_, _, cx| cx.notify()).detach();
-        cx.observe(&speed, |_, _, cx| cx.notify()).detach();
+        for slider in [&size, &speed] {
+            cx.subscribe(slider, |view, _, event: &SliderEvent, cx| match event {
+                SliderEvent::Change(_) => cx.notify(),
+                SliderEvent::Release(_) => view.save(cx),
+            })
+            .detach();
+        }
         Self {
             path: None,
+            save_error: None,
             effect,
             size,
             speed,
@@ -96,8 +103,27 @@ impl TabMotionSliders {
         }
     }
 
-    fn select_effect(&mut self, effect: TabAnimation, cx: &mut Context<Self>) {
-        ui::update_if_changed(&mut self.effect, effect, || cx.notify());
+    fn save(&mut self, cx: &mut Context<Self>) {
+        let settings = self.settings(cx);
+        let result = self
+            .path
+            .clone()
+            .map_or_else(|| preference_path(PREFERENCE), Ok)
+            .and_then(|path| {
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                write_json(&path, &settings)
+            });
+        self.save_error = result
+            .err()
+            .map(|error| format!("Could not save tab animation settings: {error}"));
+        if self.save_error.is_none() {
+            cx.set_global(settings);
+            cx.set_global(self.effect);
+            cx.refresh_windows();
+        }
+        cx.notify();
     }
 }
 
@@ -137,71 +163,16 @@ impl Render for TabMotionSliders {
                     ),
             )
         };
-        div()
-            .flex()
-            .flex_col()
-            .gap(ui::space::XS)
-            .child(
-                div()
-                    .flex()
-                    .justify_end()
-                    .gap(ui::space::SM)
-                    .child(
-                        connections_smoke::track(div(), "cancel tab animation", 0, cx).child(
-                            ui::button("cancel-tab-motion")
-                                .label("Cancel")
-                                .on_click(cx.listener(|view, _, window, cx| {
-                                    let settings = *cx.global::<TabMotionSettings>();
-                                    view.effect = *cx.global::<TabAnimation>();
-                                    view.size.update(cx, |state, cx| {
-                                        state.set_value(f32::from(settings.size), window, cx)
-                                    });
-                                    view.speed.update(cx, |state, cx| {
-                                        state.set_value(f32::from(settings.speed), window, cx)
-                                    });
-                                    cx.notify();
-                                })),
-                        ),
-                    )
-                    .child(
-                        connections_smoke::track(div(), "apply tab animation", 0, cx).child(
-                            ui::button("apply-tab-motion")
-                                .primary()
-                                .label("Apply")
-                                .on_click(cx.listener(|view, _, window, cx| {
-                                    let settings = view.settings(cx);
-                                    let result = view
-                                        .path
-                                        .clone()
-                                        .map_or_else(|| preference_path(PREFERENCE), Ok)
-                                        .and_then(|path| {
-                                            if let Some(parent) = path.parent() {
-                                                std::fs::create_dir_all(parent)?;
-                                            }
-                                            write_json(&path, &settings)
-                                        });
-                                    if let Err(error) = result {
-                                        crate::ui::toast(
-                                            window,
-                                            cx,
-                                            gpui_component::notification::NotificationType::Error,
-                                            &format!(
-                                                "Could not save tab animation settings: {error}"
-                                            ),
-                                        );
-                                        return;
-                                    }
-                                    cx.set_global(settings);
-                                    cx.set_global(view.effect);
-                                    cx.refresh_windows();
-                                })),
-                        ),
-                    ),
+        ui::preference_stack()
+            .children(
+                self.save_error
+                    .clone()
+                    .map(|message| ui::error_text(cx).child(message)),
             )
             .child(ui::setting_row(
                 cx,
-                "Effect",
-                "Preview an effect, then select Apply to save your changes.",
+                "Active tab animation",
+                "",
                 connections_smoke::track(div(), "tab animation effect", 0, cx).child(
                     ui::button("tab-motion-effect")
                         .outline()
@@ -216,7 +187,8 @@ impl Render for TabMotionSliders {
                                         .checked(effect == option)
                                         .on_click(move |_, _, cx| {
                                             let _ = controls.update(cx, |view, cx| {
-                                                view.select_effect(option, cx)
+                                                view.effect = option;
+                                                view.save(cx);
                                             });
                                         }),
                                 );
@@ -225,52 +197,42 @@ impl Render for TabMotionSliders {
                         }),
                 ),
             ))
-            .child(
-                div()
-                    .h(px(28.))
-                    .overflow_hidden()
-                    .rounded(ui::tokens::CONTROL_RADIUS)
-                    .bg(cx.theme().tab_active)
-                    .map(|preview| {
-                        if effect != TabAnimation::Off && !cx.reduce_motion() {
-                            preview
-                                .with_animation(
-                                    ("tab-motion-preview", effect as usize),
-                                    effect.animation(settings),
-                                    move |preview, phase| {
-                                        preview.child(effect.effect(
-                                            phase,
-                                            accent,
-                                            settings.scale(),
-                                        ))
-                                    },
-                                )
-                                .into_any_element()
-                        } else {
-                            let phase = if effect == TabAnimation::Lightning {
-                                0.12
+            .when(effect != TabAnimation::Off, |panel| {
+                panel.child(
+                    div()
+                        .h(px(28.))
+                        .overflow_hidden()
+                        .rounded(ui::tokens::CONTROL_RADIUS)
+                        .bg(cx.theme().tab_active)
+                        .map(|preview| {
+                            if !cx.reduce_motion() {
+                                preview
+                                    .with_animation(
+                                        ("tab-motion-preview", effect as usize),
+                                        effect.animation(settings),
+                                        move |preview, phase| {
+                                            preview.child(effect.effect(
+                                                phase,
+                                                accent,
+                                                settings.scale(),
+                                            ))
+                                        },
+                                    )
+                                    .into_any_element()
                             } else {
-                                0.5
-                            };
-                            preview
-                                .child(effect.effect(phase, accent, settings.scale()))
-                                .into_any_element()
-                        }
-                    }),
-            )
-            .child(row(
-                "Size",
-                "Adjust the size of the active tab effect.",
-                settings.size,
-                &self.size,
-                cx,
-            ))
-            .child(row(
-                "Speed",
-                "Control how quickly the effect moves.",
-                settings.speed,
-                &self.speed,
-                cx,
-            ))
+                                let phase = if effect == TabAnimation::Lightning {
+                                    0.12
+                                } else {
+                                    0.5
+                                };
+                                preview
+                                    .child(effect.effect(phase, accent, settings.scale()))
+                                    .into_any_element()
+                            }
+                        }),
+                )
+            })
+            .child(row("Size", "", settings.size, &self.size, cx))
+            .child(row("Speed", "", settings.speed, &self.speed, cx))
     }
 }

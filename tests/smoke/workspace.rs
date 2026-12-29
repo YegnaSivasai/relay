@@ -1,5 +1,5 @@
 use super::*;
-use crate::broadcast::plain_rows;
+use crate::panel_layout;
 
 #[cfg(windows)]
 #[path = "screen.rs"]
@@ -209,21 +209,74 @@ async fn choose_kubernetes_setting(
     connections_smoke::press(cx, keys).await
 }
 
+#[derive(Default)]
+pub(crate) struct PanelEdges(std::cell::RefCell<std::collections::HashMap<&'static str, bool>>);
+impl Global for PanelEdges {}
+
+// Inspect the resting style. Hover and keyboard focus may highlight the edge.
+pub(crate) fn track_edge<T: Styled>(mut handle: T, name: &'static str, cx: &App) -> T {
+    if let Some(probe) = cx.try_global::<PanelEdges>() {
+        let mut expected = div().rounded_full();
+        let style = handle.style();
+        let valid = style.border_widths == expected.style().border_widths
+            && style.background.is_none()
+            && style.corner_radii == expected.style().corner_radii;
+        probe.0.borrow_mut().insert(name, valid);
+    }
+    handle
+}
+
+pub(crate) fn track_seam<T: Styled>(mut panel: T, name: &'static str, cx: &App) -> T {
+    if let Some(probe) = cx.try_global::<PanelEdges>() {
+        let style = panel.style();
+        let clear = style.border_widths.left.is_none() && style.border_widths.right.is_none();
+        probe.0.borrow_mut().insert(name, clear);
+    }
+    panel
+}
+
+pub(crate) fn require_edge(cx: &App, name: &'static str) -> anyhow::Result<()> {
+    let edges = cx.global::<PanelEdges>().0.borrow();
+    anyhow::ensure!(
+        edges.get(name) == Some(&true),
+        "{name} resize edge missing, square, or showing a permanent divider: {edges:?}"
+    );
+    Ok(())
+}
+
+fn active_terminal(
+    workspace: &Workspace,
+    window: &Window,
+    cx: &App,
+) -> Option<Entity<TerminalView>> {
+    let tab = workspace.tabs.get(workspace.active)?.terminal()?;
+    let dock = tab.dock.read(cx);
+    let (_, id, _) = terminal_target(dock, window, cx, tab.last_focus.as_ref())?;
+    dock.panel(id)?.view().downcast::<TerminalView>().ok()
+}
+
 pub(super) fn run(test_workspace: Entity<Workspace>, window: &mut Window) {
     window.on_next_frame(move |window, cx| {
-        let view = test_workspace.read(cx);
-        let tab = view.tabs[view.active].terminal().unwrap();
-        let dock = tab.dock.read(cx);
-        let terminal = terminal_target(dock, window, cx, tab.last_focus.as_ref())
-            .and_then(|(_, id, _)| dock.panel(id))
-            .and_then(|panel| panel.view().downcast::<TerminalView>().ok());
-        let Some(terminal) = terminal else {
+        cx.set_global(PanelEdges::default());
+        let Some(terminal) = active_terminal(test_workspace.read(cx), window, cx) else {
             eprintln!("No fixture terminal");
             cx.quit();
             return;
         };
         window
             .spawn(cx, async move |cx| {
+                if let Ok(expected) = std::env::var("RELAY_EXPLORER_SMOKE_FOLDER") {
+                    let result =
+                        TerminalView::verify_working_directory(&terminal, &expected, cx).await;
+                    cx.update(|_, cx| {
+                        match result {
+                            Ok(()) => println!("GPUI Explorer folder opened in the shell"),
+                            Err(error) => eprintln!("GPUI Explorer folder smoke failed: {error:#}"),
+                        }
+                        cx.quit();
+                    })?;
+                    return Ok::<_, anyhow::Error>(());
+                }
                 let result = async {
                     TerminalView::verify_commands(&terminal, cx).await?;
                     crate::forwards::smoke::verify(&test_workspace, cx).await?;
@@ -239,7 +292,8 @@ pub(super) fn run(test_workspace: Entity<Workspace>, window: &mut Window) {
                         eprintln!("GPUI terminal fixture failed: {error:#}");
                         cx.quit();
                     }
-                })
+                })?;
+                Ok(())
             })
             .detach_and_log_err(cx);
     });
@@ -356,17 +410,19 @@ fn run_workspace(test_workspace: Entity<Workspace>, window: &mut Window) {
                                 cx.quit();
                                 return;
                             }
-                            let active = test_workspace.read(cx).active;
-                            let tab_count = test_workspace.read(cx).tabs.len();
+                            let original = test_workspace.read(cx).active;
+                            let last = test_workspace.read(cx).tabs.len() - 1;
+                            test_workspace.update(cx, |view, cx| view.select_tab(last, window, cx));
                             window.dispatch_event(key("ctrl-pagedown"), cx);
-                            let moved = test_workspace.read(cx).active == (active + 1) % tab_count;
+                            let wrapped_forward = test_workspace.read(cx).active == 0;
                             window.dispatch_event(key("ctrl-pageup"), cx);
-                            if !moved || test_workspace.read(cx).active != active {
-                                eprintln!("GPUI workspace tab keyboard navigation failed");
+                            if !wrapped_forward || test_workspace.read(cx).active != last {
+                                eprintln!("GPUI workspace tab keyboard wraparound failed");
                                 cx.quit();
                                 return;
                             }
-                            println!("GPUI workspace tab keyboard navigation wrapped and returned");
+                            test_workspace.update(cx, |view, cx| view.select_tab(original, window, cx));
+                            println!("GPUI workspace tab keyboard navigation wrapped in both directions");
                             let narrow = px(620.);
                             resize_and_check_tab_layout(test_workspace.clone(), window, cx, size(narrow, px(440.)), move |passed, window, cx| {
                                 if !passed {
@@ -441,7 +497,7 @@ fn run_workspace(test_workspace: Entity<Workspace>, window: &mut Window) {
 
 fn drag_sidebar(original: Pixels, delta: f32, window: &mut Window, cx: &mut App) {
     drag_divider(
-        point(original + px(2.5), px(160.)),
+        point(original, px(160.)),
         point(px(delta), px(0.)),
         window,
         cx,
@@ -501,7 +557,7 @@ async fn check_dashboard_resize(
             let probe = cx.global::<KubernetesCompareProbe>();
             probe.grid_rows.borrow_mut().clear();
             probe.grid_columns.borrow_mut().clear();
-            plain_rows::begin(cx);
+            panel_layout::begin(cx);
             if drag {
                 drag_sidebar(sidebar, -60., window, cx);
             }
@@ -509,7 +565,7 @@ async fn check_dashboard_resize(
         })?;
         resize_and_paint(cx, size(px(width), original.height)).await?;
         cx.update(|_, cx| {
-            plain_rows::check_dashboard(cx)?;
+            panel_layout::check_dashboard(cx)?;
             let probe = cx.global::<KubernetesCompareProbe>();
             let rows = probe.grid_rows.borrow();
             let cells = probe.grid_columns.borrow();
@@ -559,6 +615,11 @@ async fn check_dashboard_resize(
 }
 
 fn check_kubernetes_sidebar_drag(workspace: &Entity<Workspace>, window: &mut Window, cx: &mut App) {
+    if let Err(error) = require_edge(cx, "Kubernetes sidebar") {
+        eprintln!("GPUI {error}");
+        cx.quit();
+        return;
+    }
     let original = workspace.read(cx).kubernetes_sidebar_width;
     drag_sidebar(original, 46., window, cx);
     if workspace.read(cx).kubernetes_sidebar_width <= original {
@@ -642,7 +703,7 @@ async fn check_kubernetes_view_switches(
     // With no selected contexts, opening Live logs cannot start pod discovery.
     let selected = cx.update(|_, cx| {
         workspace.update(cx, |view, cx| {
-            plain_rows::begin(cx);
+            panel_layout::begin(cx);
             cx.notify();
             std::mem::take(&mut view.kubernetes_selected)
         })
@@ -655,9 +716,9 @@ async fn check_kubernetes_view_switches(
         (0, "Close Resources", [false, false]),
     ] {
         cx.update(|window, cx| {
-            let position = plain_rows::kubernetes_view_controls(cx)?[button];
+            let position = panel_layout::kubernetes_view_controls(cx)?[button];
             // Require fresh geometry and highlight observations after every click.
-            plain_rows::begin(cx);
+            panel_layout::begin(cx);
             cx.global::<KubernetesCompareProbe>()
                 .highlighted_views
                 .set(None);
@@ -667,7 +728,7 @@ async fn check_kubernetes_view_switches(
         painted(cx).await?;
         cx.update(|_, cx| {
             let highlights = cx.global::<KubernetesCompareProbe>().highlighted_views.get();
-            let panels = plain_rows::kubernetes_panels(cx);
+            let panels = panel_layout::kubernetes_panels(cx);
             anyhow::ensure!(
                 highlights == Some(expected) && panels == expected,
                 "After clicking {label}, expected [Resources, Live logs] = {expected:?}, highlights {highlights:?}, panels {panels:?}"
@@ -757,6 +818,8 @@ async fn verify_kubernetes_comparison(
             "Resize columns should be enabled by default"
         );
         let first = workspace.read(cx).kubernetes_column_bounds.borrow()[0];
+        require_edge(cx, "Kubernetes column seam")?;
+        require_edge(cx, "Kubernetes column")?;
         drag_first_column(first, window, cx);
         Ok::<_, anyhow::Error>(first.size.width)
     })??;
@@ -791,9 +854,26 @@ async fn verify_kubernetes_comparison(
         );
         Ok::<_, anyhow::Error>(())
     })??;
+    // Comparison layouts omit the result tabs. Render them before returning to the grid.
+    cx.update(|_, cx| {
+        panel_layout::begin(cx);
+        workspace.update(cx, |view, cx| {
+            view.kubernetes_view.layout = KubernetesResultLayout::Single;
+            cx.notify();
+        });
+    })?;
+    painted(cx).await?;
+    cx.update(|_, cx| panel_layout::check_result_tabs(cx, 4))??;
+    cx.update(|_, cx| {
+        workspace.update(cx, |view, cx| {
+            view.kubernetes_view.layout = KubernetesResultLayout::SideBySide;
+            cx.notify();
+        });
+    })?;
+    painted(cx).await?;
     choose_kubernetes_setting(cx, &["down", "down", "down", "down", "enter"]).await?;
     painted(cx).await?;
-    cx.update(|_, cx| plain_rows::begin(cx))?;
+    cx.update(|_, cx| panel_layout::begin(cx))?;
     choose_kubernetes_setting(cx, &["down", "down", "down", "enter"]).await?;
     painted(cx).await?;
     let saved: KubernetesView = read_json(&path)?;
@@ -812,7 +892,7 @@ async fn verify_kubernetes_comparison(
                     .is_some_and(|cells| cells.len() == 2)),
             "Four contexts did not render in a 2×2 grid"
         );
-        plain_rows::check_dashboard(cx)
+        panel_layout::check_dashboard(cx)
     })??;
     check_dashboard_resize(workspace, cx).await?;
     cx.update(|_, cx| {
@@ -937,21 +1017,46 @@ async fn verify_kubernetes_comparison(
                 "Auto-refresh did not publish fixture results"
             );
         }
+        let refreshed_at = cx.update(|_, cx| {
+            workspace.update(cx, |view, cx| {
+                view.sync_kube_refresh(cx);
+                anyhow::ensure!(
+                    view.kube_refresh.is_some(),
+                    "Auto-refresh did not schedule another tick"
+                );
+                view.kubernetes_view.auto_refresh = false;
+                view.sync_kube_refresh(cx);
+                anyhow::ensure!(
+                    view.kube_refresh.is_none(),
+                    "Disabling refresh left the timer armed"
+                );
+                cx.notify();
+                Ok::<_, anyhow::Error>(view.kubernetes_run.as_ref().unwrap().started)
+            })
+        })??;
+        cx.background_executor()
+            .timer(Duration::from_millis(5250))
+            .await;
         cx.update(|_, cx| {
             workspace.update(cx, |view, cx| {
-                view.kubernetes_view.auto_refresh = false;
                 view.kubernetes_view.refresh_interval = crate::kube_refresh::Interval::Thirty;
                 view.kubectl_executable = original_exe;
+                let run = view.kubernetes_run.as_ref().unwrap();
                 anyhow::ensure!(
-                    view.kubernetes_history.len() == history_count
-                        && view.kubernetes_run.as_ref().unwrap().active == selected_result,
+                    run.started == refreshed_at && view.kube_refresh.is_none(),
+                    "Results changed after disabling auto-refresh"
+                );
+                anyhow::ensure!(
+                    view.kubernetes_history.len() == history_count && run.active == selected_result,
                     "Auto-refresh changed the run history or selection"
                 );
                 cx.notify();
                 Ok::<_, anyhow::Error>(())
             })
         })??;
-        println!("GPUI Kubernetes auto-refresh replaced fixture results without changing history");
+        println!(
+            "GPUI Kubernetes auto-refresh published results and skipped the next tick after disabling"
+        );
     }
     Ok(())
 }
@@ -1279,17 +1384,24 @@ async fn check_terminal_splits(
     workspace: &Entity<Workspace>,
     cx: &mut AsyncWindowContext,
 ) -> anyhow::Result<()> {
-    let original = cx.update(|window, cx| {
+    let (original, terminal) = cx.update(|window, cx| {
         cx.set_global(TerminalSplitProbe::default());
         workspace.update(cx, |view, cx| {
-            let profile = view.profiles.default_profile().clone();
+            let mut profile = view.profiles.default_profile().clone();
             view.open(profile.clone(), Some(Placement::Right), window, cx);
+            // Give the paint fixture room even when Relay starts in a long path.
+            if let profiles::Transport::Local { args, .. } = &mut profile.transport {
+                args.extend(["/k".into(), "cls & prompt $G".into()]);
+            }
             view.open(profile, Some(Placement::Bottom), window, cx);
         });
-        window.viewport_size()
-    })?;
+        let terminal = active_terminal(workspace.read(cx), window, cx)
+            .ok_or_else(|| anyhow::anyhow!("Missing terminal in the new split"))?;
+        Ok::<_, anyhow::Error>((window.viewport_size(), terminal))
+    })??;
     let wide = WIDE_WIDTH;
     let initial = terminal_geometry(cx, wide).await?;
+    let (columns, timestamp) = TerminalView::prepare_split_text(&terminal, cx).await?;
     cx.update(|window, cx| {
         let start = point(
             (initial.left.right() + initial.upper.left()) * 0.5,
@@ -1318,6 +1430,8 @@ async fn check_terminal_splits(
             && (dragged.left.size.width - moved.left.size.width).abs() <= px(2.),
         "Terminal row divider did not resize the nested panes: {moved:?} -> {dragged:?}"
     );
+    TerminalView::verify_split_text(&terminal, |width| width < columns, &timestamp, cx).await?;
+    println!("GPUI resized split repainted existing output, timestamp, and inline suggestion");
     let narrow = terminal_geometry(cx, px(620.)).await?;
     anyhow::ensure!(
         narrow.left.size.width < dragged.left.size.width
@@ -1330,6 +1444,40 @@ async fn check_terminal_splits(
             && (restored.upper.bottom() - dragged.upper.bottom()).abs() <= px(3.),
         "Terminal split positions changed after widening: {dragged:?} -> {restored:?}"
     );
+    cx.update(|window, cx| {
+        let row_edge = |panes: TerminalSplit| (panes.upper.bottom() + panes.lower.top()) * 0.5;
+        let start = point(restored.upper.center().x, row_edge(restored));
+        drag_divider(
+            start,
+            point(px(0.), row_edge(initial) - start.y),
+            window,
+            cx,
+        );
+    })?;
+    let row_restored = terminal_geometry(cx, wide).await?;
+    cx.update(|window, cx| {
+        let column_edge = |panes: TerminalSplit| (panes.left.right() + panes.upper.left()) * 0.5;
+        let start = point(column_edge(row_restored), row_restored.upper.center().y);
+        drag_divider(
+            start,
+            point(column_edge(initial) - start.x, px(0.)),
+            window,
+            cx,
+        );
+    })?;
+    let back = terminal_geometry(cx, wide).await?;
+    anyhow::ensure!(
+        (initial.left.size.width - back.left.size.width).abs() <= px(2.)
+            && (initial.lower.size.width - back.lower.size.width).abs() <= px(2.)
+            && (initial.lower.size.height - back.lower.size.height).abs() <= px(2.),
+        "Dragging the dividers back did not restore the original pane sizes: {initial:?} -> {back:?}"
+    );
+    TerminalView::verify_split_text(&terminal, |width| width == columns, &timestamp, cx).await?;
+    println!(
+        "GPUI split repainted existing output, timestamp, and inline suggestion at its original size"
+    );
+    TerminalView::verify_timestamp_visibility(&terminal, columns, &timestamp, cx).await?;
+    println!("GPUI command timestamps disappeared when disabled and returned when re-enabled");
     cx.update(|window, cx| {
         cx.remove_global::<TerminalSplitProbe>();
         workspace.update(cx, |view, cx| {
@@ -1389,9 +1537,9 @@ async fn check_panel_keyboard(
                 if let Some(kube) = forwarding {
                     view.toggle_forwards(kube, window, cx);
                 } else {
-                    plain_rows::begin(cx);
+                    panel_layout::begin(cx);
                     view.toggle_broadcast(window, cx);
-                    plain_rows::seed_broadcast(
+                    crate::broadcast::seed_broadcast(
                         view.broadcast.as_mut().expect("Broadcast tab opened"),
                     );
                 }
@@ -1408,9 +1556,9 @@ async fn check_panel_keyboard(
             "Workspace tool did not open as a transient tab"
         );
         if let Some(kube) = forwarding {
-            crate::forwards::smoke::check_plain_rows(workspace, kube, cx).await?;
+            crate::forwards::smoke::check_forward_layout(workspace, kube, cx).await?;
         } else {
-            plain_rows::verify_responsive(cx, None).await?;
+            panel_layout::verify_responsive(cx, None).await?;
         }
         let panel_focus = cx
             .update(|window, cx| window.focused(cx))?
@@ -2314,6 +2462,8 @@ async fn click_overflow_arrows(
         "Expected the last tab before clicking the previous arrow"
     );
     for (control, shift, expected) in [
+        ("next tab", false, 0),
+        ("previous tab", false, last),
         ("previous tab", false, last - 1),
         ("next tab", false, last),
         ("previous tab", true, 0),
@@ -2421,7 +2571,9 @@ async fn check_overflow_arrows(
         workspace.update(cx, |view, cx| view.select_tab(restore, window, cx));
     })?;
     painted(cx).await?;
-    println!("GPUI overflow arrows and Shift-click first and last tabs passed");
+    println!(
+        "GPUI overflow arrows wrapped in both directions and Shift-click jumped to the first and last tabs"
+    );
     Ok(())
 }
 

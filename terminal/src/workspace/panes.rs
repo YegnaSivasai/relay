@@ -340,6 +340,14 @@ impl Workspace {
         }
     }
 
+    pub(super) fn cycle_tab(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let count = self.tabs.len();
+        if count > 1 {
+            let step = if forward { 1 } else { count - 1 };
+            self.select_tab((self.active + step) % count, window, cx);
+        }
+    }
+
     pub(crate) fn select_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if index >= self.tabs.len() {
             return;

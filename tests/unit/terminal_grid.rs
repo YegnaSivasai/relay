@@ -83,3 +83,40 @@ fn powershell_timestamp_survives_delayed_echo_and_prompt_redraw() {
     assert_eq!(frame.command_times[0].line, 0);
     assert_eq!(frame.command_times[0].label.len(), 8);
 }
+
+#[test]
+fn terminal_grid_size_uses_padded_paint_bounds() {
+    use gpui_kit::{Bounds, point, px, size};
+
+    let mut typography = super::TerminalTypography {
+        cell: size(px(8.), px(16.)),
+        ..Default::default()
+    };
+    typography.layout.padding = 4;
+    let outer = Bounds::new(point(px(20.), px(30.)), size(px(94.), px(74.)));
+    let inner = super::grid_bounds(outer, typography);
+    assert_eq!(inner.origin, point(px(27.), px(35.)));
+    assert_eq!(inner.size, size(px(80.), px(64.)));
+    let dimensions = super::grid_size(outer, typography);
+    assert_eq!((dimensions.columns, dimensions.rows), (10, 4));
+
+    let tiny = Bounds::new(outer.origin, size(px(4.), px(2.)));
+    let dimensions = super::grid_size(tiny, typography);
+    assert_eq!((dimensions.columns, dimensions.rows), (2, 1));
+
+    let large = Bounds::new(outer.origin, size(px(8000.), px(8000.)));
+    let dimensions = super::grid_size(large, typography);
+    assert_eq!((dimensions.columns, dimensions.rows), (500, 300));
+}
+
+#[test]
+fn terminal_timestamp_fingerprint_ignores_resize_padding() {
+    let mut row = [blank(); 24];
+    for (cell, character) in row.iter_mut().zip("> echo fixture".chars()) {
+        cell.character = character;
+    }
+    let fingerprint = super::command_fingerprint(&row);
+    assert_eq!(super::command_fingerprint(&row[..16]), fingerprint);
+    row[5].character = 'x';
+    assert_ne!(super::command_fingerprint(&row[..16]), fingerprint);
+}

@@ -219,7 +219,7 @@ impl Workspace {
                 )
         };
         Some(
-            broadcast::plain_rows::track(div(), broadcast::plain_rows::Part::ResourcePanel, cx)
+            crate::panel_layout::track(div(), crate::panel_layout::Part::ResourcePanel, cx)
                 .flex_none()
                 .px(ui::density(cx).page())
                 .py(ui::density(cx).control_gap())

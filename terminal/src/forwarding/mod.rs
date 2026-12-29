@@ -1,4 +1,4 @@
-use crate::broadcast::plain_rows::{self, Part};
+use crate::panel_layout::{self, Part};
 use crate::terminal_core::ssh::SshConnection;
 use crate::ui::RelayStyle as _;
 use crate::*;
@@ -431,11 +431,12 @@ impl Workspace {
             .forward_manager(kube)
             .expect("Forward manager initialized on open");
         let mut page = ui::page(cx)
+            .gap(ui::space::SM)
             .id("forward-page")
             .overflow_y_scroll()
             .child(ui::page_header(cx).child(div().page_heading(cx).child(title(kube))));
         if kube {
-            let controls = ui::toolbar(cx)
+            let controls = ui::card_toolbar(cx)
                 .children(self.forward_kubernetes_picker(manager, cx))
                 .child(div().w(FIELD_WIDTH).child(
                     ui::input(&manager.destination).aria_label(
@@ -449,10 +450,8 @@ impl Workspace {
                 )
                 .child(self.forward_destination_port(manager, cx))
                 .child(Self::forward_start_button(true, false, cx))
-                .map(|row| plain_rows::track(row, Part::KubernetesForwardRow, cx));
-            page = page
-                .child(ui::preference_heading("New port forward", cx))
-                .child(controls);
+                .map(|row| panel_layout::track(row, Part::KubernetesForwardRow, cx));
+            page = page.child(controls);
         } else {
             page = page.child(self.ssh_tunnel_form(manager, cx));
         }
@@ -462,12 +461,8 @@ impl Workspace {
                 .as_ref()
                 .map(|error| div().text_color(cx.theme().danger).child(error.clone())),
         )
-        .child(ui::preference_heading(
-            if kube { "Port forwards" } else { "Tunnels" },
-            cx,
-        ))
         .child(
-            div()
+            ui::settings_card(cx)
                 .flex()
                 .flex_col()
                 .flex_none()
@@ -480,7 +475,7 @@ impl Workspace {
                                 .child(if kube { "Forward" } else { "Tunnel" }),
                         )
                         .child(div().w(STATUS_WIDTH).child("Status"))
-                        .map(|row| plain_rows::track(row, Part::ForwardHeading, cx)),
+                        .map(|row| panel_layout::track(row, Part::ForwardHeading, cx)),
                 )
                 .when(manager.rows.is_empty(), |list| {
                     list.child(ui::helper(cx).child(if kube {
@@ -528,12 +523,21 @@ impl Workspace {
                                     })),
                             )
                         }));
-                    ui::list_row(cx)
-                        .child(div().flex_1().min_w_0().child(endpoint))
-                        .child(plain_rows::track(actions, Part::ForwardActions(index), cx))
-                        .map(|row| plain_rows::track(row, Part::ForwardRow(index), cx))
+                    ui::settings_surface(cx)
+                        .flex()
+                        .items_center()
+                        .gap(ui::density(cx).control_gap())
+                        .min_h(ui::density(cx).row_height())
+                        .py(ui::space::XS)
+                        .child(div().flex_1().min_w_0().pl(ui::space::SM).child(endpoint))
+                        .child(panel_layout::track(
+                            actions,
+                            Part::ForwardActions(index),
+                            cx,
+                        ))
+                        .map(|row| panel_layout::track(row, Part::ForwardRow(index), cx))
                 }))
-                .map(|list| plain_rows::track(list, Part::ForwardList, cx)),
+                .map(|list| panel_layout::track(list, Part::ForwardList, cx)),
         )
         .into_any_element()
     }
@@ -602,12 +606,8 @@ impl Workspace {
                     .scrollable(true)
             });
         let help = match mode {
-            TunnelMode::Local => {
-                "Forward a local loopback port to a destination reachable from the SSH server."
-            }
-            TunnelMode::Dynamic => {
-                "Use the local loopback port as a SOCKS5 proxy through the SSH server."
-            }
+            TunnelMode::Local => "Forward a local loopback port through the SSH server.",
+            TunnelMode::Dynamic => "Local SOCKS5 proxy through the SSH server.",
             TunnelMode::Remote => {
                 "Forward a loopback port on the SSH server to a destination reachable from this computer."
             }
@@ -679,17 +679,11 @@ impl Workspace {
                     })
                     .child(Self::forward_start_button(false, !has_selection, cx)),
             )
-            .map(|fields| plain_rows::track(fields, Part::TunnelFields, cx));
+            .map(|fields| panel_layout::track(fields, Part::TunnelFields, cx));
         ui::preference_stack()
-            .child(ui::preference_heading("New tunnel", cx))
-            .child(ui::setting_row(
-                cx,
-                "SSH session",
-                "Choose the connected server that will carry this tunnel.",
-                session,
-            ))
+            .child(ui::setting_row(cx, "SSH session", "", session))
             .child(ui::setting_row(cx, "Tunnel endpoints", help, fields))
-            .map(|form| plain_rows::track(form, Part::TunnelForm, cx))
+            .map(|form| panel_layout::track(form, Part::TunnelForm, cx))
     }
 
     fn ssh_tunnel_field(label: &'static str, input: &Entity<InputState>, width: Pixels) -> Div {

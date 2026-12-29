@@ -1,6 +1,5 @@
 //! Kubernetes command output cards and session log actions.
 
-use crate::broadcast::plain_rows;
 use crate::ui::RelayStyle as _;
 use crate::*;
 
@@ -116,7 +115,7 @@ impl Workspace {
                     content = content.child(ui::empty_state(cx).child("No pods returned."));
                 }
                 for pod in pods {
-                    content = content.child(plain_rows::track(
+                    content = content.child(panel_layout::track(
                         line(
                             [
                                 pod.namespace.clone(),
@@ -129,7 +128,7 @@ impl Workspace {
                             Self::kubernetes_status_color(pod.state, cx),
                         )
                         .font_family(ui::tokens::CODE_FONT),
-                        plain_rows::Part::PodRow,
+                        panel_layout::Part::PodRow,
                         cx,
                     ));
                 }
@@ -163,7 +162,7 @@ impl Workspace {
                 } else {
                     kubernetes::Status::Ok
                 };
-                let summary = div()
+                let summary = ui::settings_surface(cx)
                     .flex()
                     .flex_col()
                     .gap(ui::space::XS)
@@ -208,14 +207,14 @@ impl Workspace {
                             .caption_text()
                             .aria_label("Kubernetes command output")
                     }));
-                let summary = summary.child(plain_rows::track(
+                let summary = summary.child(panel_layout::track(
                     command,
-                    plain_rows::Part::CommandOutput,
+                    panel_layout::Part::CommandOutput,
                     cx,
                 ));
-                content = content.child(plain_rows::track(
+                content = content.child(panel_layout::track(
                     summary,
-                    plain_rows::Part::CheckSummary,
+                    panel_layout::Part::CheckSummary,
                     cx,
                 ));
             }

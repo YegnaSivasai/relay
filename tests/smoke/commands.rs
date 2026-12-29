@@ -352,7 +352,291 @@ async fn verify_wrapped_sso(
     Ok(())
 }
 
+async fn verify_scrollback_and_link(
+    terminal: &Entity<TerminalView>,
+    cx: &mut AsyncWindowContext,
+) -> anyhow::Result<()> {
+    const URL: &str = "https://example.test/relay-scroll-marker";
+    cx.update(|window, cx| {
+        cx.set_global(crate::workspace_smoke::BrowserProbe::default());
+        terminal.update(cx, |view, cx| {
+            view.focus.focus(window, cx);
+            view.send(format!("echo {URL}\r"), cx);
+        });
+    })?;
+    wait_for_terminal(terminal, cx, "Link fixture did not print", |view| {
+        output_lines(view, URL) == 1
+    })
+    .await?;
+    cx.update(|window, cx| {
+        let target = {
+            let frame = terminal.read(cx).frame.borrow();
+            let view = frame.viewport.unwrap();
+            let row = frame
+                .cells
+                .chunks_exact(view.columns)
+                .position(|row| {
+                    row.iter()
+                        .map(|cell| cell.character)
+                        .take(URL.len())
+                        .eq(URL.chars())
+                })
+                .ok_or_else(|| anyhow::anyhow!("Missing link row"))?;
+            let origin = frame.bounds.unwrap().origin;
+            let cell = frame.typography.cell;
+            point(
+                origin.x + cell.width * 2.5,
+                origin.y + cell.height * (row as f32 + 0.5),
+            )
+        };
+        crate::workspace_smoke::click_kubernetes_control(target, window, cx);
+        let requests = cx
+            .remove_global::<crate::workspace_smoke::BrowserProbe>()
+            .0
+            .into_inner();
+        anyhow::ensure!(
+            requests == [URL],
+            "Terminal link did not request the expected browser URL"
+        );
+        terminal.update(cx, |view, cx| {
+            view.send(
+                "for /L %i in (1,1,150) do @echo relay filler\recho relayscrollend\r".into(),
+                cx,
+            );
+        });
+        Ok::<_, anyhow::Error>(())
+    })??;
+    wait_for_terminal(terminal, cx, "Scrollback fixture did not finish", |view| {
+        at_end(view, ">")
+            && output_lines(view, "relayscrollend") == 1
+            && output_lines(view, URL) == 0
+    })
+    .await?;
+    crate::connections_smoke::press(cx, &["ctrl-f"]).await?;
+    cx.update(|window, cx| {
+        let view = terminal.read(cx);
+        anyhow::ensure!(view.search_open, "Terminal search did not open");
+        let search = view.search.clone();
+        search.update(cx, |field, cx| field.set_value(URL, window, cx));
+        Ok::<_, anyhow::Error>(())
+    })??;
+    crate::connections_smoke::press(cx, &["enter"]).await?;
+    wait_for_terminal(
+        terminal,
+        cx,
+        "Search did not reveal the link in scrollback",
+        |view| {
+            view.frame
+                .borrow()
+                .viewport
+                .is_some_and(|view| view.display_offset > 0)
+                && output_lines(view, URL) == 1
+        },
+    )
+    .await?;
+    crate::connections_smoke::press(cx, &["escape"]).await?;
+    // Restore the live viewport for the next workspace fixture.
+    cx.update(|_, cx| {
+        terminal.update(cx, |view, cx| {
+            view.scroll(super::super::ScrollRequest::Offset(0), cx)
+        });
+    })?;
+    println!("GPUI terminal link opened once and scrollback search revealed its row");
+    Ok(())
+}
+
 impl TerminalView {
+    pub(crate) async fn verify_working_directory(
+        terminal: &Entity<Self>,
+        expected: &str,
+        cx: &mut AsyncWindowContext,
+    ) -> anyhow::Result<()> {
+        wait_for_terminal(
+            terminal,
+            cx,
+            "Explorer folder shell did not start",
+            |view| at_end(view, ">"),
+        )
+        .await?;
+        cx.update(|_, cx| {
+            terminal.update(cx, |view, cx| {
+                view.send("for %d in (.) do @echo %~nxd\r".into(), cx);
+            })
+        })?;
+        wait_for_terminal(
+            terminal,
+            cx,
+            "Shell opened outside the requested folder",
+            |view| output_lines(view, expected) == 1,
+        )
+        .await
+    }
+
+    #[cfg(all(test, windows))]
+    pub(crate) async fn verify_ssh_lifecycle(
+        terminal: &Entity<Self>,
+        cx: &mut AsyncWindowContext,
+    ) -> anyhow::Result<Entity<crate::sftp_browser::SftpBrowser>> {
+        wait_for_terminal(terminal, cx, "Loopback SSH pane did not connect", |view| {
+            view.ssh.is_some()
+        })
+        .await?;
+        for disconnect in [false, true] {
+            cx.update(|_, cx| terminal.update(cx, |view, cx| view.toggle_health(cx)))?;
+            wait_for_terminal(
+                terminal,
+                cx,
+                "SSH health probe did not return metrics",
+                |view| view.health.as_ref().is_some_and(Result::is_ok),
+            )
+            .await?;
+            if disconnect {
+                cx.update(|_, cx| terminal.read(cx).ssh.clone().unwrap().disconnect())?;
+                wait_for_terminal(
+                    terminal,
+                    cx,
+                    "SSH disconnect did not stop health sampling",
+                    |view| view.disconnected && view.health_task.is_none() && view.health.is_none(),
+                )
+                .await?;
+            } else {
+                cx.update(|_, cx| terminal.update(cx, |view, cx| view.close_health(cx)))?;
+                cx.update(|_, cx| {
+                    let view = terminal.read(cx);
+                    anyhow::ensure!(
+                        view.health_task.is_none() && view.health.is_none(),
+                        "Closing Health left polling enabled"
+                    );
+                    Ok::<_, anyhow::Error>(())
+                })??;
+            }
+        }
+        cx.update(|window, cx| terminal.update(cx, |view, cx| view.reconnect(window, cx)))?;
+        wait_for_terminal(
+            terminal,
+            cx,
+            "Loopback SSH pane did not reconnect",
+            |view| view.ssh_reconnected_at().is_some() && !view.disconnected,
+        )
+        .await?;
+        println!("GPUI SSH health stopped on close and disconnect, and the pane reconnected");
+        cx.update(|window, cx| {
+            terminal.update(cx, |view, cx| {
+                view.toggle_sftp(window, cx);
+                view.sftp
+                    .clone()
+                    .ok_or_else(|| anyhow::anyhow!("SFTP did not open after reconnect"))
+            })
+        })?
+    }
+
+    pub(crate) async fn prepare_split_text(
+        terminal: &Entity<Self>,
+        cx: &mut AsyncWindowContext,
+    ) -> anyhow::Result<(usize, String)> {
+        use crate::terminal_element::terminal_smoke::{SharedTextPaint, verify_shared_text};
+        wait_for_terminal(
+            terminal,
+            cx,
+            "Split shell did not reach its sized prompt",
+            |view| at_end(view, ">") && sized_columns(view).is_some(),
+        )
+        .await?;
+        cx.update(|window, cx| {
+            cx.set_global(SharedTextPaint::default());
+            terminal.update(cx, |view, cx| {
+                view.focus.focus(window, cx);
+                view.send("echo relaysplit\r".into(), cx);
+                view.commands
+                    .history
+                    .remember("echo relaysplit".into(), false);
+            });
+        })?;
+        wait_for_terminal(
+            terminal,
+            cx,
+            "Split did not print the fixture output",
+            |view| at_end(view, ">") && output_lines(view, "relaysplit") == 1,
+        )
+        .await?;
+        type_letters(cx, "ec", false)?;
+        wait_for_terminal(
+            terminal,
+            cx,
+            "Split did not offer inline completion",
+            |view| view.commands.suggestion().as_deref() == Some("ho relaysplit"),
+        )
+        .await?;
+        crate::workspace_smoke::painted(cx).await?;
+        cx.update(|_, cx| {
+            let columns = sized_columns(terminal.read(cx))
+                .ok_or_else(|| anyhow::anyhow!("Missing split shell grid size"))?;
+            Ok((columns, verify_shared_text(cx)?))
+        })?
+    }
+
+    pub(crate) async fn verify_timestamp_visibility(
+        terminal: &Entity<Self>,
+        columns: usize,
+        timestamp: &str,
+        cx: &mut AsyncWindowContext,
+    ) -> anyhow::Result<()> {
+        use crate::terminal_element::terminal_smoke::{SharedTextPaint, verify_hidden_timestamp};
+        let original = cx.update(|window, cx| {
+            let typography = TerminalTypography::current(cx);
+            cx.set_global(
+                typography.with_layout(crate::terminal_font::TerminalLayout {
+                    hide_command_times: true,
+                    ..typography.layout
+                }),
+            );
+            cx.set_global(SharedTextPaint::default());
+            window.refresh();
+            typography
+        })?;
+        let hidden = async {
+            crate::workspace_smoke::painted(cx).await?;
+            cx.update(|_, cx| verify_hidden_timestamp(cx))?
+        }
+        .await;
+        cx.update(|window, cx| {
+            cx.set_global(original);
+            window.refresh();
+        })?;
+        hidden?;
+        Self::verify_split_text(terminal, |width| width == columns, timestamp, cx).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn verify_split_text(
+        terminal: &Entity<Self>,
+        check_columns: impl Fn(usize) -> bool,
+        timestamp: &str,
+        cx: &mut AsyncWindowContext,
+    ) -> anyhow::Result<()> {
+        use crate::terminal_element::terminal_smoke::{SharedTextPaint, verify_shared_text};
+
+        wait_for_terminal(
+            terminal,
+            cx,
+            "Split shell grid did not reach the expected column count",
+            |view| sized_columns(view).is_some_and(&check_columns),
+        )
+        .await?;
+        // Start recording only after ConPTY has acknowledged the new grid size.
+        cx.update(|window, cx| {
+            cx.set_global(SharedTextPaint::default());
+            window.refresh();
+        })?;
+        crate::workspace_smoke::painted(cx).await?;
+        let repainted_timestamp = cx.update(|_, cx| verify_shared_text(cx))??;
+        anyhow::ensure!(
+            repainted_timestamp == timestamp,
+            "The resized split painted a different command timestamp"
+        );
+        Ok(())
+    }
+
     pub(crate) async fn verify_commands(
         terminal: &Entity<Self>,
         cx: &mut AsyncWindowContext,
@@ -456,8 +740,17 @@ impl TerminalView {
         .await?;
         verify_command_clicks(terminal, &path, cx).await?;
         verify_wrapped_sso(terminal, cx).await?;
+        verify_scrollback_and_link(terminal, cx).await?;
         Ok(())
     }
+}
+
+fn sized_columns(view: &TerminalView) -> Option<usize> {
+    let frame = view.frame.borrow();
+    let viewport = frame.viewport?;
+    let expected =
+        ((frame.bounds?.size.width / frame.typography.cell.width) as usize).clamp(2, 500);
+    (viewport.columns == expected).then_some(expected)
 }
 
 fn at_end(view: &TerminalView, suffix: &str) -> bool {

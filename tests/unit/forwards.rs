@@ -315,6 +315,7 @@ fn windows_forward_manager_buttons() -> anyhow::Result<()> {
                 ))
             })
             && stdout.contains("GPUI Kubernetes forward Start and Stop passed")
+            && stdout.contains("GPUI Kubernetes auto-refresh published results and skipped the next tick after disabling")
             && stdout.contains("GPUI workspace smoke completed"),
         "Actual Relay forward checks failed"
     );

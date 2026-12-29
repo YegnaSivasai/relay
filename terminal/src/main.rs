@@ -119,6 +119,8 @@ mod workspace_tests;
 mod connections_smoke;
 #[path = "../../tests/smoke/dropdown.rs"]
 mod dropdown_smoke;
+#[path = "../../tests/smoke/panel_layout.rs"]
+mod panel_layout;
 #[path = "../../tests/smoke/settings_sidebar.rs"]
 mod settings_sidebar_smoke;
 #[path = "../../tests/smoke/workspace.rs"]

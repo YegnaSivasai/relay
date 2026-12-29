@@ -2,7 +2,7 @@ use super::*;
 use crate::{settings_sidebar_smoke as sidebar, workspace_smoke};
 use anyhow::Context as _;
 
-pub(crate) async fn verify_plain_rows(
+pub(crate) async fn verify_settings_layout(
     workspace: &Entity<Workspace>,
     tab: &Entity<SettingsTab>,
     cx: &mut AsyncWindowContext,
@@ -34,6 +34,7 @@ async fn check_responsive_rows(
     // Keep content below the 680px maximum so a divider drag must resize the rows.
     let wide = size(px(900.), height);
     workspace_smoke::resize_and_paint(cx, wide).await?;
+    check_compact_spacing(workspace, tab, cx).await?;
     let initial = check_pages(workspace, tab, Some(preferred), cx).await?;
     let layout = cx.update(|_, cx| sidebar::layout(cx))??;
     let divider = layout
@@ -57,11 +58,11 @@ async fn check_responsive_rows(
             "{name} did not follow the Settings divider by {delta:?}: {before:?} → {after:?}"
         );
     }
-    println!("GPUI Settings plain rows aligned after sidebar drag");
+    println!("GPUI Settings panel layout aligned after sidebar drag");
 
     workspace_smoke::resize_and_paint(cx, size(px(620.), height)).await?;
     check_pages(workspace, tab, None, cx).await?;
-    println!("GPUI Settings plain rows aligned with narrow category dropdown");
+    println!("GPUI Settings panel layout aligned with narrow category dropdown");
 
     workspace_smoke::resize_and_paint(cx, wide).await?;
     let restored = check_pages(workspace, tab, Some(widened), cx).await?;
@@ -72,9 +73,49 @@ async fn check_responsive_rows(
                 && (after.right() - before.right()).abs() <= px(2.),
             "{name} changed alignment after returning to wide Settings: {before:?} → {after:?}"
         );
-        println!("GPUI Settings / {name} plain rows passed");
+        println!("GPUI Settings / {name} panel layout passed");
     }
-    println!("GPUI Settings plain rows restored after widening the window");
+    println!("GPUI Settings panel layout restored after widening the window");
+    Ok(())
+}
+
+async fn check_compact_spacing(
+    workspace: &Entity<Workspace>,
+    tab: &Entity<SettingsTab>,
+    cx: &mut AsyncWindowContext,
+) -> anyhow::Result<()> {
+    let original = cx.update(|window, cx| {
+        workspace.update(cx, |view, cx| {
+            view.select_settings_entry(tab, Category::Appearance, None, window, cx);
+        });
+        crate::ui::density(cx)
+    })?;
+    let measured = async {
+        let mut heights = Vec::new();
+        for density in [crate::ui::Density::Standard, crate::ui::Density::Compact] {
+            cx.update(|window, cx| {
+                panel_layout::begin(cx);
+                cx.set_global(density);
+                workspace.update(cx, |_, cx| cx.notify());
+                window.refresh();
+            })?;
+            workspace_smoke::painted(cx).await?;
+            heights.push(cx.update(|_, cx| panel_layout::option_height(cx, "Compact mode"))??);
+        }
+        anyhow::ensure!(
+            heights[1] < heights[0],
+            "Compact mode did not reduce the rendered row height: {heights:?}"
+        );
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    cx.update(|window, cx| {
+        cx.set_global(original);
+        workspace.update(cx, |_, cx| cx.notify());
+        window.refresh();
+    })?;
+    measured?;
+    println!("GPUI Compact mode reduced the rendered Settings row height");
     Ok(())
 }
 
@@ -86,8 +127,10 @@ fn check_navigation(layout: sidebar::Layout, sidebar_width: Option<Pixels>) -> a
         (Some(width), Some(divider)) => {
             close(nav.size.width, width)
                 && divider.size.width > px(0.)
-                && close(nav.right(), divider.left())
-                && close(divider.right(), content.left())
+                && close(nav.right() - crate::ui::space::SM, divider.center().x)
+                && close(nav.right() + divider.size.width, content.left())
+                && close(nav.top() + crate::ui::space::SM, divider.top())
+                && close(nav.bottom() - crate::ui::space::SM, divider.bottom())
                 && close(nav.top(), content.top())
         }
         (None, None) => {
@@ -124,7 +167,7 @@ async fn check_pages(
             continue;
         }
         cx.update(|window, cx| {
-            plain_rows::begin(cx);
+            panel_layout::begin(cx);
             sidebar::begin(cx);
             workspace.update(cx, |view, cx| {
                 view.select_settings_entry(tab, category, None, window, cx);
@@ -160,8 +203,11 @@ async fn check_pages(
             );
             let layout = sidebar::layout(cx)?;
             check_navigation(layout, sidebar_width)?;
+            if sidebar_width.is_some() {
+                panel_layout::require_panel(cx, "Settings sidebar")?;
+            }
             check_page(category, cx).with_context(|| format!("Settings → {}", category.label()))?;
-            plain_rows::check_settings_alignment(cx, category.label(), layout.content)
+            panel_layout::check_settings_alignment(cx, category.label(), layout.content)
         })??;
         panels.insert(category.label(), panel);
     }
@@ -169,9 +215,14 @@ async fn check_pages(
 }
 
 fn check_page(category: Category, cx: &App) -> anyhow::Result<()> {
-    use crate::broadcast::plain_rows::require;
+    use crate::panel_layout::require;
 
     require(cx, Part::SettingsPage(category.label()))?;
+    panel_layout::require_panel(cx, "Settings background")?;
+    panel_layout::check_cards(
+        cx,
+        !matches!(category, Category::Connections | Category::CommandLibrary),
+    )?;
     match category {
         Category::Appearance | Category::Terminal | Category::SessionLogs => {
             require(cx, Part::SettingsStack(category.label()))?;

@@ -52,7 +52,7 @@ impl Workspace {
         let logs_active = self.kube_logs.is_some();
         let resources_active = self.kubernetes_explorer_open && !logs_active;
         workspace_smoke::record_kubernetes_highlights(resources_active, logs_active, cx);
-        let toolbar = ui::toolbar(cx)
+        let toolbar = ui::settings_toolbar(cx)
             .px(ui::density(cx).page())
             .py(ui::density(cx).control_gap())
             .child(presets)
@@ -126,6 +126,6 @@ impl Workspace {
                     }))
             }))
             .child(self.kubernetes_settings_controls(running, cx));
-        broadcast::plain_rows::track(toolbar, broadcast::plain_rows::Part::Toolbar, cx)
+        crate::panel_layout::track(toolbar, crate::panel_layout::Part::Toolbar, cx)
     }
 }

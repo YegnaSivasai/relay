@@ -5,7 +5,7 @@ use super::{
     tab_motion::TabMotionSliders,
     toolbox::{Tool, Toolbox},
 };
-use crate::broadcast::plain_rows::{self, Part};
+use crate::panel_layout::{self, Part};
 use crate::ui::RelayStyle as _;
 use crate::*;
 
@@ -195,7 +195,7 @@ impl SettingsTab {
     fn option(&self, label: &'static str, element: impl IntoElement, cx: &App) -> Div {
         let row = div().child(element);
         if self.jump != Some(label) {
-            return plain_rows::track(row, Part::SettingsOption(label), cx);
+            return panel_layout::track(row, Part::SettingsOption(label), cx);
         }
         let scroll = self.scroll.clone();
         let pending = self.pending_jump.clone();
@@ -423,16 +423,16 @@ impl Workspace {
                     },
                 ))
         } else {
-            div()
+            let card = ui::sidebar_card(cx);
+            let card = panel_layout::track_sidebar(card, "Settings sidebar", cx);
+            let list = card
                 .id("settings-sidebar")
-                .w(navigation_width)
                 .min_h_0()
                 .overflow_y_scroll()
-                .flex_none()
-                .bg(cx.theme().secondary.opacity(0.30))
+                .flex_1()
                 .flex()
                 .flex_col()
-                .p(ui::density(cx).panel())
+                .p(ui::space::SM)
                 .child(div().pb(ui::density(cx).page()).child(search_box()))
                 .children(Category::ALL.into_iter().enumerate().map(|(index, item)| {
                     let tab = tab.clone();
@@ -456,22 +456,32 @@ impl Workspace {
                                 )
                                 .child(item.label()),
                         )
-                        .when(item == category, |button| button.bg(cx.theme().secondary))
+                        .when(item == category, |button| {
+                            button.bg(cx.theme().ring.opacity(0.18))
+                        })
                         .on_click(cx.listener(move |view, _, window, cx| {
                             view.select_settings_entry(&tab, item, None, window, cx);
                         }))
-                }))
+                }));
+            div()
+                .id("settings-sidebar-container")
+                .w(navigation_width)
+                .min_h_0()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .p(ui::space::SM)
+                .child(list)
         };
         let panel = match category {
             Category::Appearance => {
                 use appearance::TerminalTheme;
                 let theme = *cx.global::<TerminalTheme>();
                 ui::preference_stack()
-                    .child(ui::preference_heading("Interface", cx))
                     .child(preference(
                         tab,
                         "Theme",
-                        "Choose the colors used by Relay and the terminal.",
+                        "Applies to Relay and the terminal.",
                         choices(
                             "Theme",
                             theme,
@@ -491,7 +501,7 @@ impl Workspace {
                     .child(preference(
                         tab,
                         "Compact mode",
-                        "Reduce spacing between rows while keeping the same text size.",
+                        "Tighter rows with the same text size.",
                         toggle(
                             "Compact mode",
                             ui::density(cx) == ui::Density::Compact,
@@ -503,11 +513,10 @@ impl Workspace {
                         ),
                         cx,
                     ))
-                    .child(ui::preference_heading("Motion", cx).mt(ui::density(cx).section_gap()))
                     .child(preference(
                         tab,
                         "Reduce motion",
-                        "Limit animations and make transitions instant.",
+                        "Make transitions instant and limit animations.",
                         toggle("Reduce motion", cx.reduce_motion(), |enabled, cx| {
                             save_preference(preferences::MOTION_PREFERENCE, &enabled)?;
                             cx.set_reduce_motion(enabled);
@@ -515,10 +524,6 @@ impl Workspace {
                         }),
                         cx,
                     ))
-                    .child(
-                        ui::preference_heading("Active tab animation", cx)
-                            .mt(ui::density(cx).section_gap()),
-                    )
                     .child(tab.read(cx).option("Active tab animation", motion, cx))
             }
             Category::Terminal => self.terminal_settings(tab, cx),
@@ -543,7 +548,6 @@ impl Workspace {
                             .flex_1()
                             .min_h_0()
                             .gap(ui::space::SM)
-                            .child(ui::preference_heading("Connection profiles", cx))
                             .child(self.connection_panel(
                                 if highlighted {
                                     available - px(2.)
@@ -560,14 +564,17 @@ impl Workspace {
             | Category::KubernetesForwards => {
                 unreachable!("Tools open in workspace tabs")
             }
-            Category::CommandLibrary => div().child(tab.read(cx).command_library.clone()),
+            Category::CommandLibrary => div()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .child(tab.read(cx).command_library.clone()),
             Category::Tool(_) => div().child(tab.read(cx).toolbox.clone()),
             Category::SessionLogs => ui::preference_stack()
-                .child(ui::preference_heading("Recording", cx))
                 .child(preference(
                     tab,
                     "Record new sessions",
-                    "Save a log when a new terminal session starts.",
+                    "Recording starts with each new session.",
                     toggle(
                         "Record new sessions",
                         session_log::enabled().unwrap_or(false),
@@ -578,7 +585,7 @@ impl Workspace {
                 .child(preference(
                     tab,
                     "Open session logs",
-                    "Browse recorded sessions in File Explorer.",
+                    "Browse logs in File Explorer.",
                     ui::button("settings-session-logs")
                         .outline()
                         .label("Open folder")
@@ -597,32 +604,33 @@ impl Workspace {
             Category::Windows => {
                 let panel = ui::preference_stack();
                 #[cfg(windows)]
-                let panel = panel
-                    .child(ui::preference_heading("File Explorer", cx))
-                    .child(preference(
-                        tab,
+                let panel = panel.child(preference(
+                    tab,
+                    "Open with Relay in File Explorer",
+                    "Show Open with Relay when you right-click a folder.",
+                    toggle(
                         "Open with Relay in File Explorer",
-                        "Add Open with Relay to the folder context menu.",
-                        toggle(
-                            "Open with Relay in File Explorer",
-                            super::explorer::enabled().unwrap_or(false),
-                            |enabled, _| Ok(super::explorer::set_enabled(enabled)?),
-                        ),
-                        cx,
-                    ));
+                        super::explorer::enabled().unwrap_or(false),
+                        |enabled, _| Ok(super::explorer::set_enabled(enabled)?),
+                    ),
+                    cx,
+                ));
                 panel
             }
         };
         let panel = match category {
             Category::Appearance | Category::Terminal | Category::SessionLogs => {
-                plain_rows::track(panel, Part::SettingsStack(category.label()), cx)
+                panel_layout::track(panel, Part::SettingsStack(category.label()), cx)
             }
             Category::Connections if jump.is_none() => {
-                plain_rows::track(panel, Part::SettingsOption("Saved connections"), cx)
+                panel_layout::track(panel, Part::SettingsOption("Saved connections"), cx)
             }
             _ => panel,
         };
-        settings_sidebar_smoke::track(div(), cx)
+        let root = div().bg(cx.theme().background);
+        let root =
+            panel_layout::track_panel(root, "Settings background", cx.theme().background, cx);
+        settings_sidebar_smoke::track(root, cx)
             .id("settings-tab")
             .track_focus(&focus)
             .tab_group()
@@ -678,6 +686,7 @@ impl Workspace {
                         .into_any_element()
                 } else {
                     let connections = category == Category::Connections;
+                    let fill_height = connections || category == Category::CommandLibrary;
                     div()
                         .id("settings-content")
                         .flex()
@@ -694,13 +703,13 @@ impl Workspace {
                                 .p(ui::density(cx).page())
                                 .flex()
                                 .flex_col()
-                                .gap(ui::density(cx).section_gap())
-                                .when(connections, |content| content.flex_1().min_h_0())
-                                .when(!connections, |content| content.flex_none())
+                                .gap(ui::space::SM)
+                                .when(fill_height, |content| content.flex_1().min_h_0())
+                                .when(!fill_height, |content| content.flex_none())
                                 .child(div().page_heading(cx).child(category.label()))
                                 .child(panel)
                                 .map(|page| {
-                                    plain_rows::track(
+                                    panel_layout::track(
                                         page,
                                         Part::SettingsPage(category.label()),
                                         cx,
@@ -726,25 +735,28 @@ impl Workspace {
         );
         let workspace = cx.entity().downgrade();
         ui::preference_stack()
-            .child(ui::preference_heading("Commands", cx))
             .child(preference(
                 tab,
                 "Command timestamps",
-                "Show the local time at the right of each submitted command in local and SSH terminals.",
-                toggle("Command timestamps", !layout.hide_command_times, |enabled, cx| {
-                    TerminalLayout {
-                        hide_command_times: !enabled,
-                        ..TerminalTypography::current(cx).layout
-                    }.apply(cx);
-                    Ok(())
-                }),
+                "Show local time beside commands in local and SSH sessions.",
+                toggle(
+                    "Command timestamps",
+                    !layout.hide_command_times,
+                    |enabled, cx| {
+                        TerminalLayout {
+                            hide_command_times: !enabled,
+                            ..TerminalTypography::current(cx).layout
+                        }
+                        .apply(cx);
+                        Ok(())
+                    },
+                ),
                 cx,
             ))
-            .child(ui::preference_heading("Text", cx))
             .child(preference(
                 tab,
                 "Font",
-                "Choose the typeface for terminal text.",
+                "",
                 choices(
                     "Font",
                     typography.choice,
@@ -772,7 +784,7 @@ impl Workspace {
             .child(preference(
                 tab,
                 "Font size",
-                "Set the size of terminal text in pixels.",
+                "",
                 choices(
                     "Font size",
                     typography.font_size,
@@ -784,11 +796,10 @@ impl Workspace {
                 ),
                 cx,
             ))
-            .child(ui::preference_heading("Layout", cx).mt(ui::density(cx).section_gap()))
             .child(preference(
                 tab,
                 "Line spacing",
-                "Add space between lines in the terminal.",
+                "",
                 choices(
                     "Line spacing",
                     layout.line_spacing,
@@ -809,7 +820,7 @@ impl Workspace {
             .child(preference(
                 tab,
                 "Padding",
-                "Set the space between terminal text and the pane edges.",
+                "Space inside each pane.",
                 choices(
                     "Padding",
                     layout.padding,
@@ -827,11 +838,10 @@ impl Workspace {
                 ),
                 cx,
             ))
-            .child(ui::preference_heading("Startup", cx).mt(ui::density(cx).section_gap()))
             .child(preference(
                 tab,
                 "Default profile",
-                "Choose the profile Relay opens at startup.",
+                "",
                 choices(
                     "Default profile",
                     startup,

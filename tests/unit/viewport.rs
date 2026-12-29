@@ -163,3 +163,47 @@ fn snapshot_text_keeps_combining_marks_and_skips_wide_spacers() {
     }
     assert_eq!(copied, "\u{754c}e\u{301}!");
 }
+
+#[test]
+#[ignore = "requires a disposable serial loopback pair configured by RELAY_SERIAL_PORT and RELAY_SERIAL_PEER"]
+fn serial_session_exchanges_bytes_over_loopback() -> anyhow::Result<()> {
+    let port = std::env::var("RELAY_SERIAL_PORT")?;
+    let peer_port = std::env::var("RELAY_SERIAL_PEER")?;
+    anyhow::ensure!(
+        !port.eq_ignore_ascii_case(&peer_port),
+        "Use two ends of a loopback pair"
+    );
+    let mut peer = serial2::SerialPort::open(peer_port, 115_200)?;
+    peer.set_read_timeout(Duration::from_secs(2))?;
+    peer.set_write_timeout(Duration::from_secs(2))?;
+    let mut session = Session::open_serial(&port, 115_200, Size::checked(80, 24)?, 200)?;
+    anyhow::ensure!(
+        session.input("relay serial input".into())?,
+        "Serial input queue was full"
+    );
+    let mut received = [0; b"relay serial input".len()];
+    peer.read_exact(&mut received)?;
+    assert_eq!(&received, b"relay serial input");
+    peer.write_all(b"relay serial output\r\n")?;
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut cells = Vec::new();
+    loop {
+        if let Some(view) = session.try_snapshot(None, &mut cells)?
+            && cells.chunks_exact(view.columns).any(|row| {
+                row.iter()
+                    .map(|cell| cell.character)
+                    .take(19)
+                    .eq("relay serial output".chars())
+            })
+        {
+            break;
+        }
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "Serial output did not reach the grid"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    session.close();
+    Ok(())
+}
