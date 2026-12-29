@@ -186,7 +186,9 @@ pub(crate) fn track(mut element: Div, part: Part, cx: &App) -> Div {
                 if visible(label) && visible(status) && label.right() < status.left()
                     && (label.center().y - status.center().y).abs() <= px(1.))
             }
-            Part::TunnelForm | Part::ForwardList => {
+            Part::TunnelForm => matches!(bounds.as_slice(), [session, endpoints]
+                if visible(session) && visible(endpoints) && session.bottom() < endpoints.top()),
+            Part::ForwardList => {
                 matches!(bounds.as_slice(), [first, second, third, ..]
                 if visible(first) && visible(second) && visible(third)
                     && first.bottom() < second.top() && second.bottom() < third.top())
@@ -333,11 +335,17 @@ pub(crate) fn check_settings_alignment(
         if !matches!(part, Part::SettingsStack(_) | Part::SettingsOption(_)) {
             continue;
         }
+        // The Connections list is a bordered card inside the settings panel.
+        let inset = if matches!(part, Part::SettingsStack("Saved connections list")) {
+            crate::ui::space::SM + px(1.)
+        } else {
+            px(0.)
+        };
         for (index, row) in children.iter().enumerate() {
             // Settings scrolls vertically; horizontal drift and clipping are regressions.
             anyhow::ensure!(
-                (row.left() - panel.left()).abs() <= px(1.)
-                    && row.right() <= panel.right() + px(1.),
+                (row.left() - panel.left() - inset).abs() <= px(1.)
+                    && row.right() <= panel.right() - inset + px(1.),
                 "{page}: {part:?} row {index} is misaligned or too wide: {row:?}, panel {panel:?}"
             );
         }

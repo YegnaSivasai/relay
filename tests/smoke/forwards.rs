@@ -98,13 +98,13 @@ struct Fixture {
     kubectl: PathBuf,
 }
 
+pub(crate) const FIXTURE_ENV: &str = "RELAY_FORWARD_SMOKE_FIXTURE";
+
 pub(crate) async fn verify(
+    path: &std::path::Path,
     workspace: &Entity<Workspace>,
     cx: &mut AsyncWindowContext,
-) -> anyhow::Result<()> {
-    let Some(path) = std::env::var_os("RELAY_FORWARD_SMOKE_FIXTURE") else {
-        return Ok(());
-    };
+) -> anyhow::Result<PathBuf> {
     let fixture: Fixture = serde_json::from_slice(&std::fs::read(path)?)?;
     let initial = cx.update(|window, cx| {
         workspace.update(cx, |view, cx| {
@@ -196,7 +196,7 @@ pub(crate) async fn verify(
             view.select_tab(initial, window, cx);
         })
     })?;
-    Ok(())
+    Ok(fixture.kubectl)
 }
 
 async fn check_forward(

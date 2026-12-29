@@ -1,4 +1,5 @@
 use super::*;
+use crate::terminal_core::Viewport;
 use gpui_kit::component::Disableable;
 
 #[derive(Default)]
@@ -361,6 +362,43 @@ impl Commands {
         {
             frame.mark_command(item.row);
             self.history.remember(command, true);
+        }
+    }
+
+    pub(super) fn reanchor_inline_on_resize(
+        &mut self,
+        frame: &Frame,
+        next: Viewport,
+        cells: &[DisplayCell],
+    ) {
+        let (Some(inline), Some(previous)) = (self.inline.as_mut(), frame.viewport) else {
+            return;
+        };
+        if (previous.columns, previous.rows) == (next.columns, next.rows)
+            || previous.display_offset != 0
+            || next.display_offset != 0
+            || next.ended
+            || next.mode.contains(TermMode::ALT_SCREEN)
+        {
+            return;
+        }
+        let (Some((old_row, old_col, _)), Some((row, col, _))) = (previous.cursor, next.cursor)
+        else {
+            return;
+        };
+        if old_row != inline.row || old_col != inline.column || old_col != col || row == old_row {
+            return;
+        }
+        let start = old_row * previous.columns;
+        let end = row * next.columns;
+        // ConPTY can move the prompt to a new row when it reflows the grid.
+        // Reuse the anchor only for the same echoed prompt and input.
+        if frame.cells[start..start + col]
+            .iter()
+            .zip(&cells[end..end + col])
+            .all(|(old, new)| old.character == new.character && old.combining == new.combining)
+        {
+            inline.row = row;
         }
     }
 

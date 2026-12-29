@@ -277,9 +277,30 @@ pub(super) fn run(test_workspace: Entity<Workspace>, window: &mut Window) {
                     })?;
                     return Ok::<_, anyhow::Error>(());
                 }
+                if let Some(fixture) = std::env::var_os(crate::forwards::smoke::FIXTURE_ENV) {
+                    let result = async {
+                        let kubectl = crate::forwards::smoke::verify(
+                            std::path::Path::new(&fixture),
+                            &test_workspace,
+                            cx,
+                        )
+                        .await?;
+                        verify_kubernetes_refresh_tick(&test_workspace, kubectl, cx).await
+                    }
+                    .await;
+                    cx.update(|_, cx| {
+                        match result {
+                            Ok(()) => println!("GPUI forwarding and auto-refresh smoke completed"),
+                            Err(error) => {
+                                eprintln!("GPUI forwarding or auto-refresh smoke failed: {error:#}")
+                            }
+                        }
+                        cx.quit();
+                    })?;
+                    return Ok(());
+                }
                 let result = async {
                     TerminalView::verify_commands(&terminal, cx).await?;
-                    crate::forwards::smoke::verify(&test_workspace, cx).await?;
                     verify_tab_hover(&test_workspace, cx).await
                 }
                 .await;
@@ -447,42 +468,7 @@ fn run_workspace(test_workspace: Entity<Workspace>, window: &mut Window) {
                                     }
                                     cx.set_global(KubernetesCompareProbe::default());
                                     test_workspace.update(cx, |workspace, cx| {
-                                        let tab = workspace.kubernetes_tab(window, cx);
-                                        workspace.tabs.push(tab);
-                                        workspace.select_tab(workspace.tabs.len() - 1, window, cx);
-                                        workspace.kubernetes_load = None;
-                                        let contexts = ["fixture-a", "fixture-b", "fixture-c", "fixture-d"];
-                                        workspace.kubernetes_contexts = Some(Ok(contexts.map(str::to_owned).into()));
-                                        workspace.kubernetes_selected.extend(contexts.map(str::to_owned));
-                                        workspace.kubernetes_run = Some(KubernetesRun {
-                                            plan: kubernetes::RunPlan::Preset(kubernetes::Preset::Pods),
-                                            active: 0,
-                                            started: Instant::now(),
-                                            elapsed: Some(Duration::from_millis(100)),
-                                            log: None,
-                                            rows: contexts.map(|context| KubernetesRunRow {
-                                                context: context.into(),
-                                                checks: Some(vec![kubernetes::CheckResult {
-                                                    index: 0,
-                                                    label: "Pod issues",
-                                                    command: "kubectl get pods -A -o json".into(),
-                                                    summary: "1/1 pods need attention".into(),
-                                                    output: format!("NAME          STATUS\n{context}-pod   CrashLoopBackOff\n").into(),
-                                                    failed: false,
-                                                    issues: true,
-                                                    pods: Some(vec![kubernetes::PodRow {
-                                                        namespace: "default".into(),
-                                                        name: "fixture-pod".into(),
-                                                        ready: "0/1".into(),
-                                                        status: "CrashLoopBackOff".into(),
-                                                        restarts: 2,
-                                                        age: "1m".into(),
-                                                        state: kubernetes::Status::Failed,
-                                                    }]),
-                                                }]),
-                                            }).into(),
-                                        });
-                                        cx.notify();
+                                        install_kubernetes_fixture(workspace, &["fixture-a", "fixture-b", "fixture-c", "fixture-d"], window, cx);
                                     });
                                     window.on_next_frame(move |window, _| {
                                         window.on_next_frame(move |window, cx| {
@@ -677,6 +663,58 @@ fn check_kubernetes_sidebar_drag(workspace: &Entity<Workspace>, window: &mut Win
             });
         });
     }
+}
+
+fn install_kubernetes_fixture(
+    workspace: &mut Workspace,
+    contexts: &[&str],
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let tab = workspace.kubernetes_tab(window, cx);
+    workspace.tabs.push(tab);
+    workspace.select_tab(workspace.tabs.len() - 1, window, cx);
+    workspace.kubernetes_load = None;
+    workspace.kubernetes_contexts = Some(Ok(contexts
+        .iter()
+        .map(|&context| context.to_owned())
+        .collect()));
+    workspace
+        .kubernetes_selected
+        .extend(contexts.iter().map(|&context| context.to_owned()));
+    workspace.kubernetes_run = Some(KubernetesRun {
+        plan: kubernetes::RunPlan::Preset(kubernetes::Preset::Pods),
+        active: 0,
+        started: Instant::now(),
+        elapsed: Some(Duration::from_millis(100)),
+        log: None,
+        rows: contexts
+            .iter()
+            .map(|&context| KubernetesRunRow {
+                context: context.into(),
+                checks: Some(vec![kubernetes::CheckResult {
+                    index: 0,
+                    label: "Pod issues",
+                    command: "kubectl get pods -A -o json".into(),
+                    summary: "1/1 pods need attention".into(),
+                    output: format!("NAME          STATUS\n{context}-pod   CrashLoopBackOff\n")
+                        .into(),
+                    failed: false,
+                    issues: true,
+                    pods: Some(vec![kubernetes::PodRow {
+                        namespace: "default".into(),
+                        name: "fixture-pod".into(),
+                        ready: "0/1".into(),
+                        status: "CrashLoopBackOff".into(),
+                        restarts: 2,
+                        age: "1m".into(),
+                        state: kubernetes::Status::Failed,
+                    }]),
+                }]),
+            })
+            .collect(),
+    });
+    cx.notify();
 }
 
 fn check_kubernetes_compare(workspace: Entity<Workspace>, window: &mut Window, cx: &mut App) {
@@ -978,86 +1016,87 @@ async fn verify_kubernetes_comparison(
         "Turning off auto-refresh left a scheduled check"
     );
     println!("GPUI Kubernetes auto-refresh armed, paused, resumed, and disabled");
-    if let Some(fixture) = std::env::var_os("RELAY_FORWARD_SMOKE_FIXTURE") {
-        let fixture: serde_json::Value = serde_json::from_slice(&std::fs::read(fixture)?)?;
-        let executable = fixture["kubectl"]
-            .as_str()
-            .ok_or_else(|| anyhow::anyhow!("Kubernetes fixture executable missing"))?;
-        let (original_exe, history_count, selected_result) = cx.update(|_, cx| {
-            workspace.update(cx, |view, cx| {
-                let original =
-                    std::mem::replace(&mut view.kubectl_executable, executable.to_owned());
-                view.kubernetes_view.auto_refresh = true;
-                view.kubernetes_view.refresh_interval = crate::kube_refresh::Interval::Five;
-                let selected = view.kubernetes_run.as_ref().unwrap().active;
-                cx.notify();
-                (original, view.kubernetes_history.len(), selected)
+    Ok(())
+}
+
+async fn verify_kubernetes_refresh_tick(
+    workspace: &Entity<Workspace>,
+    kubectl: PathBuf,
+    cx: &mut AsyncWindowContext,
+) -> anyhow::Result<()> {
+    let plan = kubernetes::custom_plan("get pods")?;
+    let (history_count, selected_result) = cx.update(|window, cx| {
+        workspace.update(cx, |view, cx| {
+            view.kubectl_executable = kubectl.to_string_lossy().into_owned();
+            install_kubernetes_fixture(view, &["fixture-a", "fixture-b"], window, cx);
+            let run = view.kubernetes_run.as_mut().unwrap();
+            run.plan = plan;
+            run.active = 1;
+            view.kubernetes_view.auto_refresh = true;
+            view.kubernetes_view.refresh_interval = crate::kube_refresh::Interval::Five;
+            view.sync_kube_refresh(cx);
+            (view.kubernetes_history.len(), 1)
+        })
+    })?;
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        cx.background_executor()
+            .timer(Duration::from_millis(100))
+            .await;
+        let updated = cx.update(|_, cx| {
+            let run = workspace.read(cx).kubernetes_run.as_ref().unwrap();
+            run.rows.iter().all(|row| {
+                row.checks.as_ref().is_some_and(|checks| {
+                    checks
+                        .iter()
+                        .any(|check| check.output.contains("REFRESH_FIXTURE_POD"))
+                })
             })
         })?;
-        let deadline = Instant::now() + Duration::from_secs(12);
-        loop {
-            cx.background_executor()
-                .timer(Duration::from_millis(100))
-                .await;
-            let updated = cx.update(|_, cx| {
-                let run = workspace.read(cx).kubernetes_run.as_ref().unwrap();
-                run.rows.iter().all(|row| {
-                    row.checks.as_ref().is_some_and(|checks| {
-                        checks
-                            .iter()
-                            .any(|check| check.output.contains("REFRESH_FIXTURE_POD"))
-                    })
-                })
-            })?;
-            if updated {
-                break;
-            }
-            anyhow::ensure!(
-                Instant::now() < deadline,
-                "Auto-refresh did not publish fixture results"
-            );
+        if updated {
+            break;
         }
-        let refreshed_at = cx.update(|_, cx| {
-            workspace.update(cx, |view, cx| {
-                view.sync_kube_refresh(cx);
-                anyhow::ensure!(
-                    view.kube_refresh.is_some(),
-                    "Auto-refresh did not schedule another tick"
-                );
-                view.kubernetes_view.auto_refresh = false;
-                view.sync_kube_refresh(cx);
-                anyhow::ensure!(
-                    view.kube_refresh.is_none(),
-                    "Disabling refresh left the timer armed"
-                );
-                cx.notify();
-                Ok::<_, anyhow::Error>(view.kubernetes_run.as_ref().unwrap().started)
-            })
-        })??;
-        cx.background_executor()
-            .timer(Duration::from_millis(5250))
-            .await;
-        cx.update(|_, cx| {
-            workspace.update(cx, |view, cx| {
-                view.kubernetes_view.refresh_interval = crate::kube_refresh::Interval::Thirty;
-                view.kubectl_executable = original_exe;
-                let run = view.kubernetes_run.as_ref().unwrap();
-                anyhow::ensure!(
-                    run.started == refreshed_at && view.kube_refresh.is_none(),
-                    "Results changed after disabling auto-refresh"
-                );
-                anyhow::ensure!(
-                    view.kubernetes_history.len() == history_count && run.active == selected_result,
-                    "Auto-refresh changed the run history or selection"
-                );
-                cx.notify();
-                Ok::<_, anyhow::Error>(())
-            })
-        })??;
-        println!(
-            "GPUI Kubernetes auto-refresh published results and skipped the next tick after disabling"
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "Auto-refresh did not publish fixture results"
         );
     }
+    let refreshed_at = cx.update(|_, cx| {
+        workspace.update(cx, |view, cx| {
+            view.sync_kube_refresh(cx);
+            anyhow::ensure!(
+                view.kube_refresh.is_some(),
+                "Auto-refresh did not schedule another tick"
+            );
+            view.kubernetes_view.auto_refresh = false;
+            view.sync_kube_refresh(cx);
+            anyhow::ensure!(
+                view.kube_refresh.is_none(),
+                "Disabling refresh left the timer armed"
+            );
+            cx.notify();
+            Ok::<_, anyhow::Error>(view.kubernetes_run.as_ref().unwrap().started)
+        })
+    })??;
+    cx.background_executor()
+        .timer(Duration::from_millis(5250))
+        .await;
+    cx.update(|_, cx| {
+        let view = workspace.read(cx);
+        let run = view.kubernetes_run.as_ref().unwrap();
+        anyhow::ensure!(
+            run.started == refreshed_at && view.kube_refresh.is_none(),
+            "Results changed after disabling auto-refresh"
+        );
+        anyhow::ensure!(
+            view.kubernetes_history.len() == history_count && run.active == selected_result,
+            "Auto-refresh changed the run history or selection"
+        );
+        Ok::<_, anyhow::Error>(())
+    })??;
+    println!(
+        "GPUI Kubernetes auto-refresh published results and skipped the next tick after disabling"
+    );
     Ok(())
 }
 

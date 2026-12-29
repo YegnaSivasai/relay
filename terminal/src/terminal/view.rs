@@ -656,6 +656,8 @@ impl TerminalView {
                 match result {
                     Ok(viewport) if Some(viewport.revision) != revision => {
                         let mut frame = view.frame.borrow_mut();
+                        view.commands
+                            .reanchor_inline_on_resize(&frame, viewport, &cells);
                         frame.viewport = Some(viewport);
                         std::mem::swap(&mut frame.cells, &mut cells);
                         view.commands.refresh_inline(&mut frame, cx);

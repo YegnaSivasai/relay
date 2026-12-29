@@ -300,7 +300,7 @@ fn windows_forward_manager_buttons() -> anyhow::Result<()> {
         serde_json::to_vec(&serde_json::json!({"port":port,"pin":pin,"key":key,"kubectl":stub}))?,
     )?;
     let output = Command::new(exe)
-        .env("RELAY_FORWARD_SMOKE_FIXTURE", &path)
+        .env(crate::forwards::smoke::FIXTURE_ENV, &path)
         .arg("--workspace-smoke")
         .output()?;
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -316,7 +316,7 @@ fn windows_forward_manager_buttons() -> anyhow::Result<()> {
             })
             && stdout.contains("GPUI Kubernetes forward Start and Stop passed")
             && stdout.contains("GPUI Kubernetes auto-refresh published results and skipped the next tick after disabling")
-            && stdout.contains("GPUI workspace smoke completed"),
+            && stdout.contains("GPUI forwarding and auto-refresh smoke completed"),
         "Actual Relay forward checks failed"
     );
     Ok(())

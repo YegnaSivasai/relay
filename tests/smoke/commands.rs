@@ -629,7 +629,18 @@ impl TerminalView {
             window.refresh();
         })?;
         crate::workspace_smoke::painted(cx).await?;
-        let repainted_timestamp = cx.update(|_, cx| verify_shared_text(cx))??;
+        let repainted_timestamp = cx.update(|window, cx| {
+            verify_shared_text(cx).map_err(|error| {
+                let view = terminal.read(cx);
+                let cursor = view.frame.borrow().viewport.and_then(|grid| grid.cursor);
+                error.context(format!(
+                    "Resized terminal cursor={cursor:?}, focused={}, selection={}, completion={:?}",
+                    view.focus.is_focused(window),
+                    view.selection.is_some(),
+                    view.commands.suggestion()
+                ))
+            })
+        })??;
         anyhow::ensure!(
             repainted_timestamp == timestamp,
             "The resized split painted a different command timestamp"
