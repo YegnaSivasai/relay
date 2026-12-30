@@ -67,6 +67,7 @@ use terminal_view::TerminalView;
 actions!(
     relay,
     [
+        OpenCommandLibrary,
         CopySelection,
         Paste,
         IncreaseTerminalFontSize,

@@ -53,7 +53,7 @@ impl Category {
         match self {
             Self::Appearance => "Appearance",
             Self::Terminal => "Terminal",
-            Self::Connections => "Connections",
+            Self::Connections => "SSH & Cloud",
             Self::CommandLibrary => "Command library",
             Self::Broadcast => "SSH broadcast",
             Self::SshTunnels => forwards::title(false),
@@ -130,9 +130,14 @@ const OPTIONS: &[(Category, &str, &str)] = &[
         "ssh ec2 login add edit jump host folder import",
     ),
     (
+        Category::Connections,
+        "SSH auto-reconnect",
+        "ssh keepalive keep-alive interval keep alive idle timeout attempts retries missed probes",
+    ),
+    (
         Category::CommandLibrary,
         "Command library",
-        "saved snippets presets templates docker git shell",
+        "saved recent snippets templates docker git linux windows shell",
     ),
     (Category::Broadcast, "SSH broadcast", "send command"),
     (
@@ -400,6 +405,126 @@ fn update_row(tab: &Entity<SettingsTab>, cx: &App) -> Div {
     )
 }
 
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub(crate) struct SshPreferences {
+    pub(crate) auto_reconnect: bool,
+    pub(crate) attempts: usize,
+    pub(crate) keepalive: crate::terminal_core::ssh::Keepalive,
+}
+
+impl Global for SshPreferences {}
+
+impl Default for SshPreferences {
+    fn default() -> Self {
+        Self {
+            auto_reconnect: true,
+            attempts: 5,
+            keepalive: Default::default(),
+        }
+    }
+}
+
+impl SshPreferences {
+    const FILE: &'static str = "ssh-session.json";
+
+    pub(crate) fn current(cx: &App) -> Self {
+        cx.try_global::<Self>().copied().unwrap_or_default()
+    }
+
+    pub(crate) fn load() -> gpui_kit::Result<Self> {
+        Self::read(&preference_path(Self::FILE)?)
+    }
+
+    fn read(path: &std::path::Path) -> gpui_kit::Result<Self> {
+        let mut value: Self = read_json(path)?;
+        value.attempts = value.attempts.clamp(1, 10);
+        value.keepalive.interval_seconds = value.keepalive.interval_seconds.min(3600);
+        value.keepalive.max_missed = value.keepalive.max_missed.clamp(1, 10);
+        Ok(value)
+    }
+
+    fn change(cx: &mut App, edit: impl FnOnce(&mut Self)) -> gpui_kit::Result<()> {
+        let mut value = *cx.global::<Self>();
+        edit(&mut value);
+        save_preference(Self::FILE, &value)?;
+        cx.set_global(value);
+        Ok(())
+    }
+
+    pub(crate) fn retry_seconds(self, index: usize) -> Option<u64> {
+        if !self.auto_reconnect || index >= self.attempts {
+            return None;
+        }
+        Some((2u64 << index.min(4)).min(30))
+    }
+}
+
+#[cfg(test)]
+#[path = "../../../tests/unit/ssh_preferences.rs"]
+mod ssh_preferences_tests;
+
+fn ssh_controls(cx: &App) -> Div {
+    let prefs = SshPreferences::current(cx);
+    let interval_label = |seconds| {
+        if seconds == 0 {
+            "Off".to_owned()
+        } else {
+            format!("{seconds} s")
+        }
+    };
+    let count = |label: &'static str, value: usize, edit: fn(&mut SshPreferences, usize)| {
+        choices(
+            label,
+            value,
+            format!("{label}: {value}"),
+            (1usize..=10).map(|n| (n, n.to_string().into())).collect(),
+            move |n, window, cx| {
+                let result = SshPreferences::change(cx, |prefs| edit(prefs, n));
+                report(result, window, cx);
+            },
+        )
+    };
+    ui::toolbar(cx)
+        .child("SSH auto-reconnect")
+        .child(toggle(
+            "SSH auto-reconnect",
+            prefs.auto_reconnect,
+            |enabled, cx| SshPreferences::change(cx, |prefs| prefs.auto_reconnect = enabled),
+        ))
+        .when(prefs.auto_reconnect, |row| {
+            row.child(count("Reconnect attempts", prefs.attempts, |prefs, n| {
+                prefs.attempts = n
+            }))
+        })
+        .child(choices(
+            "SSH keep-alive interval",
+            prefs.keepalive.interval_seconds,
+            format!(
+                "Keep-alive: {}",
+                interval_label(prefs.keepalive.interval_seconds)
+            ),
+            [
+                0, 5, 10, 15, 20, 30, 45, 60, 90, 120, 180, 300, 600, 900, 1800, 3600,
+            ]
+            .into_iter()
+            .map(|seconds| (seconds, interval_label(seconds).into()))
+            .collect(),
+            |seconds, window, cx| {
+                let result =
+                    SshPreferences::change(cx, |prefs| prefs.keepalive.interval_seconds = seconds);
+                report(result, window, cx);
+            },
+        ))
+        .when(prefs.keepalive.interval_seconds > 0, |row| {
+            row.child(count(
+                "Missed probes",
+                prefs.keepalive.max_missed,
+                |prefs, n| prefs.keepalive.max_missed = n,
+            ))
+        })
+}
+
 fn toggle(
     label: &'static str,
     checked: bool,
@@ -477,12 +602,38 @@ impl Workspace {
             if tab.read(cx).category == Category::Connections && tab.read(cx).search.read(cx).value().trim().is_empty())
     }
 
+    pub(crate) fn open_command_library(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(self.active).and_then(WorkspaceTab::terminal) else {
+            return;
+        };
+        let dock = tab.dock.read(cx);
+        let Some((_, id, _)) = terminal_target(dock, window, cx, tab.last_focus.as_ref()) else {
+            return;
+        };
+        let Some(terminal) = dock
+            .panel(id)
+            .and_then(|panel| panel.view().downcast::<TerminalView>().ok())
+        else {
+            return;
+        };
+        let workspace = cx.entity().downgrade();
+        terminal.update(cx, |view, cx| {
+            view.show_command_library(workspace, window, cx)
+        });
+    }
+
     pub(crate) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(index) = self
             .tabs
             .iter()
             .position(|tab| matches!(tab, WorkspaceTab::Settings(_)))
         {
+            if let Some(current) = self.tabs.get(self.active)
+                && current.terminal().is_some()
+            {
+                self.tool_returns
+                    .insert(self.tabs[index].id(), current.id());
+            }
             self.select_tab(index, window, cx);
             return;
         }
@@ -699,6 +850,10 @@ impl Workspace {
                             .flex_1()
                             .min_h_0()
                             .gap(ui::space::SM)
+                            .child(
+                                tab.read(cx)
+                                    .option("SSH auto-reconnect", ssh_controls(cx), cx),
+                            )
                             .child(self.connection_panel(
                                 if highlighted {
                                     available - px(2.)

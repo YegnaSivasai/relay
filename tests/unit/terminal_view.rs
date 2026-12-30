@@ -2,6 +2,19 @@ use super::{terminal_key_text, word_range};
 use crate::terminal_core::{CellFlags, DisplayCell};
 use gpui_kit::Keystroke;
 
+#[test]
+fn command_library_left_edge_anchors_the_right_edge() {
+    use super::{Bounds, LibraryDrag, LibraryHandle, point, px, size};
+
+    let initial = Bounds::new(point(px(50.), px(40.)), size(px(620.), px(400.)));
+    let pane = size(px(1000.), px(600.));
+    let drag = LibraryDrag::new(gpui_kit::EntityId::from(1), LibraryHandle::Left, initial);
+    let resized = drag.adjusted(point(px(500.), px(0.)), pane);
+    assert_eq!(resized.right(), initial.right());
+    assert_eq!(resized.size.width, px(420.));
+    assert_eq!(resized.size.height, initial.size.height);
+}
+
 fn cells(text: &str) -> Vec<DisplayCell> {
     text.chars()
         .map(|character| DisplayCell {
@@ -164,4 +177,65 @@ fn aws_browser_handoff_requires_a_complete_prompted_link() {
         ),
         None
     );
+}
+
+#[test]
+fn terminal_queue_coalesces_only_adjacent_safe_events() {
+    use super::{GridPoint, ScrollRequest, TerminalRequest, VecDeque, enqueue_request};
+    let mut pending = VecDeque::new();
+    for _ in 0..10_000 {
+        enqueue_request(
+            &mut pending,
+            TerminalRequest::Scroll(ScrollRequest::Lines(1), None),
+        );
+    }
+    assert_eq!(pending.len(), 1);
+    assert!(matches!(
+        pending.front(),
+        Some(TerminalRequest::Scroll(ScrollRequest::Lines(10_000), None))
+    ));
+    enqueue_request(
+        &mut pending,
+        TerminalRequest::Scroll(ScrollRequest::Lines(-1), None),
+    );
+    assert_eq!(pending.len(), 2);
+    let (reply, _) = async_channel::bounded(1);
+    enqueue_request(&mut pending, TerminalRequest::Copy(false, reply));
+    enqueue_request(
+        &mut pending,
+        TerminalRequest::Scroll(ScrollRequest::Offset(2), None),
+    );
+    enqueue_request(
+        &mut pending,
+        TerminalRequest::Scroll(ScrollRequest::Offset(5), None),
+    );
+    assert_eq!(pending.len(), 4);
+    assert!(matches!(
+        pending.get(2),
+        Some(TerminalRequest::Copy(false, _))
+    ));
+    assert!(matches!(
+        pending.back(),
+        Some(TerminalRequest::Scroll(ScrollRequest::Offset(5), None))
+    ));
+    let first = GridPoint::new(
+        alacritty_terminal::index::Line(0),
+        alacritty_terminal::index::Column(1),
+    );
+    let last = GridPoint::new(
+        alacritty_terminal::index::Line(0),
+        alacritty_terminal::index::Column(2),
+    );
+    enqueue_request(&mut pending, TerminalRequest::Extend(first));
+    enqueue_request(&mut pending, TerminalRequest::Extend(last));
+    assert!(matches!(pending.back(), Some(TerminalRequest::Extend(point)) if *point == last));
+    enqueue_request(
+        &mut pending,
+        TerminalRequest::Scroll(ScrollRequest::Lines(1), Some(last)),
+    );
+    enqueue_request(
+        &mut pending,
+        TerminalRequest::Scroll(ScrollRequest::Lines(1), Some(last)),
+    );
+    assert_eq!(pending.len(), 7);
 }

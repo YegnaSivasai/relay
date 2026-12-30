@@ -72,11 +72,50 @@ impl Render for DownloadDragPreview {
     }
 }
 
+#[derive(Default)]
+struct DirectoryFilter {
+    query: String,
+    matching: Option<Arc<[usize]>>,
+}
+
+impl DirectoryFilter {
+    fn update(&mut self, entries: &[crate::terminal_core::ssh::SftpEntry], query: String) -> bool {
+        if self.query == query {
+            return false;
+        }
+        self.matching = if query.is_empty() {
+            None
+        } else {
+            let mut folded = String::new();
+            let mut matches =
+                |index: usize| name_matches_filter(&entries[index].name, &query, &mut folded);
+            // Adding text can only narrow a substring search. Reuse the last
+            // result, including an empty result, instead of scanning all files.
+            Some(
+                match self
+                    .matching
+                    .as_ref()
+                    .filter(|_| query.contains(&self.query))
+                {
+                    Some(previous) => previous
+                        .iter()
+                        .copied()
+                        .filter(|&index| matches(index))
+                        .collect(),
+                    None => (0..entries.len()).filter(|&index| matches(index)).collect(),
+                },
+            )
+        };
+        self.query = query;
+        true
+    }
+}
+
 pub struct SftpBrowser {
     connection: SshConnection,
     input: Entity<InputState>,
     filter: Entity<InputState>,
-    matching_entries: Option<Arc<[usize]>>,
+    directory_filter: DirectoryFilter,
     edit_path: bool,
     _filter_events: Subscription,
     new_folder: Option<Entity<InputState>>,
@@ -122,8 +161,7 @@ impl SftpBrowser {
         });
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter files"));
         let filter_events = cx.subscribe(&filter, |browser: &mut Self, _, event, cx| {
-            if matches!(event, InputEvent::Change) {
-                browser.update_filter(cx);
+            if matches!(event, InputEvent::Change) && browser.update_filter(cx) {
                 browser.scroll.scroll_to_item(0, ScrollStrategy::Top);
                 cx.notify();
             }
@@ -132,7 +170,7 @@ impl SftpBrowser {
             connection,
             input,
             filter,
-            matching_entries: None,
+            directory_filter: DirectoryFilter::default(),
             edit_path: false,
             _filter_events: filter_events,
             new_folder: None,
@@ -158,23 +196,17 @@ impl SftpBrowser {
         browser
     }
 
-    fn update_filter(&mut self, cx: &App) {
+    fn update_filter(&mut self, cx: &App) -> bool {
         let query = self.filter.read(cx).value().trim().to_lowercase();
-        self.matching_entries =
-            self.directory
-                .as_ref()
-                .filter(|_| !query.is_empty())
-                .map(|directory| {
-                    let mut folded = String::new();
-                    directory
-                        .entries
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(index, entry)| {
-                            name_matches_filter(&entry.name, &query, &mut folded).then_some(index)
-                        })
-                        .collect()
-                });
+        let entries = self
+            .directory
+            .as_ref()
+            .map_or(&[][..], |directory| directory.entries.as_slice());
+        self.directory_filter.update(entries, query)
+    }
+
+    pub(crate) fn shell_directory(&self) -> Option<&str> {
+        self.shell_directory.as_deref()
     }
 
     pub fn shell_directory_changed(&mut self, path: String, cx: &mut Context<Self>) {
@@ -225,6 +257,8 @@ impl SftpBrowser {
                 match result {
                     Ok(directory) => {
                         browser.directory = Some(directory);
+                        // Indices belong to the old listing, even if the query did not change.
+                        browser.directory_filter = DirectoryFilter::default();
                         browser.update_filter(cx);
                         browser.scroll.scroll_to_item(0, ScrollStrategy::Top);
                         browser.status = None;
@@ -328,11 +362,6 @@ impl SftpBrowser {
     }
 
     #[cfg(windows)]
-    fn prepare_download(&mut self, entry: SftpMenuContext, cx: &mut Context<Self>) {
-        self.prepare_download_for(entry, None, cx);
-    }
-
-    #[cfg(windows)]
     fn prepare_download_for(
         &mut self,
         entry: SftpMenuContext,
@@ -382,9 +411,9 @@ impl SftpBrowser {
                 let local = work.path().join(&entry.name);
                 let bytes = if entry.is_directory {
                     connection.download_directory_with_progress(
-                        entry.directory,
-                        entry.name,
-                        work.path().into(),
+                        &entry.directory,
+                        &entry.name,
+                        work.path(),
                         progress,
                     )?
                 } else {
@@ -511,7 +540,7 @@ impl SftpBrowser {
         self.transfer(
             async move { Ok(choice.await??.and_then(|paths| paths.into_iter().next())) },
             move |connection, path, progress| {
-                connection.download_directory_with_progress(parent, name, path, progress)
+                connection.download_directory_with_progress(&parent, &name, &path, progress)
             },
             false,
             cx,
@@ -640,9 +669,9 @@ impl SftpBrowser {
                 "Deleting remote entry…",
                 move |connection, parent| {
                     if recursive {
-                        connection.delete_directory_tree(parent, name).map(|_| ())
+                        connection.delete_directory_tree(&parent, &name).map(|_| ())
                     } else {
-                        connection.delete_entry(parent, name)
+                        connection.delete_entry(&parent, &name)
                     }
                 },
                 window,
@@ -657,7 +686,7 @@ impl SftpBrowser {
             let new = input.read(cx).value().to_string();
             self.update_directory(
                 "Renaming remote entry…",
-                move |connection, parent| connection.rename_entry(parent, old, new),
+                move |connection, parent| connection.rename_entry(&parent, &old, &new),
                 window,
                 cx,
             );
@@ -671,7 +700,7 @@ impl SftpBrowser {
         let name = input.read(cx).value().to_string();
         self.update_directory(
             "Creating folder…",
-            move |connection, parent| connection.create_directory(parent, name),
+            move |connection, parent| connection.create_directory(&parent, &name),
             window,
             cx,
         );
@@ -705,7 +734,7 @@ impl SftpBrowser {
         }
         self.transfer(
             async move { Ok(Some(paths)) },
-            move |connection, paths, progress| upload_paths(connection, paths, remote, progress),
+            move |connection, paths, progress| upload_paths(&connection, paths, &remote, progress),
             true,
             cx,
         );
@@ -728,7 +757,7 @@ impl SftpBrowser {
         self.transfer(
             async move { Ok(choice.await??.filter(|paths| !paths.is_empty())) },
             move |connection, sources, progress| {
-                upload_paths(connection, sources, remote, progress)
+                upload_paths(&connection, sources, &remote, progress)
             },
             true,
             cx,
@@ -737,9 +766,9 @@ impl SftpBrowser {
 }
 
 fn upload_paths(
-    connection: SshConnection,
+    connection: &SshConnection,
     paths: Vec<PathBuf>,
-    remote: String,
+    remote: &str,
     progress: &TransferProgress,
 ) -> gpui_kit::Result<u64> {
     paths.into_iter().try_fold(0, |bytes, source| {
@@ -753,13 +782,13 @@ fn upload_paths(
             );
         }
         let copied = if metadata.is_dir() {
-            connection.upload_directory_with_progress(source, remote.clone(), progress)
+            connection.upload_directory_with_progress(&source, remote, progress)
         } else {
             anyhow::ensure!(
                 metadata.is_file(),
                 "Select a regular file or folder to upload"
             );
-            connection.upload_with_progress(source, remote.clone(), progress)
+            connection.upload_with_progress(&source, remote, progress)
         }?;
         Ok(bytes + copied)
     })
@@ -800,7 +829,40 @@ fn row_context(
     }))
 }
 
+#[derive(Clone, Copy)]
+enum EntryAction {
+    Download,
+    Rename,
+    Delete,
+}
+
 impl SftpBrowser {
+    fn entry_action(
+        &mut self,
+        action: EntryAction,
+        entry: &SftpMenuContext,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy
+            || self
+                .directory
+                .as_ref()
+                .is_none_or(|dir| dir.path != entry.directory)
+        {
+            return;
+        }
+        let recursive = entry.is_directory && !entry.is_symlink;
+        match action {
+            EntryAction::Download if recursive => {
+                self.download_folder(entry.directory.clone(), entry.name.clone(), cx)
+            }
+            EntryAction::Download => self.download(entry.path.clone(), &entry.name, cx),
+            EntryAction::Rename => self.begin_rename(entry.name.clone(), window, cx),
+            EntryAction::Delete => self.delete(entry.name.clone(), recursive, window, cx),
+        }
+    }
+
     #[inline(never)]
     fn entry_row(
         &self,
@@ -848,10 +910,31 @@ impl SftpBrowser {
         let available = entry.path.is_some() && !self.busy;
         let menu_context = row_context(directory, entry);
         let open = menu_context.clone();
-        let rename = menu_context.clone();
-        let delete = menu_context.clone();
         let browser = cx.entity().downgrade();
         let regular = entry.file && !entry.symlink;
+        let actions = [
+            (
+                EntryAction::Download,
+                "Download",
+                "sftp-download",
+                "icons/download.svg",
+                regular || recursive,
+            ),
+            (
+                EntryAction::Rename,
+                "Rename",
+                "sftp-rename",
+                "icons/pencil.svg",
+                true,
+            ),
+            (
+                EntryAction::Delete,
+                "Delete",
+                "sftp-delete",
+                "icons/trash.svg",
+                true,
+            ),
+        ];
         let mut entry_name = ui::button(("sftp-entry", index))
             .ghost()
             .xsmall()
@@ -936,53 +1019,24 @@ impl SftpBrowser {
                     .bg(cx.theme().secondary_hover)
                     .opacity(0.)
                     .group_hover("sftp-entry", |style| style.opacity(1.))
-                    .when(regular || recursive, |row| {
-                        let download = menu_context.clone();
-                        row.child(
-                            icon_button(("sftp-download", index), "icons/download.svg", "Download")
+                    .children(actions.into_iter().filter(|action| action.4).map(
+                        |(action, label, id, icon, _)| {
+                            let entry = menu_context.clone();
+                            icon_button((id, index), icon, label)
                                 .disabled(!available)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    let Some(entry) = &download else { return };
-                                    if recursive {
-                                        this.download_folder(
-                                            entry.directory.clone(),
-                                            entry.name.clone(),
-                                            cx,
-                                        );
-                                    } else {
-                                        this.download(entry.path.clone(), &entry.name, cx);
+                                .on_click(cx.listener(move |browser, _, window, cx| {
+                                    if let Some(entry) = &entry {
+                                        browser.entry_action(action, entry, window, cx);
                                     }
-                                })),
-                        )
-                    })
-                    .child(
-                        icon_button(("sftp-rename", index), "icons/pencil.svg", "Rename")
-                            .disabled(!available)
-                            .on_click(cx.listener(move |browser, _, window, cx| {
-                                if let Some(entry) = &rename {
-                                    browser.begin_rename(entry.name.clone(), window, cx);
-                                }
-                            })),
-                    )
-                    .child(
-                        icon_button(("sftp-delete", index), "icons/trash.svg", "Delete")
-                            .disabled(!available)
-                            .on_click(cx.listener(move |browser, _, window, cx| {
-                                if let Some(entry) = &delete {
-                                    browser.delete(entry.name.clone(), recursive, window, cx);
-                                }
-                            })),
-                    ),
+                                }))
+                        },
+                    )),
             )
             .context_menu(move |mut menu, _, cx| {
                 let Some(entry) = &menu_context else {
                     return menu;
                 };
-                for (label, enabled) in [
-                    ("Download", regular || recursive),
-                    ("Rename", true),
-                    ("Delete", true),
-                ] {
+                for (action, label, _, _, enabled) in actions {
                     let browser = browser.clone();
                     let entry = entry.clone();
                     menu = menu.item(
@@ -990,33 +1044,7 @@ impl SftpBrowser {
                             .disabled(!available || !enabled)
                             .on_click(move |_, window, cx| {
                                 let _ = browser.update(cx, |browser, cx| {
-                                    if browser.busy
-                                        || browser
-                                            .directory
-                                            .as_ref()
-                                            .is_none_or(|dir| dir.path != entry.directory)
-                                    {
-                                        return;
-                                    }
-                                    match label {
-                                        "Download" if recursive => browser.download_folder(
-                                            entry.directory.clone(),
-                                            entry.name.clone(),
-                                            cx,
-                                        ),
-                                        "Download" => {
-                                            browser.download(entry.path.clone(), &entry.name, cx)
-                                        }
-                                        "Rename" => {
-                                            browser.begin_rename(entry.name.clone(), window, cx)
-                                        }
-                                        _ => browser.delete(
-                                            entry.name.clone(),
-                                            recursive,
-                                            window,
-                                            cx,
-                                        ),
-                                    }
+                                    browser.entry_action(action, &entry, window, cx);
                                 });
                             }),
                     );
@@ -1030,7 +1058,7 @@ impl SftpBrowser {
                             .disabled(!available)
                             .on_click(move |_, _, cx| {
                                 let _ = browser.update(cx, |browser, cx| {
-                                    browser.prepare_download(entry.as_ref().clone(), cx)
+                                    browser.prepare_download_for(entry.as_ref().clone(), None, cx)
                                 });
                             }),
                     );
@@ -1386,7 +1414,7 @@ impl Render for SftpBrowser {
             if self.edit_path {
                 panel = panel.child(ui::input(&self.input).aria_label("Remote directory path"));
             }
-            let matching = self.matching_entries.clone();
+            let matching = self.directory_filter.matching.clone();
             let item_count = matching
                 .as_ref()
                 .map_or(directory.entries.len(), |entries| entries.len());

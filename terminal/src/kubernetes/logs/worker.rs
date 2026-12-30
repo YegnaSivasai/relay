@@ -45,7 +45,7 @@ impl Tail {
         let mut result = String::with_capacity(prefix.len() + self.text.len());
         result.push_str(prefix);
         let text = String::from_utf8_lossy(self.text.make_contiguous());
-        result.extend(clean_chars(&text));
+        crate::kubernetes::append_clean_text(&mut result, &text, false);
         Some(result)
     }
 }

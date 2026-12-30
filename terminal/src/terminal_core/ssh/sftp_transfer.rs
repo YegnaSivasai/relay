@@ -39,7 +39,7 @@ impl TransferProgress {
     }
 }
 
-pub(super) async fn copy_file(
+async fn copy_file(
     reader: &mut (impl AsyncRead + Unpin),
     writer: &mut (impl AsyncWrite + Unpin),
     buffer: &mut [u8],
@@ -57,6 +57,52 @@ pub(super) async fn copy_file(
         state.file_bytes = bytes;
         state.transferred += count as u64;
     }
+}
+
+pub(super) async fn upload_file(
+    session: &SftpSession,
+    remote: &str,
+    mut reader: fs::File,
+    buffer: &mut [u8],
+    progress: &TransferProgress,
+) -> Result<u64> {
+    let size = reader.metadata().await?.len();
+    let mut writer = session
+        .open_with_flags(
+            remote,
+            OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE,
+        )
+        .await?;
+    progress.begin(remote, Some(size));
+    let bytes = copy_file(&mut reader, &mut writer, buffer, progress).await?;
+    writer.close().await?;
+    progress.complete();
+    Ok(bytes)
+}
+
+pub(super) async fn download_file(
+    session: &SftpSession,
+    remote: &str,
+    size: Option<u64>,
+    destination: &Path,
+    buffer: &mut [u8],
+    progress: &TransferProgress,
+) -> Result<u64> {
+    let parent = destination
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let staged = tempfile::NamedTempFile::new_in(parent)?;
+    let mut reader = session.open(remote).await?;
+    let mut writer = fs::File::from_std(staged.reopen()?);
+    progress.begin(remote, size);
+    let bytes = copy_file(&mut reader, &mut writer, buffer, progress).await?;
+    writer.flush().await?;
+    drop(writer);
+    reader.close().await?;
+    staged.persist_noclobber(destination)?;
+    progress.complete();
+    Ok(bytes)
 }
 
 pub(super) async fn upload_tree(
@@ -99,17 +145,14 @@ pub(super) async fn upload_tree(
                 .await
                 .with_context(|| format!("Creating {remote}"))?;
         } else {
-            let mut reader = fs::File::open(&local).await?;
-            let mut writer = session
-                .open_with_flags(
-                    &remote,
-                    OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE,
-                )
-                .await?;
-            progress.begin(&remote, Some(reader.metadata().await?.len()));
-            bytes += copy_file(&mut reader, &mut writer, &mut buffer, progress).await?;
-            writer.close().await?;
-            progress.complete();
+            bytes += upload_file(
+                session,
+                &remote,
+                fs::File::open(&local).await?,
+                &mut buffer,
+                progress,
+            )
+            .await?;
         }
     }
     Ok(bytes)
@@ -167,17 +210,15 @@ pub(super) async fn download_tree(
                 canonical.as_bytes() == entry.path.as_bytes(),
                 "Remote file changed path"
             );
-            let staged =
-                tempfile::NamedTempFile::new_in(target.parent().context("Missing local parent")?)?;
-            let mut reader = session.open(&entry.path).await?;
-            let mut writer = fs::File::from_std(staged.reopen()?);
-            progress.begin(&entry.path, metadata.size);
-            bytes += copy_file(&mut reader, &mut writer, &mut buffer, progress).await?;
-            writer.flush().await?;
-            drop(writer);
-            reader.close().await?;
-            staged.persist_noclobber(target)?;
-            progress.complete();
+            bytes += download_file(
+                session,
+                &entry.path,
+                metadata.size,
+                &target,
+                &mut buffer,
+                progress,
+            )
+            .await?;
         }
     }
     Ok(bytes)

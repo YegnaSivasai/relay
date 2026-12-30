@@ -84,6 +84,16 @@ struct CommandTime {
     label: SharedString,
 }
 
+fn visible_command_times(
+    stamps: &std::collections::VecDeque<CommandTime>,
+    top: usize,
+    rows: usize,
+) -> impl DoubleEndedIterator<Item = &CommandTime> {
+    let first = stamps.partition_point(|stamp| stamp.line < top);
+    let end = stamps.partition_point(|stamp| stamp.line < top.saturating_add(rows));
+    stamps.range(first..end)
+}
+
 fn line_fingerprint(cells: &[DisplayCell]) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hash = std::collections::hash_map::DefaultHasher::new();
@@ -432,12 +442,9 @@ fn paint_grid(
             && view.columns >= 10
         {
             let top = view.history_size.saturating_sub(view.display_offset);
-            for stamp in frame.command_times.iter().rev() {
-                if stamp.line < top {
-                    break;
-                }
+            for stamp in visible_command_times(&frame.command_times, top, view.rows).rev() {
                 let row = stamp.line - top;
-                if row >= view.rows || view.cursor.is_some_and(|(r, _, _)| r == row) {
+                if view.cursor.is_some_and(|(r, _, _)| r == row) {
                     continue;
                 }
                 let start = row * view.columns;

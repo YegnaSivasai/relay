@@ -22,7 +22,7 @@ From the repository root, pass a workspace file.
 cargo run --locked -p relay -- --workspace layout.json
 ```
 
-Use **Ctrl+Shift+S** or **Settings > Connections > Save workspace layout** to save. Launch with the same layout file to restore the tab order, selected tab, and split geometry. The layout starts fresh sessions using the saved profile IDs.
+Use **Ctrl+Shift+S** or **Settings > SSH & Cloud > Save workspace layout** to save. Launch with the same layout file to restore the tab order, selected tab, and split geometry. The layout starts fresh sessions using the saved profile IDs.
 
 ### Selection, search, and shortcuts
 
@@ -56,7 +56,15 @@ Double-click a word or filename to select it, or drag to select a range. Scroll 
 
 ## SSH and EC2 connections
 
-Open **Settings > Connections > Add connection** and choose an option.
+In **Settings → SSH & Cloud**, set **SSH auto-reconnect** and **Reconnect attempts** (1–10). Turning it off cancels pending countdowns. The default is five retries after 2, 4, 8, 16 and 30 seconds. Further retries wait 30 seconds each. Authentication and host-key failures stop retries.
+
+**Keep-alive** sets the idle interval for new SSH connections, including jump hosts. Choose **Off** to disable probes. **Missed probes** controls how many unanswered probes Relay allows before dropping the connection. Defaults are 30 seconds and three missed probes. Reconnect an existing shell to apply new keep-alive settings.
+
+Use **Cancel retry** during the countdown or **Reconnect** to start manually. Closing the pane or exiting the shell stops automatic retries.
+
+An automatic reconnect skips login scripts and never resends terminal input. To keep a remote process running across network interruptions, start it in a server-side session such as `tmux` and reattach after reconnecting.
+
+Open **Settings > SSH & Cloud > Add connection** and choose an option.
 
 SSH and EC2 logins share the **Default** folder unless you assign them to a custom folder. Click the eye beside a folder to hide it when empty in Connections and the terminal launcher. Click the folder’s crossed-out eye at the bottom of Connections to show it again. Saving a login in the folder brings it back automatically.
 
@@ -72,7 +80,7 @@ Use **Save to folder** in either login form to choose **Default** or a custom fo
 | **Add EC2 login** | Choose Ubuntu, Amazon Linux, or Debian to fill in the username. Enter a reachable host and choose the SSH private key. When opening the saved profile, you can enter a new address or leave it blank to use the saved address. |
 | **Import OpenSSH config** | Choose a trusted OpenSSH configuration file to import named host aliases and supported defaults, keys, and routes. Review any shell-based proxy commands before saving. |
 
-Use a verified fingerprint or a trusted OpenSSH `known_hosts` file when available. With Trust on First Use, Relay records the first host key and rejects later key changes. Use **Advanced settings** for jump hosts, Pageant, agent forwarding, keyboard-interactive prompts, and connection reuse. Select a saved connection in the launcher to open it. The connection’s action menu lets you edit or remove it.
+Use a verified fingerprint or a trusted OpenSSH `known_hosts` file when available. For an unknown host, Relay displays the server address, key algorithm and SHA256 fingerprint before authentication. Choose Trust once, Trust & Save, or Cancel; Relay rejects changes to saved keys. Use **Advanced settings** for jump hosts, Pageant, agent forwarding, keyboard-interactive prompts, and connection reuse. Select a saved connection in the launcher to open it. The connection’s action menu lets you edit or remove it.
 
 ### Broadcast a command to SSH sessions
 
@@ -132,5 +140,89 @@ Use **Settings > Session logs > Open session logs** to find the `git`, `powershe
 Relay reads from ConPTY on a background thread, coalesces UI updates, and paints the visible grid with GPUI. The scrollback burst fixture measures terminal-core drain time and parsing separately from UI frame timing. See the [evidence pack](CODEX-EVIDENCE.md#observed-checks-and-limits) for local results and their limits.
 
 ```powershell
-cargo run --release --locked -p relay --example burst
+cargo run --release --locked -p relay --example burst --features terminal-diagnostics
+```
+
+The viewport projection benchmark compares full-grid projection with the cached-row path using identical synthetic terminal edits and alternating display buffers. It checks every result against the full grid and reports elapsed projection time and rows processed. It is deliberately opt-in, not a timing threshold in CI:
+
+```powershell
+cargo test --locked --workspace terminal_projection_benchmark -- --ignored --nocapture
+```
+
+On the local Windows debug build (2026-12-30), the 2,000-frame sparse fixture at 160 by 48 cells projected 2,094 rows instead of 96,000. Full projection took 5,054.59 ms and cached projection took 192.77 ms in that single paired run. Each cached frame matched the full reference.
+
+This isolates CPU-side viewport projection. It does not measure GPU drawing, startup, keyboard-to-screen latency, or performance of a remote SSH connection. For comparable timings, use the same machine, profile, and grid dimensions; release-mode results can be obtained by adding `--release` before the test filter.
+
+The opt-in session scaling benchmarks open 1, 10 and 50 live terminals at 80 by 24 cells with a configured 5,000-line history. The SSH fixture compares independently authenticated transports with channels on a single shared transport, verifies the transport count, and checks input/output on every channel.
+
+```powershell
+cargo test --locked -p relay session_scaling_benchmark -- --ignored --nocapture --test-threads=1
+```
+
+Each batch reports time to open the sessions, batch input/output round-trip time, private committed memory, working set, thread count, and CPU time over a one-second idle interval (as a percentage of one logical core). Memory and CPU refer to the test process, not ConPTY child processes, and SSH measurements include the in-process loopback server. These are terminal-core measurements rather than GPUI startup, GPU, WAN latency, or production SSH server capacity. The tests use disposable shells, a temporary key and a pinned loopback host key. Timing is observational, not a CI threshold.
+
+The SSH connection pool uses direct lookup for live shared transports and sweeps expired entries as the pool grows, rather than scanning every entry on every connection request.
+
+```powershell
+cargo test --locked -p relay ssh_pool_lookup_benchmark -- --ignored --nocapture
+```
+
+That synthetic lookup benchmark compares the previous full-map sweep with the current lookup path for 10,000 hits against 50 and 500 live pool entries. It excludes network I/O and authentication.
+
+Observed on the local Windows debug build (2026-12-30), with a release compilation running concurrently:
+
+| Sessions | Local ConPTY ready | Separate SSH ready | Shared SSH ready |
+| ---: | ---: | ---: | ---: |
+| 1 | 1,031.6 ms | 81.2 ms | 58.1 ms |
+| 10 | 2,098.0 ms | 516.5 ms | 88.2 ms |
+| 50 | 9,607.4 ms | 2,197.3 ms | 245.6 ms |
+
+All sessions returned their expected input/output markers and exited. At 50 sessions, the ConPTY test reported a 112.34 MiB private-memory delta and 150 added threads; shared SSH reported a 94.12 MiB delta and 100 added threads. No process CPU time was recorded during the sampled one-second idle windows. This identifies per-session thread and memory overhead as a candidate for future profiling, not a guarantee of idle CPU usage in the desktop application.
+
+Two runs of the 10,000-hit SSH pool benchmark measured 77.90–94.89 ms for the previous path and 35.31–38.31 ms for direct lookup with 50 live entries. At 500 live entries, the respective ranges were 409.11–732.06 ms and 25.06–41.19 ms.
+
+SSH shell input now uses a single bounded, asynchronous 64-entry queue. SSH output is processed in order by up to four shared blocking parser jobs, each coalescing available packets into 8 KiB parse chunks and yielding the worker after a bounded batch. The SSH runtime does not perform the synchronous transcript writes or acquire terminal grid locks during parsing. Idle SSH shells no longer own reader or writer threads. ConPTY, serial and Telnet retain their blocking I/O paths.
+
+The follow-up Windows debug benchmark (2026-12-30), run without a concurrent release compilation, verified all 1, 10 and 50 SSH session batches. For 50 shared SSH shells:
+
+| Metric | Previous run | Shared parser pool |
+| --- | ---: | ---: |
+| Test-process threads, including fixture server | 111 | 17 |
+| Added threads during the 50-session batch | 100 | 0 |
+| Private committed memory | 117.16 MiB | 112.96 MiB |
+| Private committed memory delta | +94.12 MiB | +91.08 MiB |
+| All shells opened | 245.6 ms | 97.7 ms |
+| All echo markers received | 789.0 ms | 16.1 ms |
+
+The earlier timing run competed with release compilation, so the timing figures are observations, not a controlled speedup measurement. The thread count confirms removal of the two dedicated SSH I/O threads per session. That revision's session memory was largely dominated by the pinned `vte 0.15.0` parser's eager 2 MiB synchronized-update buffer per processor. No parser dependency was modified in that round.
+
+The follow-up ConPTY benchmark also verified and closed all 1, 10 and 50 shells. Its 50-session batch reported 155 total test-process threads and 117.42 MiB private committed memory; reducing local terminal thread and allocation overhead remains separate work.
+
+The [local VTE patch](vendor/vte/PATCHES.md) subsequently made synchronized-update allocations demand-driven, retaining at most 64 KiB of reusable capacity after completion and releasing larger buffers. The existing 2 MiB update-size limit and synchronized rendering behavior remain unchanged.
+
+Paired Windows debug test-process private memory measurements (2026-12-30, neither run competing with a release compilation):
+
+| Sessions | Local before | Local after | Shared SSH before | Shared SSH after |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 5.58 MiB | 3.59 MiB | 7.13 MiB | 5.04 MiB |
+| 10 | 26.27 MiB | 6.23 MiB | 26.72 MiB | 6.53 MiB |
+| 50 | 117.45 MiB | 17.18 MiB | 112.80 MiB | 11.96 MiB |
+
+Individual SSH transports at 50 sessions also dropped from 120.47 MiB to 19.67 MiB. All sessions returned their expected markers and exited cleanly. Working sets changed little because the previous eager allocation was largely untouched. These are private committed bytes of the test process, not the resident RAM of the full desktop app or its subprocesses. Sequential batches can retain some allocations from earlier batches.
+
+The next ConPTY change replaces dedicated process-exit wait threads with one-shot Windows thread-pool waits. The callback retains the child handle until the wait is disarmed, then closes the pseudoconsole outside the master lock so the existing reader can drain final output. A dedicated waiter remains as a fallback if native registration is unavailable; the blocking read and write paths are unchanged.
+
+Paired Windows debug benchmarks (2026-12-30, with the VTE patch in both builds):
+
+| Sessions | Total threads before | Total threads after | Added threads before → after | Private memory before → after |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 8 | 7 | 3 → 2 | 3.58 → 3.52 MiB |
+| 10 | 35 | 27 | 30 → 20 | 6.23 → 5.76 MiB |
+| 50 | 155 | 108 | 150 → 100 | 17.22 → 15.03 MiB |
+
+Every shell completed the input/output round trip and exited. The Windows pool can retain a few shared threads from preceding batches, which explains why the total process thread count has a different baseline. The remaining two dedicated threads per active local terminal handle blocking ConPTY input and output. These figures exclude the shell and pseudoconsole subprocesses.
+
+```powershell
+cargo test --locked -p vte --lib
+cargo test --locked -p relay session_scaling_benchmark -- --ignored --nocapture --test-threads=1
 ```

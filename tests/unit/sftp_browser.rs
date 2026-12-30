@@ -43,3 +43,48 @@ fn sftp_browser_row_actions_share_a_snapshot_across_refreshes() {
     assert_eq!(action.name, "資料");
     assert!(action.is_directory && action.is_symlink);
 }
+
+#[test]
+fn sftp_filter_narrows_results_and_restores_them_when_query_is_removed() {
+    use super::DirectoryFilter;
+    use crate::terminal_core::ssh::SftpEntry;
+    let entries: Vec<_> = [
+        "BUILD.LOG",
+        "build-info",
+        "report.log",
+        "R\u{e9}sum\u{e9}.txt",
+    ]
+    .into_iter()
+    .map(|name| SftpEntry {
+        name: name.into(),
+        path: None,
+        directory: false,
+        symlink: false,
+        file: true,
+        bytes: 0,
+        permissions: None,
+        modified: None,
+    })
+    .collect();
+    let mut filter = DirectoryFilter::default();
+    assert!(filter.update(&entries, "build".into()));
+    assert_eq!(filter.matching.as_deref(), Some(&[0, 1][..]));
+    let indices = filter.matching.clone().unwrap();
+    assert!(!filter.update(&entries, "build".into()));
+    assert!(std::sync::Arc::ptr_eq(
+        &indices,
+        filter.matching.as_ref().unwrap()
+    ));
+    assert!(filter.update(&entries, "build.".into()));
+    assert_eq!(filter.matching.as_deref(), Some(&[0][..]));
+    assert!(filter.update(&entries, "build.invalid".into()));
+    assert_eq!(filter.matching.as_deref(), Some(&[][..]));
+    assert!(filter.update(&entries, "build".into()));
+    assert_eq!(filter.matching.as_deref(), Some(&[0, 1][..]));
+    assert!(filter.update(&entries, "log".into()));
+    assert_eq!(filter.matching.as_deref(), Some(&[0, 2][..]));
+    assert!(filter.update(&entries, "r\u{e9}sum\u{e9}".into()));
+    assert_eq!(filter.matching.as_deref(), Some(&[3][..]));
+    assert!(filter.update(&entries, String::new()));
+    assert!(filter.matching.is_none());
+}

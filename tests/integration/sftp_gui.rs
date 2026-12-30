@@ -90,6 +90,22 @@ impl server::Handler for Server {
         Ok(())
     }
 
+    async fn data(
+        &mut self,
+        _: ChannelId,
+        bytes: &[u8],
+        session: &mut server::Session,
+    ) -> anyhow::Result<()> {
+        if bytes == b"fixture-drop" {
+            session.disconnect(
+                russh::Disconnect::ConnectionLost,
+                "simulated network loss",
+                "en",
+            )?;
+        }
+        Ok(())
+    }
+
     async fn exec_request(
         &mut self,
         channel: ChannelId,
@@ -857,7 +873,7 @@ fn run_fixture(download: bool, embedded: bool) -> anyhow::Result<()> {
                                         is_symlink: false,
                                     };
                                     browser.update(cx, |browser, cx| {
-                                        browser.prepare_download(entry, cx)
+                                        browser.prepare_download_for(entry, None, cx)
                                     });
                                     stage_index += 1;
                                 }

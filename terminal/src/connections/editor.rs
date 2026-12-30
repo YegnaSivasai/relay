@@ -11,7 +11,9 @@ fn login_field(editor: &LoginEditor, label: &'static str, index: usize, cx: &App
         1 => "Enter the server address or DNS name.",
         2 => "Sign in as this user on the server.",
         3 => "SSH uses port 22 by default.",
-        4 => "Verify the server against this trusted host key or file.",
+        4 => {
+            "Optional: pin a verified fingerprint or known_hosts file. Leave blank to confirm unknown host keys when connecting."
+        }
         5 => "Choose the private key used to authenticate.",
         6 => "List saved jump profiles in connection order.",
         7 => "Route the SSH connection through this proxy.",
@@ -131,9 +133,9 @@ impl Workspace {
             form = form.child(ui::setting_row(
                 cx,
                 "Host verification",
-                "Trust the first key or verify it against a known_hosts file.",
+                "Confirm unknown host keys when connecting, or verify them against a known_hosts file.",
                 ui::toolbar(cx).justify_end().children(
-                    [("Trust on First Use", false), ("Known hosts", true)]
+                    [("Ask on first connection", false), ("Known hosts", true)]
                         .into_iter()
                         .map(|(label, strict)| {
                             ui::button(("ec2-trust", usize::from(strict)))
@@ -317,10 +319,7 @@ impl Workspace {
 impl Workspace {
     fn saved_jump_picker(&self, editor: &LoginEditor, cx: &mut Context<Self>) -> Div {
         let selected = editor.fields[6].read(cx).value().trim().to_string();
-        let mut logins = vec![(
-            String::new(),
-            String::from("None (direct, or manual jump host below)"),
-        )];
+        let mut logins = vec![(String::new(), String::from("Direct connection"))];
         for profile in self
             .saved_logins
             .profiles
@@ -363,7 +362,7 @@ impl Workspace {
         ui::setting_row(
             cx,
             "Saved jump profiles",
-            "Choose an intermediate SSH connection.",
+            "Choose a saved gateway to reach a private server.",
             ui::button("ssh-jump-saved-login")
                 .icon(Icon::new(IconName::ChevronDown))
                 .label(label)
@@ -390,7 +389,13 @@ impl Workspace {
                                             field.set_value("", window, cx)
                                         });
                                     }
-                                    let _ = target.update(cx, |_, cx| cx.notify());
+                                    let _ = target.update(cx, |view, cx| {
+                                        if let Some(editor) = &mut view.login_editor {
+                                            editor.manual_gateway = false;
+                                            editor.multiple_gateways = false;
+                                        }
+                                        cx.notify();
+                                    });
                                 }),
                         );
                     }
@@ -441,35 +446,99 @@ ui::preference_control(ui::input(&editor.password).aria_label("SSH password")),
                     })),
             );
             if editor.advanced {
-                let jump_hints = [
-                    "Leave blank for a direct connection or to use saved jump profiles.",
-                    "Leave blank to use your SSH username.",
-                    "Use the SSH port on the intermediate server.",
-                ];
-                drawer = drawer
-
-.child(self.saved_jump_picker(editor, cx))
-.children(JUMP_FIELDS.iter().zip(&editor.jump_fields).zip(jump_hints).map(|((label, input),description)| {
-ui::preference_field(cx,label,description,input)
-}))
-.child(ui::setting_row(
-cx,
-"Jump password (optional)",
-"Save the jump host password in Windows Credential Manager.",
-ui::preference_control(ui::input(&editor.jump_password).aria_label("Jump host password")),
-))
-
-.child(ui::helper(cx).child("Leave host verification blank to trust the first host key. To verify it in advance, enter a fingerprint or known_hosts file below."));
-                for (index, label) in LOGIN_FIELDS.iter().enumerate().skip(4) {
-                    if index != 5 || editor.has_existing_private_key() {
-                        drawer = drawer.child(login_field(editor, label, index, cx));
+                drawer = drawer.child(login_field(editor, LOGIN_FIELDS[4], 4, cx));
+                if editor.has_existing_private_key() {
+                    drawer = drawer.child(login_field(editor, LOGIN_FIELDS[5], 5, cx));
+                }
+                drawer = drawer.child(self.saved_jump_picker(editor, cx));
+                if editor.fields[6].read(cx).value().trim().is_empty() {
+                    drawer = drawer.child(
+                        ui::button("manual-gateway")
+                            .ghost()
+                            .label(if editor.manual_gateway {
+                                "Hide manual gateway"
+                            } else {
+                                "Enter a gateway manually"
+                            })
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                if let Some(editor) = &mut view.login_editor {
+                                    editor.manual_gateway = !editor.manual_gateway;
+                                    cx.notify();
+                                }
+                            })),
+                    );
+                    if editor.manual_gateway {
+                        let hints = [
+                            "Enter the gateway address.",
+                            "Leave blank to use your SSH username.",
+                            "Usually 22.",
+                        ];
+                        for ((label, input), hint) in
+                            JUMP_FIELDS.iter().zip(&editor.jump_fields).zip(hints)
+                        {
+                            drawer = drawer.child(ui::preference_field(cx, label, hint, input));
+                        }
+                        drawer = drawer.child(ui::setting_row(
+                            cx,
+                            "Jump password (optional)",
+                            "Save the gateway password in Windows Credential Manager.",
+                            ui::preference_control(
+                                ui::input(&editor.jump_password).aria_label("Jump host password"),
+                            ),
+                        ));
+                    }
+                }
+                if !editor.manual_gateway {
+                    drawer = drawer.child(
+                        ui::button("multiple-gateways")
+                            .ghost()
+                            .label(if editor.multiple_gateways {
+                                "Hide jump profile IDs"
+                            } else {
+                                "Use multiple jump hosts"
+                            })
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                if let Some(editor) = &mut view.login_editor {
+                                    editor.multiple_gateways = !editor.multiple_gateways;
+                                    cx.notify();
+                                }
+                            })),
+                    );
+                    if editor.multiple_gateways {
+                        drawer = drawer.child(login_field(editor, LOGIN_FIELDS[6], 6, cx));
+                    }
+                }
+                drawer = drawer.child(
+                    ui::button("ssh-proxy-fields")
+                        .ghost()
+                        .label(if editor.show_proxy {
+                            "Hide proxy settings"
+                        } else {
+                            "Use a proxy"
+                        })
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            if let Some(editor) = &mut view.login_editor {
+                                editor.show_proxy = !editor.show_proxy;
+                                cx.notify();
+                            }
+                        })),
+                );
+                if editor.show_proxy {
+                    drawer = drawer.child(login_field(editor, LOGIN_FIELDS[7], 7, cx));
+                    if editor.fields[7..]
+                        .iter()
+                        .any(|field| !field.read(cx).value().trim().is_empty())
+                    {
+                        drawer = drawer
+                            .child(login_field(editor, LOGIN_FIELDS[8], 8, cx))
+                            .child(login_field(editor, LOGIN_FIELDS[9], 9, cx));
                     }
                 }
                 drawer = drawer
                     .child(ui::setting_row(
                         cx,
                         "Use SSH agent",
-                        "Use keys loaded in your local SSH agent.",
+                        "Sign in with a key you already loaded. Run ssh-add -l locally to list available keys.",
                         ui::checkbox("ssh-login-agent")
                             .disabled(editor.iam)
                             .accessibility_label("Use SSH agent")
@@ -533,7 +602,7 @@ ui::preference_control(ui::input(&editor.jump_password).aria_label("Jump host pa
                     .child(ui::setting_row(
                         cx,
                         "Forward local agent",
-                        "Allow the remote host to request signatures from your local agent.",
+                        "Only enable this on a trusted host. It can use your keys to sign in to other servers while connected.",
                         ui::checkbox("ssh-login-agent-forward")
                             .accessibility_label("Forward local agent")
                             .checked(editor.agent_forward)

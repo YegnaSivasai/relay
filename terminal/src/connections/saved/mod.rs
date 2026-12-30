@@ -88,18 +88,28 @@ impl SavedLogins {
     }
 
     pub fn extend(&mut self, profiles: Vec<Profile>) -> Result<(usize, usize)> {
-        let mut updated = self.clone();
-        let mut added = 0;
-        let mut duplicates = 0;
-        for profile in profiles {
-            if updated.profiles.iter().any(|p| p.id == profile.id) {
-                duplicates += 1;
-            } else {
-                updated.profiles.push(profile);
-                added += 1;
-            }
-        }
+        // Index IDs once, including duplicates in this import. Borrow the IDs
+        // rather than cloning every profile just to check for duplicates.
+        let mut ids: std::collections::HashSet<&str> = self
+            .profiles
+            .iter()
+            .map(|profile| profile.id.as_str())
+            .collect();
+        let accepted: Vec<_> = profiles
+            .iter()
+            .map(|profile| ids.insert(profile.id.as_str()))
+            .collect();
+        drop(ids);
+        let added = accepted.iter().filter(|&&keep| keep).count();
+        let duplicates = profiles.len() - added;
         if added > 0 {
+            let mut updated = self.clone();
+            updated.profiles.extend(
+                profiles
+                    .into_iter()
+                    .zip(accepted)
+                    .filter_map(|(profile, keep)| keep.then_some(profile)),
+            );
             self.commit(updated)?;
         }
         Ok((added, duplicates))

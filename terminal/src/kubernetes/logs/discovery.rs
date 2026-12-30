@@ -18,10 +18,20 @@ pub(super) struct Pod {
 
 impl Pod {
     pub(super) fn label(&self) -> String {
-        format!(
+        let mut label = String::new();
+        self.write_label(&mut label);
+        label
+    }
+
+    pub(super) fn write_label(&self, label: &mut String) {
+        use std::fmt::Write as _;
+        label.clear();
+        write!(
+            label,
             "{} / {}/{} / {}",
             self.context, self.namespace, self.name, self.container
         )
+        .expect("writing to String cannot fail");
     }
 
     pub(super) fn command(&self, exe: &str, kubeconfig: Option<&str>) -> Command {

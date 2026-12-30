@@ -698,6 +698,28 @@ impl TerminalView {
             view.ssh.is_some()
         })
         .await?;
+        cx.update(|_, cx| {
+            terminal.update(cx, |view, cx| view.send("fixture-drop".into(), cx));
+        })?;
+        wait_for_terminal(
+            terminal,
+            cx,
+            "SSH transport loss did not schedule a retry",
+            |view| view.disconnected && view.ssh_retry.is_some(),
+        )
+        .await?;
+        wait_for_terminal(
+            terminal,
+            cx,
+            "SSH transport did not recover automatically",
+            |view| {
+                view.ssh_retry.is_none()
+                    && view.broadcast_target().is_some()
+                    && output_lines(view, "relay SSH fixture>") == 1
+            },
+        )
+        .await?;
+        println!("GPUI SSH transport loss automatically opened a fresh shell");
         for disconnect in [false, true] {
             cx.update(|_, cx| terminal.update(cx, |view, cx| view.toggle_health(cx)))?;
             wait_for_terminal(
@@ -713,7 +735,12 @@ impl TerminalView {
                     terminal,
                     cx,
                     "SSH disconnect did not stop health sampling",
-                    |view| view.disconnected && view.health_task.is_none() && view.health.is_none(),
+                    |view| {
+                        view.disconnected
+                            && view.health_task.is_none()
+                            && view.health.is_none()
+                            && view.ssh_retry.is_none()
+                    },
                 )
                 .await?;
             } else {
@@ -978,6 +1005,114 @@ impl TerminalView {
             |view| at_end(view, ">"),
         )
         .await?;
+        use crate::settings::command_library::TabSmoke;
+        cx.update(|_, cx| {
+            cx.set_global(TabSmoke {
+                path: fixture.path().join("command-tabs.json"),
+                docker: Default::default(),
+            });
+        })?;
+        cx.update(|window, cx| {
+            terminal.update(cx, |view, cx| {
+                view.focus.focus(window, cx);
+                view.toggle_commands(window, cx);
+            });
+        })?;
+        crate::workspace_smoke::painted(cx).await?;
+        cx.update(|window, cx| {
+            let view = terminal.read(cx);
+            anyhow::ensure!(
+                view.library.is_some(),
+                "Command library did not open over the terminal"
+            );
+            anyhow::ensure!(
+                !view.focus.contains_focused(window, cx),
+                "Library search did not take focus"
+            );
+            let position = cx
+                .global::<TabSmoke>()
+                .docker
+                .get()
+                .ok_or_else(|| anyhow::anyhow!("Docker tab not painted"))?;
+            for event in [
+                PlatformInput::MouseDown(MouseDownEvent {
+                    position,
+                    click_count: 1,
+                    ..Default::default()
+                }),
+                PlatformInput::MouseUp(MouseUpEvent {
+                    position,
+                    click_count: 1,
+                    ..Default::default()
+                }),
+            ] {
+                window.dispatch_event(event, cx);
+            }
+            Ok::<_, anyhow::Error>(())
+        })??;
+        crate::workspace_smoke::painted(cx).await?;
+        cx.update(|window, cx| {
+            anyhow::ensure!(
+                terminal
+                    .read(cx)
+                    .library
+                    .as_ref()
+                    .unwrap()
+                    .read(cx)
+                    .docker_selected(),
+                "Docker tab click failed"
+            );
+            window.dispatch_event(
+                PlatformInput::KeyDown(KeyDownEvent {
+                    keystroke: Keystroke::parse("escape").unwrap(),
+                    is_held: false,
+                    prefer_character_input: false,
+                }),
+                cx,
+            );
+            Ok::<_, anyhow::Error>(())
+        })??;
+        crate::workspace_smoke::painted(cx).await?;
+        cx.update(|window, cx| {
+            anyhow::ensure!(
+                terminal.read(cx).library.is_none(),
+                "Library did not close after Docker selection"
+            );
+            terminal.update(cx, |view, cx| view.toggle_commands(window, cx));
+            Ok::<_, anyhow::Error>(())
+        })??;
+        crate::workspace_smoke::painted(cx).await?;
+        cx.update(|window, cx| {
+            anyhow::ensure!(
+                terminal
+                    .read(cx)
+                    .library
+                    .as_ref()
+                    .is_some_and(|library| library.read(cx).docker_selected()),
+                "Library did not reopen on Docker"
+            );
+            println!("GPUI Docker tab selection survived closing and reopening the library");
+            window.dispatch_event(
+                PlatformInput::KeyDown(KeyDownEvent {
+                    keystroke: Keystroke::parse("escape").unwrap(),
+                    is_held: false,
+                    prefer_character_input: false,
+                }),
+                cx,
+            );
+            Ok::<_, anyhow::Error>(())
+        })??;
+        crate::workspace_smoke::painted(cx).await?;
+        cx.update(|window, cx| {
+            let view = terminal.read(cx);
+            anyhow::ensure!(
+                view.library.is_none() && view.focus.is_focused(window),
+                "Escape did not return to the originating terminal"
+            );
+            Ok::<_, anyhow::Error>(())
+        })??;
+        cx.update(|_, cx| cx.remove_global::<TabSmoke>())?;
+        println!("GPUI floating command library opened and restored terminal focus on Escape");
         verify_command_clicks(terminal, &path, cx).await?;
         verify_wrapped_sso(terminal, cx).await?;
         verify_scrollback_and_link(terminal, cx).await?;

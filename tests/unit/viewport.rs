@@ -1,4 +1,103 @@
 use super::*;
+use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
+use std::time::Instant;
+
+#[test]
+fn async_output_drains_queued_batches_in_order() -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let (session, _input) = Session::new(Size::checked(80, 24)?, 5000);
+    let transcript = tempfile::NamedTempFile::new()?;
+    let parser = output::Output::new(&session, Some(transcript.reopen()?), true);
+    let (send, inbound) = async_channel::bounded(128);
+    let mut expected = String::new();
+    // Prequeue more than one worker batch, including split VT sequences
+    // and a packet larger than the parser's 8 KiB buffer.
+    for packet in [
+        b"\x1b[3".as_slice(),
+        b"2m",
+        b"\x1b]7;file://fixture/with",
+        b"%20spaces\x07",
+        b"\x1b[?1h",
+    ] {
+        send.try_send(bytes::Bytes::copy_from_slice(packet))?;
+    }
+    for i in 0..96 {
+        let line = format!("row-{i:03}\n");
+        expected.push_str(&line);
+        send.try_send(bytes::Bytes::from(line))?;
+    }
+    let large = "x".repeat(70_000);
+    expected.push_str(&large);
+    send.try_send(bytes::Bytes::from(large))?;
+    expected.push_str("\nready");
+    send.try_send(bytes::Bytes::from_static(b"\nrea"))?;
+    send.try_send(bytes::Bytes::from_static(b"dy\x1b[0m"))?;
+    send.close();
+    runtime.spawn(output::run_async(parser, inbound));
+    runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let updates = session.notifications();
+            while updates.recv().await.is_ok() {}
+        })
+        .await
+    })?;
+    let view = session.snapshot(None, &mut Vec::new())?;
+    assert!(view.ended);
+    assert!(view.mode.contains(TermMode::APP_CURSOR));
+    assert_eq!(
+        session.try_shell_directory(None).as_deref(),
+        Some("/with spaces")
+    );
+    assert!(session.find_latest("ready").is_some());
+    assert_eq!(std::fs::read_to_string(transcript.path())?, expected);
+    Ok(())
+}
+
+#[test]
+fn async_session_input_preserves_backpressure_and_terminal_replies() -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let closed = Arc::new(AtomicBool::new(false));
+    let shutdown = closed.clone();
+    let (mut session, input, output) = Session::start_async(
+        &runtime,
+        Size::checked(80, 24)?,
+        100,
+        None,
+        Box::new(|_| Ok(())),
+        Box::new(move || {
+            shutdown.store(true, Ordering::Relaxed);
+        }),
+    );
+    for i in 0..64 {
+        assert!(session.input(i.to_string())?);
+    }
+    assert!(!session.input("overflow".into())?);
+    assert!(session.input("x".repeat(MAX_INPUT_BYTES + 1)).is_err());
+    for i in 0..64 {
+        assert_eq!(input.try_recv()?, i.to_string());
+    }
+    output.try_send(bytes::Bytes::from_static(b"\x1b[6n"))?;
+    let reply = runtime
+        .block_on(async { tokio::time::timeout(Duration::from_secs(5), input.recv()).await })??;
+    assert_eq!(reply, "\x1b[1;1R");
+    session.close();
+    assert!(closed.load(Ordering::Relaxed));
+    assert!(session.input("closed".into()).is_err());
+    output.close();
+    runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let updates = session.notifications();
+            while updates.recv().await.is_ok() {}
+        })
+        .await
+    })?;
+    assert!(session.snapshot(None, &mut Vec::new())?.ended);
+    Ok(())
+}
 
 #[test]
 fn command_copy_excludes_git_bash_prompt_header() {
@@ -13,8 +112,12 @@ fn command_copy_excludes_git_bash_prompt_header() {
 }
 
 fn session_from_output(output: &str, history: u32) -> Session {
+    session_from_output_sized(output, history, Size::checked(16, 2).unwrap())
+}
+
+fn session_from_output_sized(output: &str, history: u32, size: Size) -> Session {
     let session = Session::start(
-        Size::checked(16, 2).unwrap(),
+        size,
         history,
         TransportIo {
             reader: Box::new(std::io::Cursor::new(output.as_bytes().to_vec())),
@@ -23,7 +126,6 @@ fn session_from_output(output: &str, history: u32) -> Session {
             killer: None,
             remote_resize: None,
             shutdown: None,
-            track_shell_directory: false,
         },
         None,
     )
@@ -31,6 +133,30 @@ fn session_from_output(output: &str, history: u32) -> Session {
     let updates = session.notifications();
     while updates.recv_blocking().is_ok() {}
     session
+}
+
+#[test]
+fn synchronized_updates_render_atomically_and_flush_on_session_close() {
+    let (session, _input) = Session::new(Size::checked(16, 2).unwrap(), 0);
+    let mut parser = Processor::<StdSyncHandler>::new();
+    {
+        let mut state = session.state.lock().unwrap();
+        parser.advance(&mut state.term, b"old\x1b[?2026h\rnew");
+    }
+    assert!(session.find_latest("old").is_some());
+    assert!(session.find_latest("new").is_none());
+    {
+        let mut state = session.state.lock().unwrap();
+        parser.advance(&mut state.term, b"\x1b[?2026l");
+    }
+    assert!(session.find_latest("old").is_none());
+    assert!(session.find_latest("new").is_some());
+
+    // EOF must publish pending synchronized output even without an ESU.
+    let ended = session_from_output("old\x1b[?2026h\rnew", 0);
+    assert!(ended.snapshot(None, &mut Vec::new()).unwrap().ended);
+    assert!(ended.find_latest("new").is_some());
+    assert!(ended.find_latest("old").is_none());
 }
 
 #[test]
@@ -188,7 +314,8 @@ fn serial_session_exchanges_bytes_over_loopback() -> anyhow::Result<()> {
     let mut peer = serial2::SerialPort::open(peer_port, 115_200)?;
     peer.set_read_timeout(Duration::from_secs(2))?;
     peer.set_write_timeout(Duration::from_secs(2))?;
-    let mut session = Session::open_serial(&port, 115_200, Size::checked(80, 24)?, 200)?;
+    let mut session =
+        Session::open_serial_with_transcript(&port, 115_200, Size::checked(80, 24)?, 200, None)?;
     anyhow::ensure!(
         session.input("relay serial input".into())?,
         "Serial input queue was full"
@@ -218,4 +345,167 @@ fn serial_session_exchanges_bytes_over_loopback() -> anyhow::Result<()> {
     }
     session.close();
     Ok(())
+}
+
+#[test]
+fn snapshot_color_runs_keep_inversion_and_reset_between_cells() {
+    let session = session_from_output("\x1b[38;5;46;48;5;244mAB\x1b[7mC\x1b[27mD\x1b[0mE", 0);
+    let mut cells = Vec::new();
+    session.snapshot(None, &mut cells).unwrap();
+    let colors: Vec<_> = cells[..5]
+        .iter()
+        .map(|cell| (cell.foreground, cell.background))
+        .collect();
+    assert_eq!(
+        colors,
+        [
+            (0x00ff00, 0x808080),
+            (0x00ff00, 0x808080),
+            (0x808080, 0x00ff00),
+            (0x00ff00, 0x808080),
+            (0xe5e5e5, 0),
+        ]
+    );
+}
+
+#[test]
+fn cached_snapshot_matches_full_projection_across_alternating_buffers() {
+    let session = session_from_output("first\r\nsecond", 20);
+    let mut buffers = [Vec::new(), Vec::new()];
+    let mut revisions = [None, None];
+    let mut displayed = None;
+    let mut changed = Vec::new();
+    let mut expected = Vec::new();
+    let mut parser = Processor::<StdSyncHandler>::new();
+    for (index, input) in [
+        "",
+        "\x1b[1;1HX",
+        "\x1b[2;1HY",
+        "\x1b[1;2HZ",
+        "\x1b[?25l",
+        "\x1b[?25h",
+        "\x1b[2;1H\r\nnew",
+        "\x1b[?1049hALT",
+        "\x1b[?1049l",
+        "\x1b]4;1;rgb:12/34/56\x07",
+        "\x1b[31mR",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        {
+            let mut state = session.state.lock().unwrap();
+            parser.advance(&mut state.term, input.as_bytes());
+            state.revision += 1;
+        }
+        let slot = index % 2;
+        let view = session
+            .snapshot_cached(displayed, revisions[slot], &mut buffers[slot], &mut changed)
+            .unwrap();
+        let baseline = session.snapshot(None, &mut expected).unwrap();
+        assert_eq!(view, baseline, "step {index}");
+        assert_eq!(buffers[slot], expected, "step {index}");
+        revisions[slot] = Some(view.revision);
+        displayed = Some(view.revision);
+    }
+    session.set_palette(Palette {
+        foreground: Some(0xabcdef),
+        ..Palette::default()
+    });
+    let view = session
+        .snapshot_cached(displayed, revisions[0], &mut buffers[0], &mut changed)
+        .unwrap();
+    assert_eq!(changed.len(), view.rows);
+    session.snapshot(None, &mut expected).unwrap();
+    assert_eq!(buffers[0], expected);
+}
+
+#[test]
+fn cached_snapshot_projects_only_the_changed_row_and_invalidates_on_resize() {
+    let session = session_from_output("abc", 20);
+    let mut cells = Vec::new();
+    let mut rows = Vec::new();
+    let initial = session
+        .snapshot_cached(None, None, &mut cells, &mut rows)
+        .unwrap();
+    assert_eq!(rows.len(), initial.rows);
+    {
+        let mut state = session.state.lock().unwrap();
+        Processor::<StdSyncHandler>::new().advance(&mut state.term, b"d");
+        state.revision += 1;
+    }
+    let next = session
+        .snapshot_cached(
+            Some(initial.revision),
+            Some(initial.revision),
+            &mut cells,
+            &mut rows,
+        )
+        .unwrap();
+    assert_eq!(rows, vec![0]);
+    assert_eq!(cells[3].character, 'd');
+    {
+        let mut state = session.state.lock().unwrap();
+        state.term.resize(Size::checked(8, 4).unwrap());
+        state.revision += 1;
+    }
+    let resized = session
+        .snapshot_cached(
+            Some(next.revision),
+            Some(next.revision),
+            &mut cells,
+            &mut rows,
+        )
+        .unwrap();
+    assert_eq!(rows.len(), resized.rows);
+    let mut expected = Vec::new();
+    session.snapshot(None, &mut expected).unwrap();
+    assert_eq!(cells, expected);
+}
+
+#[test]
+#[ignore = "Run explicitly to measure viewport projection on this machine"]
+fn terminal_projection_benchmark() {
+    const FRAMES: usize = 2_000;
+    let session = session_from_output_sized("init", 100, Size::checked(160, 48).unwrap());
+    let mut full = Vec::new();
+    let mut buffers = [Vec::new(), Vec::new()];
+    let mut revisions = [None, None];
+    let mut displayed = None;
+    let mut rows = Vec::new();
+    let mut parser = Processor::<StdSyncHandler>::new();
+    let (mut full_time, mut cached_time) = (Duration::ZERO, Duration::ZERO);
+    let mut projected = 0;
+    for index in 0..FRAMES {
+        {
+            let mut state = session.state.lock().unwrap();
+            let text = format!("\x1b[12;1HFrame {index:05}");
+            parser.advance(&mut state.term, text.as_bytes());
+            state.revision += 1;
+        }
+        let slot = index % 2;
+        let started = Instant::now();
+        let expected = session.snapshot(None, &mut full).unwrap();
+        full_time += started.elapsed();
+        let started = Instant::now();
+        let actual = session
+            .snapshot_cached(displayed, revisions[slot], &mut buffers[slot], &mut rows)
+            .unwrap();
+        cached_time += started.elapsed();
+        assert_eq!(actual, expected);
+        assert_eq!(buffers[slot], full);
+        projected += rows.len();
+        displayed = Some(actual.revision);
+        revisions[slot] = displayed;
+    }
+    println!(
+        "{FRAMES} sparse frames at 160x48: full projection {:.2} ms, cached projection {:.2} ms; projected rows {projected} / {}",
+        full_time.as_secs_f64() * 1000.,
+        cached_time.as_secs_f64() * 1000.,
+        FRAMES * 48
+    );
+    assert!(
+        projected < FRAMES * 2 + 96,
+        "Sparse updates must reuse unchanged rows"
+    );
 }

@@ -177,20 +177,71 @@ pub(crate) async fn resize_and_paint(
     }
 }
 
-// GPUI runs next-frame callbacks before layout. The second callback observes
-// the first frame's painted controls, including their updated hit targets.
-pub(super) async fn painted(cx: &mut AsyncWindowContext) -> anyhow::Result<()> {
-    let (done, ready) = async_channel::bounded(1);
-    cx.update(|window, _| {
-        window.on_next_frame(move |window, _| {
-            window.refresh();
-            window.on_next_frame(move |_, _| {
-                let _ = done.try_send(());
+struct PaintProgress {
+    since: Instant,
+    caller: &'static std::panic::Location<'static>,
+    count: usize,
+}
+
+impl Global for PaintProgress {}
+
+pub(crate) fn start_watchdog(cx: &mut App) {
+    let start = Instant::now();
+    cx.set_global(PaintProgress {
+        since: start,
+        caller: std::panic::Location::caller(),
+        count: 0,
+    });
+    cx.spawn(async move |cx| {
+        loop {
+            cx.background_executor().timer(Duration::from_secs(5)).await;
+            let expired = cx.update(|cx| {
+                let progress = cx.global::<PaintProgress>();
+                let idle = progress.since.elapsed();
+                let elapsed = start.elapsed();
+                // Slow desktops can make steady progress through hundreds of paints.
+                // Bound both a single stall and the entire walkthrough.
+                if idle < Duration::from_secs(30) && elapsed < Duration::from_secs(180) {
+                    return false;
+                }
+                eprintln!("GPUI workspace smoke timed out after {elapsed:.1?}, {} paint waits, last requested at {} ({idle:.1?} ago)", progress.count, progress.caller);
+                cx.quit();
+                true
             });
-        });
-    })?;
-    ready.recv().await?;
-    Ok(())
+            if expired {
+                break;
+            }
+        }
+    }).detach();
+}
+
+// Capture the call site before constructing the future so timeouts identify the fixture.
+#[track_caller]
+pub(super) fn painted(
+    cx: &mut AsyncWindowContext,
+) -> impl Future<Output = anyhow::Result<()>> + '_ {
+    let caller = std::panic::Location::caller();
+    async move {
+        let (done, ready) = async_channel::bounded(1);
+        cx.update(|window, cx| {
+            if cx.has_global::<PaintProgress>() {
+                let progress = cx.global_mut::<PaintProgress>();
+                progress.since = Instant::now();
+                progress.caller = caller;
+                progress.count += 1;
+            }
+            // Dirty the window immediately, including when the previous frame went idle.
+            // GPUI runs callbacks before layout, so observe hit targets on the second frame.
+            window.refresh();
+            window.on_next_frame(move |window, _| {
+                window.on_next_frame(move |_, _| {
+                    let _ = done.try_send(());
+                });
+            });
+        })?;
+        ready.recv().await?;
+        Ok(())
+    }
 }
 
 async fn choose_kubernetes_setting(

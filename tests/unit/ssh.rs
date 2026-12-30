@@ -1,6 +1,84 @@
 use super::*;
 
 #[test]
+fn ssh_pool_reuses_live_slots_and_bounds_expired_entries() {
+    let mut pool = ConnectionPool::default();
+    let keepalive = Keepalive::default();
+    let key = ("live".to_owned(), keepalive);
+    let live = pool.slot(key.clone());
+    for i in 0..1000 {
+        drop(pool.slot((format!("expired-{i}"), keepalive)));
+        assert!(Arc::ptr_eq(&live, &pool.slot(key.clone())));
+        assert!(pool.slots.len() <= 64);
+    }
+    let other = pool.slot((
+        "live".to_owned(),
+        Keepalive {
+            interval_seconds: 60,
+            ..keepalive
+        },
+    ));
+    assert!(!Arc::ptr_eq(&live, &other));
+    let expired = Arc::downgrade(&live);
+    drop(live);
+    assert!(expired.upgrade().is_none());
+    pool.slot(key);
+    assert!(expired.upgrade().is_none());
+}
+
+#[test]
+fn ssh_pool_keeps_large_live_sets_when_sweeping() {
+    let mut pool = ConnectionPool::default();
+    let keepalive = Keepalive::default();
+    let live: Vec<_> = (0..256)
+        .map(|i| pool.slot((i.to_string(), keepalive)))
+        .collect();
+    for (i, slot) in live.iter().enumerate() {
+        assert!(Arc::ptr_eq(slot, &pool.slot((i.to_string(), keepalive))));
+    }
+    drop(live);
+    for i in 256..1024 {
+        drop(pool.slot((i.to_string(), keepalive)));
+    }
+    assert!(pool.slots.len() <= 64);
+}
+
+#[test]
+#[ignore = "opt-in SSH pool lookup measurement"]
+fn ssh_pool_lookup_benchmark() {
+    use std::hint::black_box;
+
+    let keepalive = Keepalive::default();
+    for count in [50, 500] {
+        let mut pool = ConnectionPool::default();
+        let keys: Vec<_> = (0..count).map(|i| (i.to_string(), keepalive)).collect();
+        let live: Vec<_> = keys.iter().map(|key| pool.slot(key.clone())).collect();
+        let mut previous = pool.slots.clone();
+        let start = Instant::now();
+        for i in 0..10_000 {
+            let key = keys[i % count].clone();
+            previous.retain(|_, slot| slot.strong_count() > 0);
+            let slot = previous
+                .get(&key)
+                .and_then(std::sync::Weak::upgrade)
+                .unwrap();
+            assert!(Arc::ptr_eq(black_box(&slot), &live[i % count]));
+        }
+        let previous_elapsed = start.elapsed();
+        let start = Instant::now();
+        for i in 0..10_000 {
+            let slot = pool.slot(keys[i % count].clone());
+            assert!(Arc::ptr_eq(black_box(&slot), &live[i % count]));
+        }
+        println!(
+            "SSH pool: {count} live slots, 10000 hits, previous={:.2} ms, direct={:.2} ms",
+            previous_elapsed.as_secs_f64() * 1000.0,
+            start.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+}
+
+#[test]
 fn sftp_remote_children_preserve_names_and_reject_nested_paths() {
     assert_eq!(remote_child("/", ".env").unwrap(), "/.env");
     assert_eq!(
@@ -38,36 +116,24 @@ use russh::{
 };
 use russh_sftp::{
     protocol::{
-        Attrs, Data, File, FileAttributes, Handle, Name, SftpHandle, SftpString, Status, StatusCode,
+        Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, SftpHandle, SftpString, Status,
+        StatusCode,
     },
     server::Handler as SftpHandler,
 };
-use std::{net::TcpListener as BlockingListener, sync::Mutex, thread, time::Instant};
+use std::{
+    io::{Read, Write},
+    net::TcpListener as BlockingListener,
+    sync::Mutex,
+    thread,
+    time::Instant,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
 };
 
 type Files = Arc<Mutex<HashMap<String, Vec<u8>>>>;
-
-#[test]
-fn ssh_reader_drains_available_packets_without_waiting_for_more() {
-    let (output, inbound) = async_channel::bounded(4);
-    for packet in [b"ab".as_slice(), b"cdef", b"gh"] {
-        output.try_send(bytes::Bytes::from_static(packet)).unwrap();
-    }
-    let mut reader = Reader {
-        inbound,
-        buffer: Cursor::new(bytes::Bytes::new()),
-    };
-    let mut buffer = [0; 5];
-    assert_eq!(reader.read(&mut buffer).unwrap(), 5);
-    assert_eq!(&buffer, b"abcde");
-    assert_eq!(reader.read(&mut buffer).unwrap(), 3);
-    assert_eq!(&buffer[..3], b"fgh");
-    drop(output);
-    assert_eq!(reader.read(&mut buffer).unwrap(), 0);
-}
 
 #[derive(Default)]
 struct TestPasswords {
@@ -282,6 +348,16 @@ impl server::Handler for Fixture {
         bytes: &[u8],
         session: &mut server::Session,
     ) -> Result<()> {
+        if bytes == b"fixture-exit" {
+            session.exit_status_request(channel, 0)?;
+            session.eof(channel)?;
+            session.close(channel)?;
+            return Ok(());
+        }
+        if bytes == b"fixture-drop" {
+            session.disconnect(Disconnect::ConnectionLost, "fixture transport loss", "en")?;
+            return Ok(());
+        }
         if self.channels.contains_key(&channel) {
             session.data(channel, bytes.to_vec())?;
         }
@@ -772,6 +848,58 @@ fn loopback_ssh_shell_forwards_and_sftp() -> Result<()> {
     SshConnection::connect(certified)?.disconnect();
     cert_server.abort();
 
+    let trust_dir = directory.path().join("confirmed-hosts");
+    let tofu_options = || {
+        let mut options = options(fingerprint.clone());
+        options.host_key_sha256 = None;
+        options.tofu_directory = Some(trust_dir.clone());
+        options.local_forwards.clear();
+        options.remote_forwards.clear();
+        options.socks_ports.clear();
+        options
+    };
+    assert!(SshConnection::connect(tofu_options()).is_err());
+    assert!(!trust_dir.exists());
+    runtime()?.block_on(async {
+        for decision in [
+            None,
+            Some(HostKeyDecision::TrustOnce),
+            Some(HostKeyDecision::TrustAndSave),
+        ] {
+            let (send, receive) = async_channel::bounded(1);
+            let login = SshConnection::connect_with_prompts(tofu_options(), Some(send));
+            let approval = async {
+                let challenge = receive.recv().await?;
+                assert!(challenge.host_verification);
+                assert!(challenge.prompts.is_empty());
+                assert!(challenge.instructions.contains(&fingerprint));
+                assert!(challenge.instructions.contains(&port.to_string()));
+                assert!(!trust_dir.exists());
+                if let Some(decision) = decision {
+                    challenge.respond_host_key(decision);
+                }
+                Ok::<_, anyhow::Error>(())
+            };
+            let (result, approved) = tokio::join!(login, approval);
+            approved?;
+            if decision.is_some() {
+                result?.disconnect();
+            } else {
+                assert!(result.is_err());
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    })?;
+    let saved = std::fs::read_dir(&trust_dir)?
+        .next()
+        .context("Missing saved pin")??
+        .path();
+    assert_eq!(std::fs::read_to_string(&saved)?.trim(), fingerprint);
+    SshConnection::connect(tofu_options())?.disconnect();
+    std::fs::write(&saved, "SHA256:changed")?;
+    assert!(SshConnection::connect(tofu_options()).is_err());
+    assert_eq!(std::fs::read_to_string(&saved)?, "SHA256:changed");
+
     let shared_options = || {
         let mut options = options(fingerprint.clone());
         options.reuse_key = Some(format!("fixture-session-{port}"));
@@ -788,11 +916,46 @@ fn loopback_ssh_shell_forwards_and_sftp() -> Result<()> {
     })?;
     assert!(Arc::ptr_eq(&first.0, &second.0));
     drop(first);
-    second.terminal(Size::checked(80, 24)?, 100)?;
-    second.disconnect();
+    // Changing settings must not reuse a live transport with the previous timers.
+    let changed = runtime()?.block_on(SshConnection::connect_with_keepalive(
+        shared_options(),
+        None,
+        Keepalive {
+            interval_seconds: 0,
+            max_missed: 1,
+        },
+    ))?;
+    assert!(!Arc::ptr_eq(&second.0, &changed.0));
+    changed.disconnect();
+    let size = Size::checked(80, 24)?;
+    let (shell, ended) = second.open_shell(size, 100, None, false)?;
+    shell.input("fixture-exit".into())?;
+    runtime()?.block_on(async {
+        let updates = shell.notifications();
+        timeout(Duration::from_secs(5), async {
+            while updates.recv().await.is_ok() {}
+        })
+        .await
+    })?;
+    assert!(ended.load(std::sync::atomic::Ordering::Acquire));
+    assert!(!second.transport_lost());
+
+    let (interrupted, ended) = second.open_shell(size, 100, None, false)?;
+    interrupted.input("fixture-drop".into())?;
+    runtime()?.block_on(async {
+        let updates = interrupted.notifications();
+        timeout(Duration::from_secs(5), async {
+            while updates.recv().await.is_ok() {}
+        })
+        .await
+    })?;
+    assert!(!ended.load(std::sync::atomic::Ordering::Acquire));
+    assert!(second.transport_lost());
     let replacement = SshConnection::connect(shared_options())?;
     assert!(!Arc::ptr_eq(&second.0, &replacement.0));
+    let (_fresh, _) = replacement.open_shell(size, 100, None, true)?;
     replacement.disconnect();
+    assert!(!replacement.transport_lost());
 
     let jump_options = |destination_pin| {
         let mut destination = options(destination_pin);
@@ -837,7 +1000,7 @@ fn loopback_ssh_shell_forwards_and_sftp() -> Result<()> {
             assert!(!challenge.can_remember);
             assert!(challenge.prompts[0].echo);
             assert!(!challenge.prompts[1].echo);
-            challenge.respond(vec!["label".into(), "123456".into()]);
+            challenge.respond_with_remember(vec!["label".into(), "123456".into()], false);
             Ok::<_, anyhow::Error>(())
         };
         let (connection, _) = tokio::try_join!(login, answer)?;
@@ -992,6 +1155,7 @@ fn loopback_ssh_shell_forwards_and_sftp() -> Result<()> {
             Handler {
                 session_forwarding: SessionForwarding::new(&options(fingerprint.clone()))?,
                 trust: HostTrust::Pin(fingerprint.clone()),
+                host_prompts: None,
                 remote: forwarding::RemoteRoutes::default(),
                 cancellation,
                 capacity: Arc::new(Semaphore::new(1)),
@@ -1008,14 +1172,15 @@ fn loopback_ssh_shell_forwards_and_sftp() -> Result<()> {
 
     let connection = SshConnection::connect(options(fingerprint))?;
     let transcript = tempfile::NamedTempFile::new()?;
-    let terminal = connection.terminal_with_transcript(
+    let (terminal, _) = connection.open_shell(
         Size::checked(80, 24)?,
         200,
         Some(transcript.reopen()?),
+        false,
     )?;
     assert!(terminal.input("\x1b]7;file://fixture/files/with%20spaces\x07".into())?);
     let report_deadline = Instant::now() + Duration::from_secs(3);
-    while terminal.try_shell_directory().as_deref() != Some("/files/with spaces") {
+    while terminal.try_shell_directory(None).as_deref() != Some("/files/with spaces") {
         ensure!(
             Instant::now() < report_deadline,
             "SSH shell directory did not reach the session"
@@ -1130,44 +1295,56 @@ fn loopback_ssh_shell_forwards_and_sftp() -> Result<()> {
         .context("SFTP listing fixture")?;
     assert_eq!(listing.path, "/files");
     assert_eq!(listing.entries[0].name, "demo.txt");
-    connection.create_directory("/files".into(), "new-folder".into())?;
+    connection.create_directory("/files", "new-folder")?;
     assert!(
         connection
-            .create_directory("/files".into(), "../new-folder".into())
+            .create_directory("/files", "../new-folder")
             .is_err()
     );
-    assert!(
-        connection
-            .create_directory("/files".into(), "denied".into())
-            .is_err()
-    );
+    assert!(connection.create_directory("/files", "denied").is_err());
     let downloaded = directory.path().join("download.txt");
+    let progress = TransferProgress::default();
     assert_eq!(
-        connection.download("/files/demo.txt".into(), downloaded.clone())?,
+        connection.download_with_progress(
+            "/files/demo.txt".into(),
+            downloaded.clone(),
+            &progress
+        )?,
         7
     );
+    let state = progress.snapshot();
+    assert_eq!((state.transferred, state.files_completed), (7, 1));
     assert_eq!(std::fs::read(&downloaded)?, b"fixture");
     assert!(
         connection
-            .download("/files/demo.txt".into(), downloaded.clone())
+            .download_with_progress(
+                "/files/demo.txt".into(),
+                downloaded.clone(),
+                &TransferProgress::default()
+            )
             .is_err()
     );
-    assert_eq!(connection.upload(downloaded.clone(), "/files".into())?, 7);
-    assert!(connection.upload(downloaded, "/files".into()).is_err());
+    assert_eq!(
+        connection.upload_with_progress(&downloaded, "/files", &progress)?,
+        7
+    );
+    let state = progress.snapshot();
+    assert_eq!((state.transferred, state.files_completed), (14, 2));
+    assert!(
+        connection
+            .upload_with_progress(&downloaded, "/files", &TransferProgress::default())
+            .is_err()
+    );
     assert_eq!(files.lock().unwrap()["/files/download.txt"], b"fixture");
     assert!(
         connection
-            .rename_entry("/files".into(), "download.txt".into(), "demo.txt".into())
+            .rename_entry("/files", "download.txt", "demo.txt")
             .is_err()
     );
-    assert!(
-        connection
-            .delete_entry("/files".into(), "..".into())
-            .is_err()
-    );
-    connection.rename_entry("/files".into(), "download.txt".into(), "renamed.txt".into())?;
+    assert!(connection.delete_entry("/files", "..").is_err());
+    connection.rename_entry("/files", "download.txt", "renamed.txt")?;
     assert_eq!(files.lock().unwrap()["/files/renamed.txt"], b"fixture");
-    connection.delete_entry("/files".into(), "renamed.txt".into())?;
+    connection.delete_entry("/files", "renamed.txt")?;
     assert!(!files.lock().unwrap().contains_key("/files/renamed.txt"));
     files.lock().unwrap().extend([
         ("/files/tree".into(), vec![]),
@@ -1179,7 +1356,12 @@ fn loopback_ssh_shell_forwards_and_sftp() -> Result<()> {
     ]);
     let local_tree = tempfile::tempdir()?;
     assert_eq!(
-        connection.download_directory("/files".into(), "tree".into(), local_tree.path().into())?,
+        connection.download_directory_with_progress(
+            "/files",
+            "tree",
+            local_tree.path(),
+            &TransferProgress::default()
+        )?,
         5
     );
     assert_eq!(
@@ -1189,7 +1371,12 @@ fn loopback_ssh_shell_forwards_and_sftp() -> Result<()> {
     assert!(!local_tree.path().join("tree/shortcut").exists());
     assert!(
         connection
-            .download_directory("/files".into(), "tree".into(), local_tree.path().into())
+            .download_directory_with_progress(
+                "/files",
+                "tree",
+                local_tree.path(),
+                &TransferProgress::default()
+            )
             .is_err()
     );
     let source = local_tree.path().join("upload-tree");
@@ -1197,7 +1384,7 @@ fn loopback_ssh_shell_forwards_and_sftp() -> Result<()> {
     std::fs::write(source.join("nested/child.txt"), b"upload")?;
     let progress = TransferProgress::default();
     assert_eq!(
-        connection.upload_directory_with_progress(source, "/files".into(), &progress)?,
+        connection.upload_directory_with_progress(&source, "/files", &progress)?,
         6
     );
     let state = progress.snapshot();
@@ -1215,10 +1402,7 @@ fn loopback_ssh_shell_forwards_and_sftp() -> Result<()> {
         files.lock().unwrap()["/files/upload-tree/nested/child.txt"],
         b"upload"
     );
-    assert_eq!(
-        connection.delete_directory_tree("/files".into(), "tree".into())?,
-        4
-    );
+    assert_eq!(connection.delete_directory_tree("/files", "tree")?, 4);
     assert!(
         files
             .lock()
@@ -1244,34 +1428,14 @@ fn loopback_ssh_shell_forwards_and_sftp() -> Result<()> {
 }
 
 #[cfg(windows)]
-fn windows_forwarding_fixture(
-    identity: &PrivateKey,
-    agent_probe: Option<std::sync::mpsc::Sender<server::Handle>>,
-    x11_probe: Option<std::sync::mpsc::Sender<(server::Handle, String)>>,
-    managed_remote: Option<std::sync::mpsc::Sender<RemoteEvent>>,
-) -> Result<(
-    SshOptions,
-    tokio::task::JoinHandle<Result<()>>,
-    tempfile::TempDir,
-)> {
-    let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)?;
-    let directory = tempfile::tempdir()?;
-    let path = directory.path().join("identity");
-    std::fs::write(&path, identity.to_openssh(Default::default())?.as_bytes())?;
-    let listener = runtime()?.block_on(async { TcpListener::bind(("127.0.0.1", 0)).await })?;
-    let port = listener.local_addr()?.port();
-    let options = SshOptions {
+fn loopback_options(port: u16, fingerprint: String, path: PathBuf) -> SshOptions {
+    SshOptions {
         tofu_directory: None,
         ec2_instance_connect: None,
         host: "127.0.0.1".into(),
         port,
         user: "relay-test".into(),
-        host_key_sha256: Some(
-            host_key
-                .public_key()
-                .fingerprint(HashAlg::Sha256)
-                .to_string(),
-        ),
+        host_key_sha256: Some(fingerprint),
         identity_file: Some(path),
         known_hosts: None,
         jump_hosts: vec![],
@@ -1291,7 +1455,34 @@ fn windows_forwarding_fixture(
         saved_key_passphrase: None,
         local_forwards: vec![],
         remote_forwards: vec![],
-    };
+    }
+}
+
+#[cfg(windows)]
+fn windows_forwarding_fixture(
+    identity: &PrivateKey,
+    agent_probe: Option<std::sync::mpsc::Sender<server::Handle>>,
+    x11_probe: Option<std::sync::mpsc::Sender<(server::Handle, String)>>,
+    managed_remote: Option<std::sync::mpsc::Sender<RemoteEvent>>,
+) -> Result<(
+    SshOptions,
+    tokio::task::JoinHandle<Result<()>>,
+    tempfile::TempDir,
+)> {
+    let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)?;
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("identity");
+    std::fs::write(&path, identity.to_openssh(Default::default())?.as_bytes())?;
+    let listener = runtime()?.block_on(async { TcpListener::bind(("127.0.0.1", 0)).await })?;
+    let port = listener.local_addr()?.port();
+    let options = loopback_options(
+        port,
+        host_key
+            .public_key()
+            .fingerprint(HashAlg::Sha256)
+            .to_string(),
+        path,
+    );
     let mut fixture = Fixture {
         agent_probe,
         x11_probe,
@@ -1316,6 +1507,96 @@ fn windows_forwarding_fixture(
         Ok(())
     });
     Ok((options, server, directory))
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "opt-in loopback SSH scaling measurement"]
+fn ssh_session_scaling_benchmark() -> Result<()> {
+    use crate::terminal_core::session_scaling::{COUNTS, Resources, wait_until};
+
+    let identity = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)?;
+    let (options, server, _directory) = windows_forwarding_fixture(&identity, None, None, None)?;
+    let result = (|| {
+        let size = Size::checked(80, 24)?;
+        for count in COUNTS {
+            for shared in [false, true] {
+                let baseline = Resources::sample()?;
+                let start = Instant::now();
+                let connections = runtime()?.block_on(async {
+                    futures_util::future::try_join_all((0..count).map(|_| {
+                        let mut session = loopback_options(
+                            options.port,
+                            options.host_key_sha256.clone().unwrap(),
+                            options.identity_file.clone().unwrap(),
+                        );
+                        if shared {
+                            session.reuse_key = Some(format!("scaling-{}-{count}", options.port));
+                        }
+                        SshConnection::connect_with_prompts(session, None)
+                    }))
+                    .await
+                })?;
+                let mut transports = std::collections::HashSet::new();
+                for connection in &connections {
+                    transports.insert(Arc::as_ptr(&connection.0));
+                }
+                assert_eq!(transports.len(), if shared { 1 } else { count });
+                let connected = start.elapsed();
+                let sessions = connections
+                    .iter()
+                    .map(|connection| {
+                        connection
+                            .open_shell(size, 5000, None, false)
+                            .map(|(session, _)| session)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let startup = start.elapsed();
+                let start = Instant::now();
+                for (i, session) in sessions.iter().enumerate() {
+                    ensure!(
+                        session.input(format!("relay-echo-{i}"))?,
+                        "SSH input queue full"
+                    );
+                }
+                let mut pending: Vec<_> = (0..count).collect();
+                wait_until(
+                    || {
+                        pending.retain(|&i| {
+                            sessions[i]
+                                .find_latest(&format!("relay-echo-{i}"))
+                                .is_none()
+                        });
+                        pending.is_empty()
+                    },
+                    "SSH echo marker timed out",
+                )?;
+                let label = if shared { "SSH shared" } else { "SSH separate" };
+                println!(
+                    "{label}: {count} sessions, transports={}, connected={:.1} ms",
+                    transports.len(),
+                    connected.as_secs_f64() * 1000.0
+                );
+                baseline.report(label, count, startup, start.elapsed())?;
+                for session in &sessions {
+                    ensure!(session.input("fixture-exit".into())?, "SSH exit queue full");
+                }
+                wait_until(
+                    || sessions.iter().all(|s| s.notifications().is_closed()),
+                    "SSH shells did not exit",
+                )?;
+                drop(sessions);
+                for connection in &connections {
+                    connection.disconnect();
+                }
+                drop(connections);
+                thread::sleep(Duration::from_millis(250));
+            }
+        }
+        Ok(())
+    })();
+    server.abort();
+    result
 }
 
 #[cfg(windows)]

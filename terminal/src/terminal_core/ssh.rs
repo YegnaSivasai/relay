@@ -1,21 +1,20 @@
-use crate::terminal_core::{RemoteResize, Session, Size, TransportIo};
+use crate::terminal_core::{RemoteResize, Session, Size};
 use anyhow::{Context, Result, bail, ensure};
 use russh::{
     Channel, ChannelMsg, ChannelOpenFailure, Disconnect, client, keys::PublicKeyOrCertificate,
 };
 use russh_sftp::client::SftpSession;
-use russh_sftp::protocol::OpenFlags;
 #[cfg(test)]
 use std::net::Ipv4Addr;
 use std::{
     collections::HashMap,
-    io::{self, Cursor, Read, Write},
+    io,
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
     time::Duration,
 };
 use tokio::{
-    io::{AsyncWriteExt, copy_bidirectional},
+    io::copy_bidirectional,
     net::TcpStream,
     runtime::Runtime,
     sync::{Semaphore, watch},
@@ -40,7 +39,7 @@ mod sftp_delete;
 mod sftp_transfer;
 pub use sftp_transfer::{TransferProgress, TransferSnapshot, local_name as sftp_local_name};
 
-pub use authentication::{AuthChallenge, SavedPassword};
+pub use authentication::{AuthChallenge, HostKeyDecision, SavedPassword};
 use known_hosts::HostTrust;
 pub use login_script::LoginStep;
 pub use outbound::{OutboundProxy, ProxyAuthentication, ProxyKind};
@@ -66,6 +65,22 @@ fn runtime() -> Result<&'static Runtime> {
         })
         .as_ref()
         .map_err(|error| anyhow::anyhow!("Could not start the SSH runtime: {error}"))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Keepalive {
+    pub interval_seconds: u64,
+    pub max_missed: usize,
+}
+
+impl Default for Keepalive {
+    fn default() -> Self {
+        Self {
+            interval_seconds: 30,
+            max_missed: 3,
+        }
+    }
 }
 
 pub struct SshOptions {
@@ -110,6 +125,7 @@ pub struct RemoteForward {
 struct Handler {
     session_forwarding: Arc<SessionForwarding>,
     trust: HostTrust,
+    host_prompts: Option<async_channel::Sender<AuthChallenge>>,
     remote: forwarding::RemoteRoutes,
     cancellation: watch::Receiver<bool>,
     capacity: Arc<Semaphore>,
@@ -119,7 +135,9 @@ impl client::Handler for Handler {
     type Error = anyhow::Error;
 
     async fn check_server_key(&mut self, key: &PublicKeyOrCertificate) -> Result<bool> {
-        self.trust.verify(key)?;
+        self.trust
+            .verify_with_prompt(key, self.host_prompts.as_ref())
+            .await?;
         Ok(true)
     }
 
@@ -232,9 +250,34 @@ impl client::Handler for Handler {
     }
 }
 
+type PoolEntry = tokio::sync::Mutex<std::sync::Weak<Connection>>;
+
+#[derive(Default)]
+struct ConnectionPool {
+    slots: HashMap<(String, Keepalive), std::sync::Weak<PoolEntry>>,
+    sweep_at: usize,
+}
+
+impl ConnectionPool {
+    fn slot(&mut self, key: (String, Keepalive)) -> Arc<PoolEntry> {
+        if let Some(slot) = self.slots.get(&key).and_then(std::sync::Weak::upgrade) {
+            return slot;
+        }
+        // Reuse hits never scan the pool. Sweep expired slots only when the
+        // map grows, amortizing cleanup across new connections.
+        if self.slots.len() >= self.sweep_at.max(64) {
+            self.slots.retain(|_, slot| slot.strong_count() > 0);
+            self.sweep_at = self.slots.len().saturating_mul(2);
+        }
+        let slot = Arc::new(PoolEntry::default());
+        self.slots.insert(key, Arc::downgrade(&slot));
+        slot
+    }
+}
+
 struct Connection {
     login_script: Vec<LoginStep>,
-    pool_entry: Option<Arc<tokio::sync::Mutex<std::sync::Weak<Connection>>>>,
+    pool_entry: Option<Arc<PoolEntry>>,
     session_forwarding: Arc<SessionForwarding>,
     authentication_notice: Option<String>,
     jumps: Vec<SshConnection>,
@@ -316,24 +359,15 @@ impl SshConnection {
     async fn connect_or_share(
         options: SshOptions,
         prompts: Option<async_channel::Sender<AuthChallenge>>,
+        keepalive: Keepalive,
     ) -> Result<Self> {
-        type Entry = tokio::sync::Mutex<std::sync::Weak<Connection>>;
-        static POOL: OnceLock<std::sync::Mutex<HashMap<String, std::sync::Weak<Entry>>>> =
-            OnceLock::new();
+        static POOL: OnceLock<std::sync::Mutex<ConnectionPool>> = OnceLock::new();
         let Some(key) = &options.reuse_key else {
-            return Self::connect_route(options, prompts).await;
+            return Self::connect_route(options, prompts, keepalive).await;
         };
-        let slot = {
-            let mut pool = POOL.get_or_init(Default::default).lock().unwrap();
-            pool.retain(|_, entry| entry.strong_count() > 0);
-            if let Some(slot) = pool.get(key).and_then(std::sync::Weak::upgrade) {
-                slot
-            } else {
-                let slot = Arc::new(Entry::default());
-                pool.insert(key.clone(), Arc::downgrade(&slot));
-                slot
-            }
-        };
+        // A shared transport retains its original timers for its full lifetime.
+        let key = (key.clone(), keepalive);
+        let slot = POOL.get_or_init(Default::default).lock().unwrap().slot(key);
         let mut cached = slot.lock().await;
         if let Some(existing) = cached.upgrade()
             && !existing.peer.is_closed()
@@ -341,7 +375,7 @@ impl SshConnection {
         {
             return Ok(Self(existing));
         }
-        let mut connection = Self::connect_route(options, prompts).await?;
+        let mut connection = Self::connect_route(options, prompts, keepalive).await?;
         Arc::get_mut(&mut connection.0)
             .context("SSH connection published before sharing")?
             .pool_entry = Some(slot.clone());
@@ -357,22 +391,36 @@ impl SshConnection {
         self.0.disconnect();
     }
 
-    /// Call from a background worker, outside the GUI and Tokio executors.
+    /// Synchronous connection helper for loopback fixtures.
+    #[cfg(test)]
     pub fn connect(options: SshOptions) -> Result<Self> {
         runtime()?.block_on(Self::connect_with_prompts(options, None))
     }
 
+    #[cfg(test)]
     pub async fn connect_with_prompts(
         options: SshOptions,
         prompts: Option<async_channel::Sender<AuthChallenge>>,
     ) -> Result<Self> {
+        Self::connect_with_keepalive(options, prompts, Keepalive::default()).await
+    }
+
+    pub async fn connect_with_keepalive(
+        options: SshOptions,
+        prompts: Option<async_channel::Sender<AuthChallenge>>,
+        keepalive: Keepalive,
+    ) -> Result<Self> {
         ensure!(!options.user.trim().is_empty(), "Set an SSH username");
+        ensure!(
+            keepalive.interval_seconds <= 3600 && (1..=10).contains(&keepalive.max_missed),
+            "Invalid SSH keep-alive settings"
+        );
         let (result, receiver) = async_channel::bounded(1);
         runtime()?.spawn(async move {
             tokio::select! {
                 _ = result.closed() => {},
                 outcome = async {
-                    Self::connect_or_share(options, prompts).await
+                    Self::connect_or_share(options, prompts, keepalive).await
                 } => {
                     let _ = result.try_send(outcome);
                 }
@@ -387,6 +435,7 @@ impl SshConnection {
     async fn connect_route(
         mut options: SshOptions,
         prompts: Option<async_channel::Sender<AuthChallenge>>,
+        keepalive: Keepalive,
     ) -> Result<Self> {
         ensure!(
             options.jump_hosts.len() <= 8,
@@ -423,6 +472,7 @@ impl SshConnection {
                 command.as_ref(),
                 prompts.clone(),
                 Vec::new(),
+                keepalive,
             )
             .await
             .with_context(|| format!("SSH jump host {}", index + 1))?;
@@ -436,6 +486,7 @@ impl SshConnection {
             command.as_ref(),
             prompts,
             hops,
+            keepalive,
         )
         .await
     }
@@ -447,6 +498,7 @@ impl SshConnection {
         command: Option<&ProxyCommand>,
         prompts: Option<async_channel::Sender<AuthChallenge>>,
         jumps: Vec<SshConnection>,
+        keepalive: Keepalive,
     ) -> Result<Self> {
         ensure!(
             options.port > 0 && !options.user.trim().is_empty(),
@@ -499,18 +551,30 @@ impl SshConnection {
         let remote = forwarding::RemoteRoutes::default();
         let capacity = Arc::new(Semaphore::new(64));
         let session_forwarding = SessionForwarding::new(&options)?;
-        let mut config = client::Config::default();
+        // SSH global requests probe the encrypted transport without writing to the shell.
+        let mut config = client::Config {
+            keepalive_interval: (keepalive.interval_seconds != 0)
+                .then(|| Duration::from_secs(keepalive.interval_seconds)),
+            keepalive_max: keepalive.max_missed,
+            ..Default::default()
+        };
         if trust.has_authorities() {
             config.preferred.host_key_certificates = config.preferred.key.clone();
         }
+        let handshake_deadline = if trust.may_prompt() && prompts.is_some() {
+            DEADLINE + Duration::from_secs(120)
+        } else {
+            DEADLINE
+        };
         let mut peer = timeout(
-            DEADLINE,
+            handshake_deadline,
             client::connect_stream(
                 Arc::new(config),
                 stream,
                 Handler {
                     session_forwarding: session_forwarding.clone(),
                     trust,
+                    host_prompts: prompts.clone(),
                     remote: remote.clone(),
                     cancellation,
                     capacity: capacity.clone(),
@@ -596,8 +660,10 @@ impl SshConnection {
         Ok(SshLocalForward { task })
     }
 
+    #[cfg(test)]
     pub fn terminal(&self, size: Size, history: u32) -> Result<Session> {
-        self.terminal_with_transcript(size, history, None)
+        self.open_shell(size, history, None, false)
+            .map(|(session, _)| session)
     }
 
     pub fn start_dynamic_forward(&self, port: u16) -> Result<SshLocalForward> {
@@ -627,14 +693,22 @@ impl SshConnection {
         Ok(SshRemoteForward::new(&self.0, port))
     }
 
-    pub fn terminal_with_transcript(
+    /// True when the transport closed without a local disconnect request.
+    pub fn transport_lost(&self) -> bool {
+        self.0.peer.is_closed() && !*self.0.cancel.borrow()
+    }
+
+    pub fn open_shell(
         &self,
         size: Size,
         history: u32,
         transcript: Option<std::fs::File>,
-    ) -> Result<Session> {
-        let mut script = login_script::compile(&self.0.login_script)?;
-        let channel = runtime()?.block_on(async {
+        automatic: bool,
+    ) -> Result<(Session, Arc<std::sync::atomic::AtomicBool>)> {
+        // A login script can have side effects. Only run it on explicit opens.
+        let mut script = login_script::compile(if automatic { &[] } else { &self.0.login_script })?;
+        let runtime = runtime()?;
+        let channel = runtime.block_on(async {
             timeout(DEADLINE, async {
                 let mut channel = self.0.peer.channel_open_session().await?;
                 channel
@@ -686,11 +760,28 @@ impl SshConnection {
             .await?
         })?;
         let (mut read, write) = channel.split();
-        let (outbound, input) = async_channel::bounded::<Vec<u8>>(32);
-        let (output, inbound) = async_channel::bounded::<bytes::Bytes>(32);
+        let shell_ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ended = shell_ended.clone();
         let (geometry, mut sizes) = watch::channel(size);
         let (stop, mut stopped) = watch::channel(false);
-        runtime()?.spawn(async move {
+        let remote_resize: RemoteResize = Box::new(move |size| {
+            geometry
+                .send(size)
+                .map_err(|_| io::ErrorKind::BrokenPipe.into())
+        });
+        let keep_alive = self.clone();
+        let (session, input, output) = Session::start_async(
+            runtime,
+            size,
+            history,
+            transcript,
+            remote_resize,
+            Box::new(move || {
+                stop.send_replace(true);
+                drop(keep_alive);
+            }),
+        );
+        runtime.spawn(async move {
             tokio::select! {
                 _ = stopped.changed() => {}
                 _ = async {
@@ -706,7 +797,13 @@ impl SshConnection {
                                     if write.data_bytes(command).await.is_err() { return; }
                                 }
                             }
-                            ChannelMsg::Eof | ChannelMsg::Close => break,
+                            ChannelMsg::ExitStatus { .. } | ChannelMsg::ExitSignal { .. } => {
+                                ended.store(true, std::sync::atomic::Ordering::Release);
+                            }
+                            ChannelMsg::Eof | ChannelMsg::Close => {
+                                ended.store(true, std::sync::atomic::Ordering::Release);
+                                break;
+                            }
                             _ => {}
                         }
                     }
@@ -718,9 +815,9 @@ impl SshConnection {
                                 let size = *sizes.borrow_and_update();
                                 if write.window_change(u32::from(size.columns), u32::from(size.rows), 0, 0).await.is_err() { break }
                             }
-                            bytes = input.recv() => {
-                                let Ok(bytes) = bytes else { break };
-                                if write.data_bytes(bytes).await.is_err() { break }
+                            text = input.recv() => {
+                                let Ok(text) = text else { break };
+                                if write.data_bytes(text.into_bytes()).await.is_err() { break }
                             }
                         }
                     }
@@ -730,32 +827,7 @@ impl SshConnection {
             output.close();
             let _ = timeout(Duration::from_secs(2), write.close()).await;
         });
-        let remote_resize: RemoteResize = Box::new(move |size| {
-            geometry
-                .send(size)
-                .map_err(|_| io::ErrorKind::BrokenPipe.into())
-        });
-        let keep_alive = self.clone();
-        Session::start(
-            size,
-            history,
-            TransportIo {
-                reader: Box::new(Reader {
-                    inbound,
-                    buffer: Cursor::new(bytes::Bytes::new()),
-                }),
-                writer: Box::new(Writer(outbound)),
-                master: None,
-                killer: None,
-                remote_resize: Some(remote_resize),
-                track_shell_directory: true,
-                shutdown: Some(Box::new(move || {
-                    stop.send_replace(true);
-                    drop(keep_alive);
-                })),
-            },
-            transcript,
-        )
+        Ok((session, shell_ended))
     }
 
     pub fn list_directory(&self, path: String) -> Result<SftpDirectory> {
@@ -777,7 +849,7 @@ impl SshConnection {
                                 .iter()
                                 .any(|byte| matches!(byte, b'/' | 0));
                         SftpEntry {
-                            name: filename.to_string(),
+                            name: filename,
                             path: safe_basename
                                 .then(|| String::from_utf8(entry.path().as_bytes().to_vec()).ok())
                                 .flatten(),
@@ -803,9 +875,9 @@ impl SshConnection {
         })
     }
 
-    pub fn rename_entry(&self, parent: String, old: String, new: String) -> Result<()> {
-        let source = remote_child(&parent, &old)?;
-        let target = remote_child(&parent, &new)?;
+    pub fn rename_entry(&self, parent: &str, old: &str, new: &str) -> Result<()> {
+        let source = remote_child(parent, old)?;
+        let target = remote_child(parent, new)?;
         ensure!(source != target, "Enter a different SFTP entry name");
         runtime()?.block_on(async {
             timeout(DEADLINE, async {
@@ -823,8 +895,8 @@ impl SshConnection {
         })
     }
 
-    pub fn delete_entry(&self, parent: String, name: String) -> Result<()> {
-        let path = remote_child(&parent, &name)?;
+    pub fn delete_entry(&self, parent: &str, name: &str) -> Result<()> {
+        let path = remote_child(parent, name)?;
         runtime()?.block_on(async {
             timeout(DEADLINE, async {
                 let sftp = self.sftp().await?;
@@ -849,13 +921,13 @@ impl SshConnection {
         })
     }
 
-    pub fn delete_directory_tree(&self, parent: String, name: String) -> Result<usize> {
-        remote_child(&parent, &name)?;
+    pub fn delete_directory_tree(&self, parent: &str, name: &str) -> Result<usize> {
+        remote_child(parent, name)?;
         runtime()?.block_on(async {
             let sftp = timeout(DEADLINE, self.sftp()).await??;
             let result = timeout(
                 Duration::from_secs(180),
-                sftp_delete::delete_tree(&sftp, &parent, &name),
+                sftp_delete::delete_tree(&sftp, parent, name),
             )
             .await
             .context("Recursive SFTP deletion timed out. Some entries may have been deleted")?;
@@ -864,8 +936,8 @@ impl SshConnection {
         })
     }
 
-    pub fn create_directory(&self, parent: String, name: String) -> Result<()> {
-        let path = remote_child(&parent, &name)?;
+    pub fn create_directory(&self, parent: &str, name: &str) -> Result<()> {
+        let path = remote_child(parent, name)?;
         runtime()?.block_on(async {
             timeout(DEADLINE, async {
                 let sftp = self.sftp().await?;
@@ -887,46 +959,34 @@ impl SshConnection {
         Ok(SftpSession::new(channel.into_stream()).await?)
     }
 
-    pub fn download_directory(&self, parent: String, name: String, local: PathBuf) -> Result<u64> {
-        self.download_directory_with_progress(parent, name, local, &TransferProgress::default())
-    }
-
     pub fn download_directory_with_progress(
         &self,
-        parent: String,
-        name: String,
-        local: PathBuf,
+        parent: &str,
+        name: &str,
+        local: &Path,
         progress: &TransferProgress,
     ) -> Result<u64> {
         runtime()?.block_on(async {
             let session = timeout(DEADLINE, self.sftp()).await??;
             let result =
-                sftp_transfer::download_tree(&session, &parent, &name, &local, progress).await;
+                sftp_transfer::download_tree(&session, parent, name, local, progress).await;
             let _ = timeout(Duration::from_secs(2), session.close()).await;
             result
         })
-    }
-
-    pub fn upload_directory(&self, source: PathBuf, directory: String) -> Result<u64> {
-        self.upload_directory_with_progress(source, directory, &TransferProgress::default())
     }
 
     pub fn upload_directory_with_progress(
         &self,
-        source: PathBuf,
-        directory: String,
+        source: &Path,
+        directory: &str,
         progress: &TransferProgress,
     ) -> Result<u64> {
         runtime()?.block_on(async {
             let session = timeout(DEADLINE, self.sftp()).await??;
-            let result = sftp_transfer::upload_tree(&session, &source, &directory, progress).await;
+            let result = sftp_transfer::upload_tree(&session, source, directory, progress).await;
             let _ = timeout(Duration::from_secs(2), session.close()).await;
             result
         })
-    }
-
-    pub fn download(&self, remote: String, destination: PathBuf) -> Result<u64> {
-        self.download_with_progress(remote, destination, &TransferProgress::default())
     }
 
     pub fn download_with_progress(
@@ -935,66 +995,47 @@ impl SshConnection {
         destination: PathBuf,
         progress: &TransferProgress,
     ) -> Result<u64> {
-        let parent = destination
-            .parent()
-            .filter(|path| !path.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let staged = tempfile::NamedTempFile::new_in(parent)?;
-        let bytes = runtime()?.block_on(async {
+        runtime()?.block_on(async {
             let sftp = timeout(DEADLINE, self.sftp()).await??;
             let size = sftp
                 .metadata(&remote)
                 .await
                 .ok()
                 .and_then(|metadata| metadata.size);
-            progress.begin(&remote, size);
-            let mut source = sftp.open(remote).await?;
-            let mut destination = tokio::fs::File::from_std(staged.reopen()?);
-            let mut buffer = vec![0; sftp_transfer::COPY_BUFFER_SIZE];
-            let bytes =
-                sftp_transfer::copy_file(&mut source, &mut destination, &mut buffer, progress)
-                    .await?;
-            destination.flush().await?;
-            source.close().await?;
-            Ok::<_, anyhow::Error>(bytes)
-        })?;
-        staged.persist_noclobber(destination)?;
-        progress.complete();
-        Ok(bytes)
-    }
-
-    pub fn upload(&self, source: PathBuf, directory: String) -> Result<u64> {
-        self.upload_with_progress(source, directory, &TransferProgress::default())
+            sftp_transfer::download_file(
+                &sftp,
+                &remote,
+                size,
+                &destination,
+                &mut vec![0; sftp_transfer::COPY_BUFFER_SIZE],
+                progress,
+            )
+            .await
+        })
     }
 
     pub fn upload_with_progress(
         &self,
-        source: PathBuf,
-        directory: String,
+        source: &Path,
+        directory: &str,
         progress: &TransferProgress,
     ) -> Result<u64> {
         let file_name = source
             .file_name()
             .and_then(|name| name.to_str())
             .context("SFTP upload requires a UTF-8 file name")?;
-        let remote = remote_child(&directory, file_name)?;
+        let remote = remote_child(directory, file_name)?;
         runtime()?.block_on(async {
-            let mut source = tokio::fs::File::open(source).await?;
+            let source = tokio::fs::File::open(source).await?;
             let sftp = timeout(DEADLINE, self.sftp()).await??;
-            progress.begin(&remote, Some(source.metadata().await?.len()));
-            let mut destination = sftp
-                .open_with_flags(
-                    remote,
-                    OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE,
-                )
-                .await?;
-            let mut buffer = vec![0; sftp_transfer::COPY_BUFFER_SIZE];
-            let bytes =
-                sftp_transfer::copy_file(&mut source, &mut destination, &mut buffer, progress)
-                    .await?;
-            destination.close().await?;
-            progress.complete();
-            Ok(bytes)
+            sftp_transfer::upload_file(
+                &sftp,
+                &remote,
+                source,
+                &mut vec![0; sftp_transfer::COPY_BUFFER_SIZE],
+                progress,
+            )
+            .await
         })
     }
 }
@@ -1021,47 +1062,5 @@ async fn confirmed(channel: &mut Channel<client::Msg>, request: &str) -> Result<
             }
             Some(_) => continue,
         }
-    }
-}
-
-struct Reader {
-    inbound: async_channel::Receiver<bytes::Bytes>,
-    buffer: Cursor<bytes::Bytes>,
-}
-
-impl Read for Reader {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        let mut filled = 0;
-        while filled < buffer.len() {
-            filled += self.buffer.read(&mut buffer[filled..])?;
-            if filled == buffer.len() {
-                break;
-            }
-            let bytes = if filled == 0 {
-                self.inbound.recv_blocking().ok()
-            } else {
-                self.inbound.try_recv().ok()
-            };
-            let Some(bytes) = bytes else {
-                break;
-            };
-            self.buffer = Cursor::new(bytes);
-        }
-        Ok(filled)
-    }
-}
-
-struct Writer(async_channel::Sender<Vec<u8>>);
-
-impl Write for Writer {
-    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        self.0
-            .send_blocking(buffer.to_vec())
-            .map_err(|_| io::ErrorKind::BrokenPipe)?;
-        Ok(buffer.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
     }
 }

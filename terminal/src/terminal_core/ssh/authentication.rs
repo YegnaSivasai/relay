@@ -18,7 +18,14 @@ pub trait SavedPassword: Send + Sync {
     fn save(&self, password: &str) -> Result<()>;
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostKeyDecision {
+    TrustOnce,
+    TrustAndSave,
+}
+
 struct AuthReply {
+    host_decision: Option<HostKeyDecision>,
     answers: Vec<String>,
     remember: bool,
 }
@@ -28,20 +35,58 @@ pub struct AuthChallenge {
     pub instructions: String,
     pub prompts: Vec<russh::client::Prompt>,
     pub can_remember: bool,
+    pub host_verification: bool,
     reply: oneshot::Sender<AuthReply>,
 }
 
 impl AuthChallenge {
-    pub fn respond(self, answers: Vec<String>) {
-        self.respond_with_remember(answers, false);
+    pub fn respond_host_key(self, decision: HostKeyDecision) {
+        if self.host_verification {
+            let _ = self.reply.send(AuthReply {
+                host_decision: Some(decision),
+                answers: Vec::new(),
+                remember: false,
+            });
+        }
     }
 
     pub fn respond_with_remember(self, answers: Vec<String>, remember: bool) {
         let _ = self.reply.send(AuthReply {
+            host_decision: None,
             answers,
             remember: remember && self.can_remember,
         });
     }
+}
+
+pub(super) async fn confirm_host_key(
+    sender: Option<&async_channel::Sender<AuthChallenge>>,
+    endpoint: &str,
+    algorithm: &str,
+    fingerprint: &str,
+) -> Result<HostKeyDecision> {
+    let sender = sender.context("Unknown SSH host key; explicit confirmation is required")?;
+    let (reply, response) = oneshot::channel();
+    sender
+        .send(AuthChallenge {
+            title: "Verify SSH server identity".into(),
+            instructions: format!(
+                "Host: {}\nKey algorithm: {algorithm}\nFingerprint: {fingerprint}\nVerify this fingerprint with your server administrator before trusting it.",
+                display_text(endpoint, 512)
+            ),
+            prompts: Vec::new(),
+            can_remember: false,
+            host_verification: true,
+            reply,
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("SSH host verification was cancelled"))?;
+    timeout(Duration::from_secs(120), response)
+        .await
+        .context("SSH host verification timed out")?
+        .context("SSH host verification was cancelled")?
+        .host_decision
+        .context("SSH host verification was not approved")
 }
 
 pub(super) async fn authenticate(
@@ -96,6 +141,17 @@ async fn interactive_login(
         .context("Keyboard-interactive SSH timed out")?
 }
 
+fn credentials_accepted(status: &AuthResult) -> bool {
+    status.success()
+        || matches!(
+            status,
+            AuthResult::Failure {
+                partial_success: true,
+                ..
+            }
+        )
+}
+
 async fn password_login(
     peer: &mut Handle<Handler>,
     options: &SshOptions,
@@ -116,13 +172,7 @@ async fn password_login(
         if status.success() {
             return Ok(notice);
         }
-        if matches!(
-            status,
-            AuthResult::Failure {
-                partial_success: true,
-                ..
-            }
-        ) {
+        if credentials_accepted(&status) {
             ensure!(
                 options.keyboard_interactive,
                 "The server requires another authentication factor"
@@ -165,14 +215,7 @@ async fn password_login(
         peer.authenticate_password(&options.user, password.as_str()),
     )
     .await??;
-    let accepted = status.success()
-        || matches!(
-            status,
-            AuthResult::Failure {
-                partial_success: true,
-                ..
-            }
-        );
+    let accepted = credentials_accepted(&status);
     if !status.success() {
         ensure!(
             options.keyboard_interactive,
@@ -203,6 +246,7 @@ async fn prompt_secret(
                 echo: false,
             }],
             can_remember: true,
+            host_verification: false,
             reply,
         })
         .await
@@ -210,6 +254,7 @@ async fn prompt_secret(
     let AuthReply {
         mut answers,
         remember,
+        ..
     } = timeout(Duration::from_secs(120), response)
         .await
         .context("SSH credential prompt timed out")?
@@ -278,14 +323,7 @@ async fn key_login(
         ),
     )
     .await??;
-    let accepted = status.success()
-        || matches!(
-            status,
-            AuthResult::Failure {
-                partial_success: true,
-                ..
-            }
-        );
+    let accepted = credentials_accepted(&status);
     if !status.success() {
         ensure!(
             options.keyboard_interactive,
@@ -429,6 +467,7 @@ async fn interactive(
                             instructions: display_text(&instructions, 2048),
                             prompts,
                             can_remember: false,
+                            host_verification: false,
                             reply,
                         })
                         .await
