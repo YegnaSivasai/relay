@@ -872,6 +872,8 @@ impl TerminalView {
                 Err(error) => Some(error.to_string().into()),
             };
             if submitted && self.status.is_none() {
+                // Keep the return to the live prompt ordered with any pending scrolls.
+                self.terminal_request(TerminalRequest::Scroll(ScrollRequest::Offset(0), None));
                 let mut frame = self.frame.borrow_mut();
                 frame.command_enter();
                 self.browser_request = frame.viewport.and_then(BrowserRequest::after_enter);

@@ -479,13 +479,36 @@ async fn verify_scrollback_and_link(
     )
     .await?;
     verify_selection_scroll(terminal, URL, false, cx).await?;
-    // Restore the live viewport for the next workspace fixture.
-    cx.update(|_, cx| {
+    println!("GPUI terminal link opened once and scrollback search revealed its row");
+
+    cx.update(|window, cx| {
         terminal.update(cx, |view, cx| {
-            view.scroll(super::super::ScrollRequest::Offset(0), cx)
+            view.focus.focus(window, cx);
+            view.scroll(super::super::ScrollRequest::Offset(u32::MAX), cx);
         });
     })?;
-    println!("GPUI terminal link opened once and scrollback search revealed its row");
+    wait_for_terminal(terminal, cx, "Terminal did not scroll to the top", |view| {
+        view.frame
+            .borrow()
+            .viewport
+            .is_some_and(|grid| grid.history_size > 0 && grid.display_offset == grid.history_size)
+    })
+    .await?;
+    crate::connections_smoke::press(cx, &["enter"]).await?;
+    wait_for_terminal(
+        terminal,
+        cx,
+        "Enter did not reveal the live prompt",
+        |view| {
+            view.frame
+                .borrow()
+                .viewport
+                .is_some_and(|grid| grid.display_offset == 0)
+                && at_end(view, ">")
+        },
+    )
+    .await?;
+    println!("GPUI Enter returned from the top of scrollback to the live prompt");
     Ok(())
 }
 
