@@ -2,7 +2,7 @@ use crate::panel_layout::{self, Part};
 use crate::*;
 
 mod calculators;
-mod network;
+pub(in crate::settings) mod network;
 
 use calculators::{CRON_PRESETS, Cron, Subnet};
 use network::{METHODS, Request};

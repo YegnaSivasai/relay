@@ -95,6 +95,8 @@ jobs:
 
       - name: Compile release executable
         timeout-minutes: 60
+        env:
+          RELAY_RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
         run: cargo build --release --locked -p relay --target ${{ matrix.target }}
 
       - name: Name executable by architecture
