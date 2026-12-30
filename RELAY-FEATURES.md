@@ -220,9 +220,25 @@ Paired Windows debug benchmarks (2026-12-30, with the VTE patch in both builds):
 | 10 | 35 | 27 | 30 → 20 | 6.23 → 5.76 MiB |
 | 50 | 155 | 108 | 150 → 100 | 17.22 → 15.03 MiB |
 
-Every shell completed the input/output round trip and exited. The Windows pool can retain a few shared threads from preceding batches, which explains why the total process thread count has a different baseline. The remaining two dedicated threads per active local terminal handle blocking ConPTY input and output. These figures exclude the shell and pseudoconsole subprocesses.
+Every shell completed the input/output round trip and exited. The Windows pool can retain a few shared threads from preceding batches, which explains why the total process thread count has a different baseline. At that stage, each active local terminal still used dedicated reader and writer threads. These figures exclude the shell and pseudoconsole subprocesses.
 
 ```powershell
 cargo test --locked -p vte --lib
 cargo test --locked -p relay session_scaling_benchmark -- --ignored --nocapture --test-threads=1
+```
+
+Local ConPTY input now uses a shared blocking writer pool. Each session awaits completion of its current write before dequeuing the next input. A stalled pipe occupies one worker, and the pool can start more workers up to Tokio's limit of 512. The blocked-write test verifies that a second session completes its writes while the first is stalled, and that the first session's bytes arrive in order once it resumes.
+
+The local Windows debug rerun on 2026-12-30 passed every input/output marker and confirmed every shell exited. The benchmark samples threads again at three seconds, after idle writer workers have had time to retire.
+
+| Sessions | Ready | Batch round trip | Private memory at 1 s | Process threads at 1 s | Process threads at 3 s |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 89.3 ms | 16.2 ms | 3.56 MiB | 8 | 7 |
+| 10 | 212.3 ms | 16.7 ms | 5.66 MiB | 25 | 18 |
+| 50 | 1,063.9 ms | 37.1 ms | 12.79 MiB | 67 | 63 |
+
+The 50-shell batch recorded a 23.19 MiB working set and 0.00% process CPU over the one-second idle sample. The earlier dedicated-writer run above recorded 108 process threads at one second. These figures come from separate runs.
+
+```powershell
+cargo test --locked -p relay local_session_scaling_benchmark -- --ignored --nocapture --test-threads=1
 ```
