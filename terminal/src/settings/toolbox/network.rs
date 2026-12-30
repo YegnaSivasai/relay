@@ -178,14 +178,14 @@ fn append_option(config: &mut String, key: &str, value: &str) {
     config.push_str("\"\n");
 }
 
-fn system_command(name: &str) -> Result<Command> {
+pub(in crate::settings) fn system_command(name: &str) -> Result<Command> {
     let root = std::env::var_os("SystemRoot").context("Windows system directory is unavailable")?;
     let mut command = Command::new(PathBuf::from(root).join("System32").join(name));
     command.creation_flags(0x08000000);
     Ok(command)
 }
 
-fn capture(mut command: Command, input: Option<&str>) -> Result<String> {
+pub(in crate::settings) fn capture(mut command: Command, input: Option<&str>) -> Result<String> {
     let mut errors = tempfile::tempfile()?;
     let mut child = command
         .stdin(if input.is_some() {

@@ -2,6 +2,7 @@
 
 mod command_catalog;
 mod command_library;
+mod updates;
 
 #[cfg(windows)]
 pub(crate) mod explorer;

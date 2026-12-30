@@ -6373,6 +6373,7 @@ dependencies = [
  "regex",
  "russh",
  "russh-sftp",
+ "semver",
  "serde",
  "serde-saphyr",
  "serde_json",
