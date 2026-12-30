@@ -481,34 +481,41 @@ async fn verify_scrollback_and_link(
     verify_selection_scroll(terminal, URL, false, cx).await?;
     println!("GPUI terminal link opened once and scrollback search revealed its row");
 
-    cx.update(|window, cx| {
-        terminal.update(cx, |view, cx| {
-            view.focus.focus(window, cx);
-            view.scroll(super::super::ScrollRequest::Offset(u32::MAX), cx);
-        });
-    })?;
-    wait_for_terminal(terminal, cx, "Terminal did not scroll to the top", |view| {
-        view.frame
-            .borrow()
-            .viewport
-            .is_some_and(|grid| grid.history_size > 0 && grid.display_offset == grid.history_size)
-    })
-    .await?;
-    crate::connections_smoke::press(cx, &["enter"]).await?;
-    wait_for_terminal(
-        terminal,
-        cx,
-        "Enter did not reveal the live prompt",
-        |view| {
+    for (letters, enter, suffix, message) in [
+        ("", true, ">", "Enter did not reveal the live prompt"),
+        ("x", false, ">x", "Typing did not reveal the live prompt"),
+    ] {
+        cx.update(|window, cx| {
+            terminal.update(cx, |view, cx| {
+                view.focus.focus(window, cx);
+                view.scroll(super::super::ScrollRequest::Offset(u32::MAX), cx);
+            });
+        })?;
+        wait_for_terminal(terminal, cx, "Terminal did not scroll to the top", |view| {
+            view.frame.borrow().viewport.is_some_and(|grid| {
+                grid.history_size > 0 && grid.display_offset == grid.history_size
+            })
+        })
+        .await?;
+        type_letters(cx, letters, enter)?;
+        wait_for_terminal(terminal, cx, message, |view| {
             view.frame
                 .borrow()
                 .viewport
                 .is_some_and(|grid| grid.display_offset == 0)
-                && at_end(view, ">")
-        },
+                && at_end(view, suffix)
+        })
+        .await?;
+    }
+    crate::connections_smoke::press(cx, &["backspace"]).await?;
+    wait_for_terminal(
+        terminal,
+        cx,
+        "Could not clear the typed test character",
+        |view| at_end(view, ">"),
     )
     .await?;
-    println!("GPUI Enter returned from the top of scrollback to the live prompt");
+    println!("GPUI Enter and typing returned from the top of scrollback to the live prompt");
     Ok(())
 }
 

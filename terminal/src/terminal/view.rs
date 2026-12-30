@@ -865,18 +865,23 @@ impl TerminalView {
             return;
         }
         if let Some(session) = &self.session {
-            let submitted = self.ssh_prompt.is_none() && text.ends_with('\r');
+            let submitted = text.ends_with('\r');
+            let follow_input = submitted || text.chars().next().is_some_and(|ch| !ch.is_control());
             self.status = match session.input(text) {
                 Ok(true) => None,
                 Ok(false) => Some("Terminal input queue is full".into()),
                 Err(error) => Some(error.to_string().into()),
             };
-            if submitted && self.status.is_none() {
-                // Keep the return to the live prompt ordered with any pending scrolls.
-                self.terminal_request(TerminalRequest::Scroll(ScrollRequest::Offset(0), None));
-                let mut frame = self.frame.borrow_mut();
-                frame.command_enter();
-                self.browser_request = frame.viewport.and_then(BrowserRequest::after_enter);
+            if self.ssh_prompt.is_none() && self.status.is_none() {
+                if follow_input {
+                    // Keep the return to the live prompt ordered with any pending scrolls.
+                    self.terminal_request(TerminalRequest::Scroll(ScrollRequest::Offset(0), None));
+                }
+                if submitted {
+                    let mut frame = self.frame.borrow_mut();
+                    frame.command_enter();
+                    self.browser_request = frame.viewport.and_then(BrowserRequest::after_enter);
+                }
             }
             self.reset_cursor_blink();
             cx.notify();
