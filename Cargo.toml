@@ -1,5 +1,6 @@
 [workspace]
 members = ["terminal"]
+exclude = ["vendor/vte"]
 resolver = "3"
 
 [workspace.package]
@@ -11,6 +12,9 @@ alacritty_terminal = "0.26"
 async-channel = "2"
 gpui-kit = { version = "=0.13.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
 portable-pty = "0.9"
+
+[patch.crates-io]
+vte = { path = "vendor/vte" }
 
 [profile.release]
 lto = "thin"

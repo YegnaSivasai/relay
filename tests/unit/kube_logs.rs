@@ -183,3 +183,26 @@ fn kube_logs_truncation_handles_split_utf8_at_the_buffer_boundary() {
     assert_eq!(body.chars().count(), TAIL_BYTES);
     assert!(tail.updated().is_none());
 }
+
+#[test]
+fn pod_picker_keeps_only_matching_targets_and_caps_results() {
+    let input = (0..100)
+        .map(|i| format!("ops\tpod-{i:03}\tmain sidecar\n"))
+        .collect::<String>();
+    let mut pods = parse_pods("primary", input.as_bytes());
+    pods.extend(parse_pods("secondary", b"ops\tother\tmain\n"));
+    let targets = vec!["primary".into()];
+    let matches = super::matching_pods(&pods, &targets, "sidecar", &[]);
+    assert_eq!(matches.len(), super::PICKER_LIMIT + 1);
+    assert!(
+        matches
+            .iter()
+            .all(|(pod, label, disabled)| pod.context == "primary"
+                && label.ends_with("sidecar")
+                && !disabled)
+    );
+    let matches = super::matching_pods(&pods, &targets, "ops/pod-099 / main", &[]);
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0].1, "primary / ops/pod-099 / main");
+    assert!(super::matching_pods(&pods, &targets, "other", &[]).is_empty());
+}

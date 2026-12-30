@@ -115,6 +115,9 @@ impl Render for Workspace {
                         drag.save_width(view);
                     }),
                 )
+                .on_action(cx.listener(|this, _: &OpenCommandLibrary, window, cx| {
+                    this.open_command_library(window, cx);
+                }))
                 .on_action(cx.listener(|this, _: &NewTab, window, cx| {
                     this.open_default_profile(None, window, cx);
                 }))

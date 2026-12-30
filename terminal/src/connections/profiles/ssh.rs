@@ -365,11 +365,15 @@ impl SshProfile {
         }
     }
 
+    pub(crate) fn can_save_key_passphrase(&self) -> bool {
+        self.passphrase_env.is_none() && self.identity_file.is_some()
+    }
+
     pub fn key_passphrase_store(
         &self,
         profile: &str,
     ) -> Option<crate::credentials::WindowsPassword> {
-        if self.passphrase_env.is_some() {
+        if !self.can_save_key_passphrase() {
             return None;
         }
         self.identity_file

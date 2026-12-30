@@ -179,7 +179,7 @@ async fn check_pages(
                         .next()
                         .context("Command library needs a built-in fixture")?;
                     let library = tab.read(cx).command_library.clone();
-                    library.update(cx, |view, cx| view.choose(entry, window, cx));
+                    library.update(cx, |view, cx| view.choose(entry.into_owned(), window, cx));
                 }
                 Category::Tool(tool) => {
                     let toolbox = tab.read(cx).toolbox.clone();

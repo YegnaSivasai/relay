@@ -68,16 +68,17 @@ fn main() -> Result<()> {
                 let elapsed = started.elapsed();
                 let stats = session.diagnostics();
                 println!(
-                    "{LINES} lines, {:.2} ms to final VT marker, {:.2} ms parsing, {:.0} bytes / {:.0} PTY reads, {} history rows",
+                    "{LINES} lines, {:.2} ms to final VT marker, {:.2} ms parsing, {} bytes / {} PTY reads, {} history rows",
                     elapsed.as_secs_f64() * 1000.0,
-                    stats.vt_parse_milliseconds,
-                    stats.pty_bytes_read,
-                    stats.pty_reads,
+                    stats.parse_time.as_secs_f64() * 1000.0,
+                    stats.bytes_read,
+                    stats.reads,
                     view.history_size,
                 );
                 println!(
                     "{:.2} ms in PTY reads, {:.2} ms waiting for the grid lock",
-                    stats.pty_read_milliseconds, stats.grid_lock_wait_milliseconds,
+                    stats.read_time.as_secs_f64() * 1000.0,
+                    stats.lock_wait.as_secs_f64() * 1000.0,
                 );
                 if view.history_size != 25_000 {
                     bail!("Unexpected history size: {}", view.history_size);

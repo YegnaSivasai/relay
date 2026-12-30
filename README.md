@@ -92,6 +92,8 @@ cargo test --locked --workspace
 ## Attribution
 
 Relay is distributed under the [MIT License](LICENSE). Profile icons come from [Devicon](https://github.com/devicons/devicon/tree/v2.17.0) and Lucide. See the [Devicon license](LICENSE-DEVICON) and [Lucide notices](LICENSE-LUCIDE).
+
+The vendored [VTE parser patch](vendor/vte/PATCHES.md) retains VTE's original [MIT](vendor/vte/LICENSE-MIT) and [Apache-2.0](vendor/vte/LICENSE-APACHE) licenses.
 ## CI and releases
 
 ```mermaid

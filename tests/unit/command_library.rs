@@ -1,13 +1,14 @@
-use super::{MY_COMMANDS, entries, expand, matches, parameters, powershell_payload};
+use super::{EntryRef, MY_COMMANDS, Search, entries, expand, parameters, powershell_payload};
 use base64::{Engine, engine::general_purpose::STANDARD};
 
 #[test]
 fn command_library_filters_built_ins_and_saved_commands() {
     let saved = ["docker inspect web".to_owned(), "Get-Date".to_owned()];
     let commands: Vec<_> = entries(&saved).collect();
+    let mut search = Search::new("DOCKER logs");
     let filtered: Vec<_> = commands
         .iter()
-        .filter(|entry| matches(entry, "DOCKER logs", Some("Docker")))
+        .filter(|entry| search.matches(**entry, Some("Docker")))
         .collect();
     assert_eq!(filtered.len(), 1);
     assert_eq!(
@@ -17,14 +18,14 @@ fn command_library_filters_built_ins_and_saved_commands() {
     assert_eq!(
         commands
             .iter()
-            .filter(|entry| matches(entry, "", Some(MY_COMMANDS)))
+            .filter(|entry| Search::new("").matches(**entry, Some(MY_COMMANDS)))
             .count(),
         saved.len()
     );
     assert!(
         !commands
             .iter()
-            .any(|entry| matches(entry, "docker", Some("Git")))
+            .any(|entry| Search::new("docker").matches(*entry, Some("Git")))
     );
 }
 
@@ -126,8 +127,28 @@ fn command_library_preview_matches_encoded_powershell_limit() {
 fn command_library_blank_search_still_respects_group() {
     let saved = ["echo hello".to_owned()];
     let filtered: Vec<_> = entries(&saved)
-        .filter(|entry| matches(entry, "  \t ", Some(MY_COMMANDS)))
+        .filter(|entry| Search::new("  \t ").matches(*entry, Some(MY_COMMANDS)))
         .collect();
     assert_eq!(filtered.len(), 1);
     assert_eq!(filtered[0].template, saved[0]);
+}
+
+#[test]
+fn command_search_reuses_buffer_without_leaking_previous_matches() {
+    let saved = ["echo CAFÉ".to_owned(), "echo OTHER".to_owned()];
+    let mut search = Search::new("  CaFé saved ");
+    let matches: Vec<_> = entries(&saved)
+        .filter(|entry| search.matches(*entry, Some(MY_COMMANDS)))
+        .map(EntryRef::into_owned)
+        .collect();
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0].template, saved[0]);
+
+    let mut search = Search::new("docker LOGS");
+    assert_eq!(
+        entries(&saved)
+            .filter(|entry| search.matches(*entry, None))
+            .count(),
+        1
+    );
 }

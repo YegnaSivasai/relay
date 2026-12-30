@@ -121,3 +121,32 @@ fn terminal_timestamp_fingerprint_ignores_resize_padding() {
     row[5].character = 'x';
     assert_ne!(super::command_fingerprint(&row[..16]), fingerprint);
 }
+
+#[test]
+fn timestamp_projection_limits_scrolling_to_visible_rows() {
+    use super::{CommandTime, visible_command_times};
+    let mut stamps: std::collections::VecDeque<_> = (0..512)
+        .map(|line| CommandTime {
+            line: line * 3,
+            fingerprint: 0,
+            label: "00:00:00".into(),
+        })
+        .collect();
+    // Exercise a wrapped deque as well as exact viewport boundaries.
+    for _ in 0..10 {
+        stamps.pop_front();
+        let line = stamps.back().unwrap().line + 3;
+        stamps.push_back(CommandTime {
+            line,
+            fingerprint: 0,
+            label: "00:00:00".into(),
+        });
+    }
+    let visible: Vec<_> = visible_command_times(&stamps, 120, 9)
+        .rev()
+        .map(|stamp| stamp.line)
+        .collect();
+    assert_eq!(visible, [126, 123, 120]);
+    assert_eq!(visible_command_times(&stamps, 0, 20).count(), 0);
+    assert_eq!(visible_command_times(&stamps, 2000, 20).count(), 0);
+}

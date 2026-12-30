@@ -1,7 +1,7 @@
 //! Application settings and on-disk preferences.
 
 mod command_catalog;
-mod command_library;
+pub(crate) mod command_library;
 
 #[cfg(windows)]
 pub(crate) mod explorer;

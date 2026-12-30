@@ -276,9 +276,6 @@ fn summarize_usage(output: &str) -> Result<(String, bool)> {
 pub(super) fn container_statuses(pod: &Value) -> impl Iterator<Item = &Value> {
     ["initContainerStatuses", "containerStatuses"]
         .into_iter()
-        .filter_map(|key| {
-            pod.pointer(&format!("/status/{key}"))
-                .and_then(Value::as_array)
-        })
+        .filter_map(|key| pod["status"][key].as_array())
         .flatten()
 }

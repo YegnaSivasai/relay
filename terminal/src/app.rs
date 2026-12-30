@@ -361,17 +361,23 @@ pub(super) fn run() {
                 })
             };
             cx.set_global(typography.with_layout(layout));
+            let ssh_settings = if smoke || workspace_smoke {
+                crate::settings::tab::SshPreferences::default()
+            } else {
+                crate::settings::tab::SshPreferences::load().unwrap_or_else(|error| {
+                    eprintln!("Could not load SSH preferences: {error}");
+                    Default::default()
+                })
+            };
+            cx.set_global(ssh_settings);
             cx.bind_keys(workspace_key_bindings());
             cx.on_action(|_: &Quit, cx| cx.quit());
-            if smoke || workspace_smoke {
+            if workspace_smoke {
+                workspace_smoke::start_watchdog(cx);
+            } else if smoke {
                 let timeout = cx
                     .background_executor()
-                    .timer(std::time::Duration::from_secs(if workspace_smoke {
-                        // The full desktop fixture waits for paints on throttled Windows runners.
-                        90
-                    } else {
-                        12
-                    }));
+                    .timer(std::time::Duration::from_secs(12));
                 cx.spawn(async move |cx| {
                     timeout.await;
                     eprintln!("GPUI smoke check timed out");
@@ -379,7 +385,7 @@ pub(super) fn run() {
                 })
                 .detach();
             }
-            let options = WindowOptions {
+            let mut options = WindowOptions {
                 titlebar: Some(TitlebarOptions {
                     title: Some("Relay".into()),
                     ..TitleBar::title_bar_options()
@@ -392,6 +398,11 @@ pub(super) fn run() {
                 window_min_size: Some(size(px(490.), px(300.))),
                 ..TitleBar::window_options()
             };
+            if workspace_smoke {
+                // The fixture drives frame-by-frame input even when another window has focus.
+                options.inactive_frame_interval = None;
+                options.low_power_frame_interval = None;
+            }
             // Kit wraps the workspace in gpui-base's Root, shared by the components.
             gpui_kit::open_window(options, cx, move |window, cx| {
                 #[cfg(windows)]

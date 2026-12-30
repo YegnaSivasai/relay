@@ -20,6 +20,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: cargo fmt --all -- --check
+      - run: rustfmt --edition 2021 --check tests/unit/vte_sync.rs
 
   clippy:
     name: Clippy
@@ -47,6 +48,10 @@ jobs:
       - name: Workspace unit tests
         timeout-minutes: 40
         run: cargo test --locked --workspace
+
+      - name: Patched VTE parser tests
+        timeout-minutes: 5
+        run: cargo test --locked -p vte --lib
 
       - name: Windows SFTP panel integration test
         timeout-minutes: 5
@@ -180,5 +185,7 @@ jobs:
             'LICENSE-LUCIDE'
             'LICENSE-DEVICON'
             'LICENSE-FONTS'
+            'vendor/vte/LICENSE-MIT'
+            'vendor/vte/LICENSE-APACHE'
           )
           gh release create "$env:RELEASE_TAG" @assets --verify-tag --title "Relay $env:RELEASE_TAG" --generate-notes

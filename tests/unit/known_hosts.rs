@@ -17,30 +17,49 @@ fn openssh_patterns_hashes_and_host_ports() {
     assert!(!matches_host(hashed, "[example.test]:2223"));
 }
 
-#[test]
-fn known_hosts_requires_the_recorded_key() -> Result<()> {
+#[tokio::test]
+async fn known_hosts_requires_the_recorded_key() -> Result<()> {
     let expected = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)?;
     let other = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)?;
     let entry = format!("example.test {}", expected.public_key().to_openssh()?);
-    let trust = HostTrust::parse(&entry, "example.test")?;
-    assert!(trust.verify(&expected.public_key().clone().into()).is_ok());
-    assert!(trust.verify(&other.public_key().clone().into()).is_err());
-    assert!(HostTrust::parse(&entry, "unknown.test").is_err());
-    let ca_only = HostTrust::parse(&format!("@cert-authority {entry}"), "example.test")?;
+    let mut trust = HostTrust::parse_host(&entry, "example.test", "example.test")?;
+    assert!(
+        trust
+            .verify_with_prompt(&expected.public_key().clone().into(), None)
+            .await
+            .is_ok()
+    );
+    assert!(
+        trust
+            .verify_with_prompt(&other.public_key().clone().into(), None)
+            .await
+            .is_err()
+    );
+    assert!(HostTrust::parse_host(&entry, "unknown.test", "unknown.test").is_err());
+    let mut ca_only = HostTrust::parse_host(
+        &format!("@cert-authority {entry}"),
+        "example.test",
+        "example.test",
+    )?;
     assert!(
         ca_only
-            .verify(&expected.public_key().clone().into())
+            .verify_with_prompt(&expected.public_key().clone().into(), None)
+            .await
             .is_err()
     );
     Ok(())
 }
-#[test]
-fn host_certificates_require_a_trusted_ca_and_matching_principal() -> Result<()> {
+#[tokio::test]
+async fn host_certificates_require_a_trusted_ca_and_matching_principal() -> Result<()> {
     use russh::keys::ssh_key::certificate::{Builder, CertType};
     let ca = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)?;
     let host = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)?;
     let line = format!("example.test {}", ca.public_key().to_openssh()?);
-    let trust = HostTrust::parse(&format!("@cert-authority {line}"), "example.test")?;
+    let mut trust = HostTrust::parse_host(
+        &format!("@cert-authority {line}"),
+        "example.test",
+        "example.test",
+    )?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs();
@@ -55,15 +74,27 @@ fn host_certificates_require_a_trusted_ca_and_matching_principal() -> Result<()>
         Ok(cert.sign(&ca)?.into())
     };
     let accepted = cert("example.test", now + 300)?;
-    trust.verify(&accepted)?;
-    assert!(trust.verify(&cert("other.test", now + 300)?).is_err());
-    assert!(trust.verify(&cert("example.test", now - 1)?).is_err());
+    trust.verify_with_prompt(&accepted, None).await?;
     assert!(
-        HostTrust::parse(
+        trust
+            .verify_with_prompt(&cert("other.test", now + 300)?, None)
+            .await
+            .is_err()
+    );
+    assert!(
+        trust
+            .verify_with_prompt(&cert("example.test", now - 1)?, None)
+            .await
+            .is_err()
+    );
+    assert!(
+        HostTrust::parse_host(
             &format!("@cert-authority {line}\n@revoked {line}"),
+            "example.test",
             "example.test"
         )?
-        .verify(&accepted)
+        .verify_with_prompt(&accepted, None)
+        .await
         .is_err()
     );
     Ok(())

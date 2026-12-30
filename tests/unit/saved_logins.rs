@@ -55,3 +55,53 @@ second = "Work"
     assert!(saved.with_folder_name(None, "Default").is_err());
     Ok(())
 }
+
+#[test]
+fn bulk_import_preserves_first_login_and_skips_duplicates_without_writing() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("ssh-logins.toml");
+    let mut saved = SavedLogins::default().with_fixture_path(path.clone());
+    let profile = |id: &str, name: &str| -> Profile {
+        Profile {
+            id: id.into(),
+            name: name.into(),
+            cwd: None,
+            env: Default::default(),
+            color_scheme: None,
+            scrollback: 5000,
+            transport: Transport::Ssh(SshProfile::password_login(
+                "fixture.invalid".into(),
+                "test".into(),
+                22,
+                String::new(),
+            )),
+        }
+    };
+    assert_eq!(
+        saved.extend(vec![
+            profile("a", "first"),
+            profile("a", "duplicate"),
+            profile("b", "second")
+        ])?,
+        (2, 1)
+    );
+    let bytes = std::fs::read(&path)?;
+    assert_eq!(
+        saved.extend(vec![profile("b", "ignored"), profile("a", "ignored")])?,
+        (0, 2)
+    );
+    assert_eq!(std::fs::read(&path)?, bytes);
+    assert_eq!(
+        saved.extend(vec![profile("b", "ignored"), profile("c", "third")])?,
+        (1, 1)
+    );
+    assert_eq!(
+        saved
+            .profiles
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect::<Vec<_>>(),
+        ["first", "second", "third"]
+    );
+    Ok(())
+}

@@ -1,3 +1,4 @@
+use crate::settings::tab::SshPreferences;
 use crate::ui;
 use crate::ui::RelayStyle as _;
 #[path = "commands.rs"]
@@ -7,7 +8,9 @@ mod links;
 use crate::appearance::{TabAnimation, TerminalTheme};
 use crate::profiles::{Profile, Transport};
 use crate::sftp_browser::SftpBrowser;
-use crate::terminal_core::ssh::{AuthChallenge, LinuxHealth, LinuxRates, SshConnection};
+use crate::terminal_core::ssh::{
+    AuthChallenge, HostKeyDecision, LinuxHealth, LinuxRates, SshConnection,
+};
 use crate::terminal_core::{CellFlags, DisplayCell, GridPoint, Session, TermMode};
 use crate::terminal_element::{Frame, TerminalGrid, TerminalOverlay, grid_size};
 use crate::terminal_font::{DEFAULT_FONT_SIZE, TerminalTypography, set_font_size};
@@ -28,14 +31,117 @@ use gpui_kit::*;
 use links::{BrowserRequest, web_link_at};
 use std::{
     cell::{Cell, RefCell},
+    collections::VecDeque,
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
 pub(crate) const PANEL_NAME: &str = "RelayTerminal";
 
 const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(500);
+
+const LIBRARY_LAYOUT: &str = "command-library-layout.json";
+
+#[derive(Clone, Copy)]
+enum LibraryHandle {
+    Move,
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+#[derive(Clone)]
+struct LibraryDrag {
+    terminal: EntityId,
+    handle: LibraryHandle,
+    initial: Bounds<Pixels>,
+    start: Cell<Point<Pixels>>,
+    pending: Rc<Cell<Option<Bounds<Pixels>>>>,
+}
+
+impl LibraryDrag {
+    fn new(terminal: EntityId, handle: LibraryHandle, initial: Bounds<Pixels>) -> Self {
+        Self {
+            terminal,
+            handle,
+            initial,
+            start: Cell::default(),
+            pending: Rc::default(),
+        }
+    }
+
+    fn begin(&self, _: Point<Pixels>, window: &mut Window, cx: &mut App) -> Entity<Self> {
+        self.start.set(window.mouse_position());
+        cx.new(|cx| {
+            // The drag preview is released when the gesture ends. Save once per gesture.
+            cx.on_release(|drag: &mut Self, _| {
+                if let Some(bounds) = drag.pending.take() {
+                    let layout = [
+                        bounds.origin.x,
+                        bounds.origin.y,
+                        bounds.size.width,
+                        bounds.size.height,
+                    ]
+                    .map(f32::from);
+                    if let Err(error) = crate::preference_path(LIBRARY_LAYOUT)
+                        .and_then(|path| crate::write_json(&path, &layout))
+                    {
+                        eprintln!("Could not save command library layout: {error}");
+                    }
+                }
+            })
+            .detach();
+            self.clone()
+        })
+    }
+
+    fn adjusted(&self, pointer: Point<Pixels>, available: Size<Pixels>) -> Bounds<Pixels> {
+        let delta = pointer - self.start.get();
+        let margin = ui::space::SM;
+        let mut bounds = self.initial;
+        let right = (available.width - margin).max(bounds.right());
+        let bottom = (available.height - margin).max(bounds.bottom());
+        let min_width = px(420.).min(bounds.size.width);
+        let min_height = px(280.).min(bounds.size.height);
+        match self.handle {
+            LibraryHandle::Move => {
+                bounds.origin.x = (bounds.origin.x + delta.x)
+                    .clamp(margin, (right - bounds.size.width).max(margin));
+                bounds.origin.y = (bounds.origin.y + delta.y)
+                    .clamp(margin, (bottom - bounds.size.height).max(margin));
+            }
+            LibraryHandle::Left => {
+                let fixed = bounds.right();
+                bounds.origin.x =
+                    (bounds.origin.x + delta.x).clamp(margin, (fixed - min_width).max(margin));
+                bounds.size.width = fixed - bounds.origin.x;
+            }
+            LibraryHandle::Right => {
+                bounds.size.width = (bounds.size.width + delta.x)
+                    .clamp(min_width, (right - bounds.origin.x).max(min_width))
+            }
+            LibraryHandle::Top => {
+                let fixed = bounds.bottom();
+                bounds.origin.y =
+                    (bounds.origin.y + delta.y).clamp(margin, (fixed - min_height).max(margin));
+                bounds.size.height = fixed - bounds.origin.y;
+            }
+            LibraryHandle::Bottom => {
+                bounds.size.height = (bounds.size.height + delta.y)
+                    .clamp(min_height, (bottom - bounds.origin.y).max(min_height))
+            }
+        }
+        bounds
+    }
+}
+
+impl Render for LibraryDrag {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        Empty
+    }
+}
 
 #[derive(Clone)]
 struct SftpResize {
@@ -75,49 +181,104 @@ struct SelectionDrag {
     extended: bool,
 }
 
+fn retryable_ssh_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+            matches!(
+                io.kind(),
+                std::io::ErrorKind::ConnectionRefused
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::NetworkUnreachable
+                    | std::io::ErrorKind::HostUnreachable
+                    | std::io::ErrorKind::TimedOut
+                    | std::io::ErrorKind::NotConnected
+                    | std::io::ErrorKind::BrokenPipe
+            )
+        }) || cause.is::<tokio::time::error::Elapsed>()
+    })
+}
+
+// Only merge adjacent operations that have no intervening observable result.
+// Copy, selection initialization, output reads and drag-scrolling are ordering barriers.
+fn enqueue_request(pending: &mut VecDeque<TerminalRequest>, request: TerminalRequest) {
+    match (pending.back_mut(), &request) {
+        (Some(TerminalRequest::Extend(previous)), TerminalRequest::Extend(next)) => {
+            *previous = *next;
+        }
+        (
+            Some(TerminalRequest::Scroll(ScrollRequest::Offset(previous), None)),
+            TerminalRequest::Scroll(ScrollRequest::Offset(next), None),
+        ) => {
+            *previous = *next;
+        }
+        (
+            Some(TerminalRequest::Scroll(ScrollRequest::Lines(previous), None)),
+            TerminalRequest::Scroll(ScrollRequest::Lines(next), None),
+        ) if previous.signum() == next.signum() => {
+            // Scrollback is capped at 25,000 rows; more cannot move further.
+            *previous = previous.saturating_add(*next).clamp(-25_000, 25_000);
+        }
+        _ => pending.push_back(request),
+    }
+}
+
 struct TerminalQueue {
-    requests: async_channel::Sender<TerminalRequest>,
+    requests: Arc<Mutex<VecDeque<TerminalRequest>>>,
+    wake: async_channel::Sender<()>,
     _task: Task<()>,
 }
 
 impl TerminalQueue {
+    fn submit(&self, request: TerminalRequest) {
+        enqueue_request(&mut self.requests.lock().unwrap(), request);
+        let _ = self.wake.try_send(());
+    }
+
     fn new(session: &Arc<Session>, cx: &App) -> (Self, async_channel::Receiver<()>) {
-        let (requests, pending) = async_channel::unbounded();
+        let requests = Arc::new(Mutex::new(VecDeque::new()));
+        let pending = requests.clone();
+        let (wake, ready) = async_channel::bounded(1);
         let (completed, scrolled) = async_channel::bounded(1);
         let output = session.notifications();
         let session = Arc::downgrade(session);
         let task = cx.background_executor().spawn(async move {
-            while let Ok(request) = pending.recv().await {
-                let Some(session) = session.upgrade() else {
-                    break;
-                };
-                match request {
-                    TerminalRequest::Scroll(request, end) => {
-                        match request {
-                            ScrollRequest::Lines(lines) => session.scroll(lines),
-                            ScrollRequest::Offset(offset) => session.scroll_to(offset),
+            while ready.recv().await.is_ok() {
+                loop {
+                    let request = pending.lock().unwrap().pop_front();
+                    let Some(request) = request else { break };
+                    let Some(session) = session.upgrade() else {
+                        return;
+                    };
+                    match request {
+                        TerminalRequest::Scroll(request, end) => {
+                            match request {
+                                ScrollRequest::Lines(lines) => session.scroll(lines),
+                                ScrollRequest::Offset(offset) => session.scroll_to(offset),
+                            }
+                            if let Some(end) = end {
+                                session.extend_selection(end, true);
+                            }
                         }
-                        if let Some(end) = end {
-                            session.extend_selection(end, true);
+                        TerminalRequest::Select(range) => session.select(range),
+                        TerminalRequest::Extend(end) => session.extend_selection(end, false),
+                        TerminalRequest::Output(line, next, copied) => {
+                            let _ = copied.try_send(session.command_result(line, next));
+                        }
+                        TerminalRequest::Copy(clear, copied) => {
+                            let _ = copied.try_send(session.copy_selection(clear));
                         }
                     }
-                    TerminalRequest::Select(range) => session.select(range),
-                    TerminalRequest::Extend(end) => session.extend_selection(end, false),
-                    TerminalRequest::Output(line, next, copied) => {
-                        let _ = copied.try_send(session.command_result(line, next));
+                    if output.is_closed() {
+                        let _ = completed.try_send(());
                     }
-                    TerminalRequest::Copy(clear, copied) => {
-                        let _ = copied.try_send(session.copy_selection(clear));
-                    }
-                }
-                if output.is_closed() {
-                    let _ = completed.try_send(());
                 }
             }
         });
         (
             Self {
                 requests,
+                wake,
                 _task: task,
             },
             scrolled,
@@ -126,6 +287,9 @@ impl TerminalQueue {
 }
 
 pub struct TerminalView {
+    library_bounds: Option<Bounds<Pixels>>,
+    library_pane_size: Option<Size<Pixels>>,
+    library: Option<Entity<crate::settings::command_library::CommandLibrary>>,
     commands: commands::Commands,
     production: bool,
     profile: Profile,
@@ -135,6 +299,8 @@ pub struct TerminalView {
     snapshot_dirty: bool,
     snapshot_task: Option<Task<()>>,
     spare_cells: Vec<DisplayCell>,
+    spare_revision: Option<u64>,
+    spare_rows: Vec<usize>,
     initial_size: async_channel::Sender<crate::terminal_core::Size>,
     session: Option<Arc<Session>>,
     ssh: Option<SshConnection>,
@@ -154,6 +320,7 @@ pub struct TerminalView {
     status: Option<SharedString>,
     disconnected: bool,
     ssh_prompt: Option<SshPrompt>,
+    ssh_retry: Option<Task<()>>,
     _session_task: Task<()>,
     _prompt_task: Task<()>,
     _search_subscription: Subscription,
@@ -194,6 +361,13 @@ impl TerminalView {
                 view.find(query, cx);
             }
         });
+        cx.observe_global::<SshPreferences>(|view, cx| {
+            if !cx.global::<SshPreferences>().auto_reconnect && view.ssh_retry.take().is_some() {
+                view.status = Some("SSH auto-reconnect disabled".into());
+                cx.notify();
+            }
+        })
+        .detach();
         let (initial_size, geometry) = async_channel::bounded(1);
         let theme_subscription = cx.observe_global::<TerminalTheme>(|view, cx| {
             if view.profile.color_scheme.is_none() {
@@ -210,7 +384,7 @@ impl TerminalView {
             cx.notify();
         });
         let (session_task, prompt_task) =
-            Self::start_session(profile.clone(), smoke, false, geometry, window, cx);
+            Self::start_session(profile.clone(), smoke, false, None, geometry, window, cx);
         let frame = Rc::new(RefCell::new(Frame::new(TerminalTypography::current(cx))));
         let grid = cx.new(|_| TerminalGrid {
             frame: frame.clone(),
@@ -223,6 +397,9 @@ impl TerminalView {
                 _ => false,
             };
         Self {
+            library_bounds: None,
+            library_pane_size: None,
+            library: None,
             commands: commands::Commands::new(&profile, cx),
             production,
             profile,
@@ -232,6 +409,8 @@ impl TerminalView {
             snapshot_dirty: false,
             snapshot_task: None,
             spare_cells: Vec::new(),
+            spare_revision: None,
+            spare_rows: Vec::new(),
             initial_size,
             session: None,
             ssh: None,
@@ -250,6 +429,7 @@ impl TerminalView {
             readout: None,
             status: None,
             disconnected: false,
+            ssh_retry: None,
             _session_task: session_task,
             _prompt_task: prompt_task,
             ssh_prompt: None,
@@ -271,6 +451,7 @@ impl TerminalView {
         profile: Profile,
         smoke: bool,
         reconnecting: bool,
+        attempt: Option<usize>,
         geometry: async_channel::Receiver<crate::terminal_core::Size>,
         window: &Window,
         cx: &mut Context<Self>,
@@ -313,6 +494,7 @@ impl TerminalView {
             TerminalTypography::current(cx),
         );
         let sizing = executor.clone();
+        let keepalive = SshPreferences::current(cx).keepalive;
         let launch = executor.spawn(async move {
             let palette = profile.palette()?;
             let recorded = || -> gpui_kit::Result<Option<std::fs::File>> {
@@ -334,9 +516,10 @@ impl TerminalView {
             };
             let size = crate::terminal_core::Size::checked(100, 32)?;
             if let Transport::Ssh(ssh) = &profile.transport {
-                let connection = SshConnection::connect_with_prompts(
+                let connection = SshConnection::connect_with_keepalive(
                     ssh.connection_options(&profile.id)?,
                     Some(send_prompt),
+                    keepalive,
                 )
                 .await?;
                 let size = if let Ok(size) = geometry.try_recv() {
@@ -345,12 +528,17 @@ impl TerminalView {
                     sizing.timer(Duration::from_millis(150)).await;
                     geometry.try_recv().unwrap_or(initial_fallback)
                 };
-                let session =
-                    connection.terminal_with_transcript(size, profile.scrollback, transcript)?;
+                let (session, shell_ended) = connection.open_shell(
+                    size,
+                    profile.scrollback,
+                    transcript,
+                    attempt.is_some(),
+                )?;
                 session.set_palette(palette);
                 return gpui_kit::Result::<_>::Ok((
                     Arc::new(session),
                     Some(connection),
+                    Some(shell_ended),
                     log_notice,
                 ));
             }
@@ -363,7 +551,7 @@ impl TerminalView {
                     transcript,
                 )?;
                 session.set_palette(palette);
-                return gpui_kit::Result::<_>::Ok((Arc::new(session), None, log_notice));
+                return gpui_kit::Result::<_>::Ok((Arc::new(session), None, None, log_notice));
             }
             if let Transport::Telnet { host, port } = &profile.transport {
                 let session = Session::open_telnet_with_transcript(
@@ -374,7 +562,7 @@ impl TerminalView {
                     transcript,
                 )?;
                 session.set_palette(palette);
-                return gpui_kit::Result::<_>::Ok((Arc::new(session), None, log_notice));
+                return gpui_kit::Result::<_>::Ok((Arc::new(session), None, None, log_notice));
             }
             let (shell, args) = profile.command()?;
             let cwd = match profile.cwd {
@@ -410,12 +598,13 @@ impl TerminalView {
             if smoke {
                 session.input(format!("echo {}\r", crate::terminal_element::SMOKE_MARKER))?;
             }
-            gpui_kit::Result::<_>::Ok((Arc::new(session), None, log_notice))
+            gpui_kit::Result::<_>::Ok((Arc::new(session), None, None, log_notice))
         });
         let window_handle = window.window_handle();
         let session_task = cx.spawn(async move |view, cx| {
             match launch.await {
-                Ok((session, ssh, log_notice)) => {
+                Ok((session, ssh, shell_ended, log_notice)) => {
+                    let connected_at = Instant::now();
                     let reconnected = reconnecting && ssh.is_some();
                     let updates = session.notifications();
                     let Ok(scrolled) = view.update(cx, |view, cx| {
@@ -446,18 +635,22 @@ impl TerminalView {
                         if view
                             .update(cx, |view, cx| {
                                 if let Some(browser) = &view.sftp
-                                    && let Some(path) = view
-                                        .session
-                                        .as_ref()
-                                        .and_then(|session| session.try_shell_directory())
+                                    && let Some(path) = view.session.as_ref().and_then(|session| {
+                                        session
+                                            .try_shell_directory(browser.read(cx).shell_directory())
+                                    })
                                 {
                                     browser.update(cx, |browser, cx| {
                                         browser.shell_directory_changed(path, cx)
                                     });
                                 }
-                                view.snapshot_dirty = true;
-                                if view.snapshot_task.is_none() {
-                                    cx.notify();
+                                // A pending dirty frame already covers this output burst.
+                                // Hidden panes do not render, so avoid repeatedly waking them.
+                                if !view.snapshot_dirty {
+                                    view.snapshot_dirty = true;
+                                    if view.snapshot_task.is_none() {
+                                        cx.notify();
+                                    }
                                 }
                             })
                             .is_err()
@@ -472,6 +665,18 @@ impl TerminalView {
                         view.health_task = None;
                         view.health = None;
                         view.status = Some("Session ended".into());
+                        if shell_ended
+                            .is_some_and(|ended| !ended.load(std::sync::atomic::Ordering::Acquire))
+                            && view.ssh.as_ref().is_some_and(SshConnection::transport_lost)
+                        {
+                            // Bound rapid connect/drop cycles as well as failed dials.
+                            let next = if connected_at.elapsed() >= Duration::from_secs(60) {
+                                0
+                            } else {
+                                attempt.map_or(0, |index| index + 1)
+                            };
+                            view.schedule_ssh_retry(next, window_handle, cx);
+                        }
                         view.snapshot_dirty = true;
                         cx.notify();
                     });
@@ -479,9 +684,13 @@ impl TerminalView {
                     while scrolled.recv().await.is_ok() {
                         if view
                             .update(cx, |view, cx| {
-                                view.snapshot_dirty = true;
-                                if view.snapshot_task.is_none() {
-                                    cx.notify();
+                                // A pending dirty frame already covers this output burst.
+                                // Hidden panes do not render, so avoid repeatedly waking them.
+                                if !view.snapshot_dirty {
+                                    view.snapshot_dirty = true;
+                                    if view.snapshot_task.is_none() {
+                                        cx.notify();
+                                    }
                                 }
                             })
                             .is_err()
@@ -495,6 +704,11 @@ impl TerminalView {
                         view.disconnected = true;
                         view.ssh_prompt = None;
                         view.status = Some(format!("Could not open terminal: {error:#}").into());
+                        if let Some(index) = attempt
+                            && retryable_ssh_error(&error)
+                        {
+                            view.schedule_ssh_retry(index + 1, window_handle, cx);
+                        }
                         cx.notify();
                     });
                     let _ = window_handle.update(cx, |_, window, _| window.refresh());
@@ -529,10 +743,66 @@ impl TerminalView {
         self.ssh_reconnected_at
     }
 
+    fn schedule_ssh_retry(
+        &mut self,
+        index: usize,
+        window_handle: AnyWindowHandle,
+        cx: &mut Context<Self>,
+    ) {
+        let prefs = SshPreferences::current(cx);
+        if !prefs.auto_reconnect {
+            self.status = Some("SSH connection lost. Auto-reconnect is off.".into());
+            return;
+        }
+        let Some(seconds) = prefs.retry_seconds(index) else {
+            self.status = Some("SSH reconnect attempts exhausted. Reconnect manually.".into());
+            return;
+        };
+        self.status = Some(
+            format!(
+                "SSH connection lost. Reconnecting in {seconds}s (attempt {}/{})",
+                index + 1,
+                prefs.attempts
+            )
+            .into(),
+        );
+        let delay = cx.background_executor().timer(Duration::from_secs(seconds));
+        self.ssh_retry = Some(cx.spawn(async move |view, cx| {
+            delay.await;
+            let _ = window_handle.update(cx, |_, window, cx| {
+                let _ = view.update(cx, |view, cx| {
+                    if SshPreferences::current(cx).retry_seconds(index).is_none() {
+                        view.ssh_retry = None;
+                        view.status = Some("SSH automatic retry stopped by settings".into());
+                        cx.notify();
+                        return;
+                    }
+                    if view.disconnected
+                        && view.ssh_retry.is_some()
+                        && view.ssh.as_ref().is_none_or(SshConnection::transport_lost)
+                    {
+                        view.reopen_session(Some(index), window, cx);
+                    }
+                });
+            });
+        }));
+    }
+
     fn reconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reopen_session(None, window, cx);
+    }
+
+    fn reopen_session(
+        &mut self,
+        attempt: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ssh_retry = None;
         self.stop_remote();
         self.health_task = None;
         self.health = None;
+        self.library = None;
         self.commands = commands::Commands::new(&self.profile, cx);
         self.sftp = None;
         self.sftp_visible = false;
@@ -544,6 +814,8 @@ impl TerminalView {
         self.snapshot_task = None;
         self.applied_theme = TerminalTheme::default();
         self.spare_cells = Vec::new();
+        self.spare_revision = None;
+        self.spare_rows.clear();
         self.grid.update(cx, |grid, cx| {
             grid.frame = self.frame.clone();
             cx.notify();
@@ -558,9 +830,18 @@ impl TerminalView {
         self.ssh_prompt = None;
         let (initial_size, geometry) = async_channel::bounded(1);
         self.initial_size = initial_size;
-        (self._session_task, self._prompt_task) =
-            Self::start_session(self.profile.clone(), false, true, geometry, window, cx);
-        self.focus.focus(window, cx);
+        (self._session_task, self._prompt_task) = Self::start_session(
+            self.profile.clone(),
+            false,
+            true,
+            attempt,
+            geometry,
+            window,
+            cx,
+        );
+        if attempt.is_none() {
+            self.focus.focus(window, cx);
+        }
         window.refresh();
         cx.notify();
     }
@@ -598,6 +879,70 @@ impl TerminalView {
             self.reset_cursor_blink();
             cx.notify();
         }
+    }
+
+    pub(crate) fn show_command_library(
+        &mut self,
+        workspace: WeakEntity<crate::Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pane = cx.entity().downgrade();
+        self.library_bounds = crate::preference_path(LIBRARY_LAYOUT)
+            .ok()
+            .and_then(|path| crate::read_json::<Option<[f32; 4]>>(&path).ok().flatten())
+            .map(|[x, y, w, h]| Bounds::new(point(px(x), px(y)), size(px(w), px(h))));
+        self.library = Some(cx.new(|cx| {
+            crate::settings::command_library::CommandLibrary::floating(workspace, pane, window, cx)
+        }));
+        cx.notify();
+    }
+
+    pub(crate) fn dismiss_command_library(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.library = None;
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn apply_library_command(
+        &mut self,
+        command: &str,
+        run: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if run {
+            self.run_saved_command(command, window, cx);
+        } else {
+            self.insert_library_command(command, window, cx);
+        }
+    }
+
+    fn run_saved_command(&mut self, command: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.accepts_library_command() || !commands::valid_snippet(command) {
+            return;
+        }
+        let text = format!("{command}\r");
+        if self.production && commands::risky(command) {
+            self.confirm_input(text, window, cx);
+        } else {
+            self.send(text, cx);
+            if self.status.is_none() {
+                self.commands.history.remember(command.to_owned(), false);
+            }
+        }
+    }
+
+    pub(crate) fn recent_timestamp(&self, command: &str) -> Option<String> {
+        self.commands.history.read().timestamp(command).cloned()
+    }
+
+    pub(crate) fn recent_commands(&self) -> Vec<String> {
+        self.commands.history.read().entries.clone()
+    }
+
+    pub(crate) fn clear_recent_commands(&self) {
+        self.commands.history.clear();
     }
 
     pub(crate) fn accepts_library_command(&self) -> bool {
@@ -651,34 +996,38 @@ impl TerminalView {
         let revision = self.frame.borrow().viewport.map(|view| view.revision);
         // Preserve the displayed cells for paint and selection while the worker fills the spare.
         let mut cells = std::mem::take(&mut self.spare_cells);
+        let buffer_revision = self.spare_revision.take();
+        let mut rows = std::mem::take(&mut self.spare_rows);
         let highlight = self.profile.color_scheme.is_none();
         let snapshot = cx.background_executor().spawn(async move {
             let session = session.upgrade()?;
             if let Some(palette) = palette {
                 session.set_palette(palette);
             }
-            let result = session.snapshot(revision, &mut cells);
+            let result = session.snapshot_cached(revision, buffer_revision, &mut cells, &mut rows);
             if highlight
                 && let Ok(view) = &result
                 && Some(view.revision) != revision
                 && !view.mode.contains(TermMode::ALT_SCREEN)
             {
                 let colors = theme.palette();
-                for (index, row) in cells.chunks_exact_mut(view.columns).enumerate() {
+                for &index in &rows {
                     if view.cursor.is_none_or(|cursor| cursor.0 != index) {
-                        commands::highlight(row, &colors);
+                        let start = index * view.columns;
+                        commands::highlight(&mut cells[start..start + view.columns], &colors);
                     }
                 }
             }
-            Some((result, cells))
+            Some((result, cells, rows))
         });
         self.snapshot_task = Some(cx.spawn(async move |view, cx| {
-            let Some((result, mut cells)) = snapshot.await else {
+            let Some((result, mut cells, rows)) = snapshot.await else {
                 return;
             };
             let _ = view.update(cx, |view, cx| {
                 view.snapshot_task = None;
                 let mut changed = false;
+                let mut spare_revision = buffer_revision;
                 match result {
                     Ok(viewport) if Some(viewport.revision) != revision => {
                         let mut frame = view.frame.borrow_mut();
@@ -686,6 +1035,7 @@ impl TerminalView {
                             .reanchor_inline_on_resize(&frame, viewport, &cells);
                         frame.viewport = Some(viewport);
                         std::mem::swap(&mut frame.cells, &mut cells);
+                        spare_revision = revision;
                         view.commands.refresh_inline(&mut frame, cx);
                         frame.resolve_command_time();
                         if let Some(url) =
@@ -702,7 +1052,9 @@ impl TerminalView {
                 let visible_cells = view.frame.borrow().cells.len();
                 if cells.capacity() <= visible_cells.saturating_mul(4) {
                     view.spare_cells = cells;
+                    view.spare_revision = spare_revision;
                 }
+                view.spare_rows = rows;
                 if changed || view.snapshot_dirty {
                     cx.notify();
                 }
@@ -812,7 +1164,7 @@ impl TerminalView {
 
     fn terminal_request(&self, request: TerminalRequest) {
         if let Some(queue) = &self.terminal_queue {
-            let _ = queue.requests.try_send(request);
+            queue.submit(request);
         }
     }
 
@@ -1064,7 +1416,7 @@ impl TerminalView {
             let directory = self
                 .session
                 .as_ref()
-                .and_then(|session| session.try_shell_directory());
+                .and_then(|session| session.try_shell_directory(None));
             self.sftp = Some(cx.new(|cx| SftpBrowser::new(connection, directory, window, cx)));
         }
         if self.sftp_visible {
@@ -1373,8 +1725,8 @@ impl TerminalView {
                     .ghost()
                     .xsmall()
                     .icon(Icon::default().path("icons/terminal.svg"))
-                    .tooltip("Snippets and recent commands (Ctrl+Shift+Space)")
-                    .accessibility_label("Command snippets")
+                    .tooltip("Command library (Ctrl+Shift+Space)")
+                    .accessibility_label("Command library")
                     .on_click(cx.listener(|view, _, window, cx| view.toggle_commands(window, cx))),
             )
             .when(self.ssh.is_some() && !self.disconnected, |bar| {
@@ -1787,6 +2139,179 @@ impl Render for TerminalView {
                     .child(status),
             );
         }
+        if let Some(library) = &self.library {
+            let terminal = cx.entity_id();
+            let entity = cx.entity().downgrade();
+            let previous_size = self.library_pane_size;
+            let available = previous_size.unwrap_or(window.viewport_size());
+            let margin = ui::space::SM;
+            let max_width = (available.width - margin * 2.).max(px(0.));
+            let max_height = (available.height - margin * 2.).max(px(0.));
+            let desired = self.library_bounds.unwrap_or_else(|| {
+                let width = (available.width * 0.82).max(px(680.)).min(max_width);
+                let height = available.height * 0.78;
+                Bounds::new(
+                    point(
+                        (available.width - width) * 0.5,
+                        (available.height - height) * 0.5,
+                    ),
+                    size(width, height),
+                )
+            });
+            let width = desired.size.width.max(px(420.)).min(max_width);
+            let height = desired.size.height.max(px(280.)).min(max_height);
+            let position = point(
+                desired
+                    .origin
+                    .x
+                    .clamp(margin, (available.width - width - margin).max(margin)),
+                desired
+                    .origin
+                    .y
+                    .clamp(margin, (available.height - height - margin).max(margin)),
+            );
+            let bounds = Bounds::new(position, size(width, height));
+            let handles = [
+                LibraryHandle::Left,
+                LibraryHandle::Right,
+                LibraryHandle::Top,
+                LibraryHandle::Bottom,
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(index, handle)| {
+                let grip = div()
+                    .id(("library-edge", index))
+                    .absolute()
+                    .occlude()
+                    .on_drag(
+                        LibraryDrag::new(terminal, handle, bounds),
+                        LibraryDrag::begin,
+                    );
+                let thickness = px(7.);
+                match handle {
+                    LibraryHandle::Left => grip
+                        .left_0()
+                        .top_0()
+                        .h_full()
+                        .w(thickness)
+                        .cursor_col_resize(),
+                    LibraryHandle::Right => grip
+                        .right_0()
+                        .top_0()
+                        .h_full()
+                        .w(thickness)
+                        .cursor_col_resize(),
+                    LibraryHandle::Top => grip
+                        .top_0()
+                        .left_0()
+                        .w_full()
+                        .h(thickness)
+                        .cursor_row_resize(),
+                    LibraryHandle::Bottom => grip
+                        .bottom_0()
+                        .left_0()
+                        .w_full()
+                        .h(thickness)
+                        .cursor_row_resize(),
+                    LibraryHandle::Move => unreachable!(),
+                }
+            });
+            pane = pane
+                .on_children_prepainted(move |children, window, cx| {
+                    // The first child is the full terminal canvas, including in split panes.
+                    if let Some(canvas) = children.first()
+                        && Some(canvas.size) != previous_size
+                    {
+                        let size = canvas.size;
+                        let entity = entity.clone();
+                        window.defer(cx, move |_, cx| {
+                            let _ = entity.update(cx, |view, cx| {
+                                view.library_pane_size = Some(size);
+                                cx.notify();
+                            });
+                        });
+                    }
+                })
+                .on_drag_move(cx.listener(
+                    move |view, event: &DragMoveEvent<LibraryDrag>, _, cx| {
+                        let drag = event.drag(cx);
+                        if drag.terminal == terminal && view.library.is_some() {
+                            let next = drag.adjusted(event.event.position, available);
+                            drag.pending.set(Some(next));
+                            ui::update_if_changed(&mut view.library_bounds, Some(next), || {
+                                cx.notify()
+                            });
+                        }
+                    },
+                ))
+                .child(
+                    div()
+                        .id("floating-command-library")
+                        .absolute()
+                        .top(position.y)
+                        .left(position.x)
+                        .w(width)
+                        .h(height)
+                        .occlude()
+                        .flex()
+                        .flex_col()
+                        .p(ui::space::SM)
+                        .rounded(ui::tokens::PANEL_RADIUS)
+                        .shadow_lg()
+                        .bg(cx.theme().popover)
+                        .text_color(cx.theme().popover_foreground)
+                        .body_text(cx)
+                        .capture_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+                            let key = &event.keystroke;
+                            if key.key == "escape"
+                                || (key.key == "space"
+                                    && key.modifiers.control
+                                    && key.modifiers.shift)
+                            {
+                                cx.stop_propagation();
+                                window.prevent_default();
+                                view.dismiss_command_library(window, cx);
+                            }
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .id("library-drag-handle")
+                                        .flex_1()
+                                        .cursor_grab()
+                                        .child("Command library")
+                                        .on_drag(
+                                            LibraryDrag::new(terminal, LibraryHandle::Move, bounds),
+                                            LibraryDrag::begin,
+                                        ),
+                                )
+                                .child(
+                                    ui::button("close-library")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Close")
+                                        .tooltip("Close (Esc)")
+                                        .on_click(cx.listener(|view, _, window, cx| {
+                                            view.dismiss_command_library(window, cx)
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("floating-library-content")
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .child(div().h_full().min_h(px(320.)).child(library.clone())),
+                        )
+                        .children(handles),
+                );
+        }
         if let Some(panel) = self.command_panel(cx) {
             pane = pane.child(panel);
         }
@@ -1804,12 +2329,18 @@ impl Render for TerminalView {
                 .w_full()
                 .bg(cx.theme().popover)
                 .text_color(cx.theme().popover_foreground)
-                .child("SSH authentication");
+                .child(if prompt.challenge.host_verification {
+                    "SSH host verification"
+                } else {
+                    "SSH authentication"
+                });
             if !prompt.challenge.title.is_empty() {
                 form = form.child(prompt.challenge.title.clone());
             }
             if !prompt.challenge.instructions.is_empty() {
-                form = form.child(prompt.challenge.instructions.clone());
+                for line in prompt.challenge.instructions.lines() {
+                    form = form.child(line.to_owned());
+                }
             }
             for (label, field) in prompt.challenge.prompts.iter().zip(&prompt.fields) {
                 form = form.child(label.prompt.clone()).child(ui::input(field));
@@ -1828,45 +2359,76 @@ impl Render for TerminalView {
                         })),
                 );
             }
+            let mut actions = div().flex().gap(ui::space::SM);
+            if prompt.challenge.host_verification {
+                for (id, label, decision) in [
+                    ("ssh-trust-once", "Trust once", HostKeyDecision::TrustOnce),
+                    (
+                        "ssh-trust-save",
+                        "Trust & Save",
+                        HostKeyDecision::TrustAndSave,
+                    ),
+                ] {
+                    actions = actions.child(ui::button(id).label(label).on_click(cx.listener(
+                        move |view, _, window, cx| {
+                            if let Some(prompt) = view.ssh_prompt.take() {
+                                prompt.challenge.respond_host_key(decision);
+                            }
+                            view.focus.focus(window, cx);
+                            cx.notify();
+                        },
+                    )));
+                }
+            } else {
+                actions = actions.child(ui::button("submit-ssh-auth").label("Continue").on_click(
+                    cx.listener(|view, _, window, cx| {
+                        if let Some(prompt) = view.ssh_prompt.take() {
+                            let answers = prompt
+                                .fields
+                                .iter()
+                                .map(|field| field.read(cx).value().to_string())
+                                .collect();
+                            prompt
+                                .challenge
+                                .respond_with_remember(answers, prompt.remember);
+                        }
+                        view.focus.focus(window, cx);
+                        cx.notify();
+                    }),
+                ));
+            }
             root = root.child(
                 form.child(
-                    div()
-                        .flex()
-                        .gap(ui::space::SM)
-                        .child(ui::button("submit-ssh-auth").label("Continue").on_click(
-                            cx.listener(|view, _, window, cx| {
-                                if let Some(prompt) = view.ssh_prompt.take() {
-                                    let answers = prompt
-                                        .fields
-                                        .iter()
-                                        .map(|field| field.read(cx).value().to_string())
-                                        .collect();
-                                    prompt
-                                        .challenge
-                                        .respond_with_remember(answers, prompt.remember);
-                                }
-                                view.focus.focus(window, cx);
-                                cx.notify();
-                            }),
-                        ))
-                        .child(ui::button("cancel-ssh-auth").label("Cancel").on_click(
-                            cx.listener(|view, _, window, cx| {
-                                view.ssh_prompt = None;
-                                view.focus.focus(window, cx);
-                                cx.notify();
-                            }),
-                        )),
+                    actions.child(ui::button("cancel-ssh-auth").label("Cancel").on_click(
+                        cx.listener(|view, _, window, cx| {
+                            view.ssh_prompt = None;
+                            view.focus.focus(window, cx);
+                            cx.notify();
+                        }),
+                    )),
                 ),
             );
         }
         if self.disconnected {
-            root = root.child(
-                div().p(ui::space::XS).child(
-                    ui::button("reconnect-session")
-                        .label("Reconnect")
-                        .on_click(cx.listener(|view, _, window, cx| view.reconnect(window, cx))),
-                ),
-            );
+            root =
+                root.child(
+                    ui::toolbar(cx)
+                        .p(ui::space::XS)
+                        .when(self.ssh_retry.is_some(), |row| {
+                            row.child(
+                                ui::button("cancel-ssh-retry")
+                                    .label("Cancel retry")
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.ssh_retry = None;
+                                        view.status = Some("Automatic reconnect cancelled".into());
+                                        cx.notify();
+                                    })),
+                            )
+                        })
+                        .child(ui::button("reconnect-session").label("Reconnect").on_click(
+                            cx.listener(|view, _, window, cx| view.reconnect(window, cx)),
+                        )),
+                );
         }
         let row = div();
         #[cfg(all(test, windows))]
