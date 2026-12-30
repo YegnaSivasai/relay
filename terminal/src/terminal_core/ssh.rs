@@ -1,4 +1,4 @@
-use crate::terminal_core::{RemoteResize, Session, Size, TransportIo};
+use crate::terminal_core::{RemoteResize, Session, Size};
 use anyhow::{Context, Result, bail, ensure};
 use russh::{
     Channel, ChannelMsg, ChannelOpenFailure, Disconnect, client, keys::PublicKeyOrCertificate,
@@ -8,7 +8,7 @@ use russh_sftp::client::SftpSession;
 use std::net::Ipv4Addr;
 use std::{
     collections::HashMap,
-    io::{self, Cursor, Read, Write},
+    io,
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
     time::Duration,
@@ -707,7 +707,8 @@ impl SshConnection {
     ) -> Result<(Session, Arc<std::sync::atomic::AtomicBool>)> {
         // A login script can have side effects. Only run it on explicit opens.
         let mut script = login_script::compile(if automatic { &[] } else { &self.0.login_script })?;
-        let channel = runtime()?.block_on(async {
+        let runtime = runtime()?;
+        let channel = runtime.block_on(async {
             timeout(DEADLINE, async {
                 let mut channel = self.0.peer.channel_open_session().await?;
                 channel
@@ -761,11 +762,26 @@ impl SshConnection {
         let (mut read, write) = channel.split();
         let shell_ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let ended = shell_ended.clone();
-        let (outbound, input) = async_channel::bounded::<Vec<u8>>(32);
-        let (output, inbound) = async_channel::bounded::<bytes::Bytes>(32);
         let (geometry, mut sizes) = watch::channel(size);
         let (stop, mut stopped) = watch::channel(false);
-        runtime()?.spawn(async move {
+        let remote_resize: RemoteResize = Box::new(move |size| {
+            geometry
+                .send(size)
+                .map_err(|_| io::ErrorKind::BrokenPipe.into())
+        });
+        let keep_alive = self.clone();
+        let (session, input, output) = Session::start_async(
+            runtime,
+            size,
+            history,
+            transcript,
+            remote_resize,
+            Box::new(move || {
+                stop.send_replace(true);
+                drop(keep_alive);
+            }),
+        );
+        runtime.spawn(async move {
             tokio::select! {
                 _ = stopped.changed() => {}
                 _ = async {
@@ -799,9 +815,9 @@ impl SshConnection {
                                 let size = *sizes.borrow_and_update();
                                 if write.window_change(u32::from(size.columns), u32::from(size.rows), 0, 0).await.is_err() { break }
                             }
-                            bytes = input.recv() => {
-                                let Ok(bytes) = bytes else { break };
-                                if write.data_bytes(bytes).await.is_err() { break }
+                            text = input.recv() => {
+                                let Ok(text) = text else { break };
+                                if write.data_bytes(text.into_bytes()).await.is_err() { break }
                             }
                         }
                     }
@@ -811,32 +827,6 @@ impl SshConnection {
             output.close();
             let _ = timeout(Duration::from_secs(2), write.close()).await;
         });
-        let remote_resize: RemoteResize = Box::new(move |size| {
-            geometry
-                .send(size)
-                .map_err(|_| io::ErrorKind::BrokenPipe.into())
-        });
-        let keep_alive = self.clone();
-        let session = Session::start(
-            size,
-            history,
-            TransportIo {
-                reader: Box::new(Reader {
-                    inbound,
-                    buffer: Cursor::new(bytes::Bytes::new()),
-                }),
-                writer: Box::new(Writer(outbound)),
-                master: None,
-                killer: None,
-                remote_resize: Some(remote_resize),
-                track_shell_directory: true,
-                shutdown: Some(Box::new(move || {
-                    stop.send_replace(true);
-                    drop(keep_alive);
-                })),
-            },
-            transcript,
-        )?;
         Ok((session, shell_ended))
     }
 
@@ -1072,47 +1062,5 @@ async fn confirmed(channel: &mut Channel<client::Msg>, request: &str) -> Result<
             }
             Some(_) => continue,
         }
-    }
-}
-
-struct Reader {
-    inbound: async_channel::Receiver<bytes::Bytes>,
-    buffer: Cursor<bytes::Bytes>,
-}
-
-impl Read for Reader {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        let mut filled = 0;
-        while filled < buffer.len() {
-            filled += self.buffer.read(&mut buffer[filled..])?;
-            if filled == buffer.len() {
-                break;
-            }
-            let bytes = if filled == 0 {
-                self.inbound.recv_blocking().ok()
-            } else {
-                self.inbound.try_recv().ok()
-            };
-            let Some(bytes) = bytes else {
-                break;
-            };
-            self.buffer = Cursor::new(bytes);
-        }
-        Ok(filled)
-    }
-}
-
-struct Writer(async_channel::Sender<Vec<u8>>);
-
-impl Write for Writer {
-    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        self.0
-            .send_blocking(buffer.to_vec())
-            .map_err(|_| io::ErrorKind::BrokenPipe)?;
-        Ok(buffer.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
     }
 }

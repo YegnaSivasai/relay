@@ -121,32 +121,19 @@ use russh_sftp::{
     },
     server::Handler as SftpHandler,
 };
-use std::{net::TcpListener as BlockingListener, sync::Mutex, thread, time::Instant};
+use std::{
+    io::{Read, Write},
+    net::TcpListener as BlockingListener,
+    sync::Mutex,
+    thread,
+    time::Instant,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
 };
 
 type Files = Arc<Mutex<HashMap<String, Vec<u8>>>>;
-
-#[test]
-fn ssh_reader_drains_available_packets_without_waiting_for_more() {
-    let (output, inbound) = async_channel::bounded(4);
-    for packet in [b"ab".as_slice(), b"cdef", b"gh"] {
-        output.try_send(bytes::Bytes::from_static(packet)).unwrap();
-    }
-    let mut reader = Reader {
-        inbound,
-        buffer: Cursor::new(bytes::Bytes::new()),
-    };
-    let mut buffer = [0; 5];
-    assert_eq!(reader.read(&mut buffer).unwrap(), 5);
-    assert_eq!(&buffer, b"abcde");
-    assert_eq!(reader.read(&mut buffer).unwrap(), 3);
-    assert_eq!(&buffer[..3], b"fgh");
-    drop(output);
-    assert_eq!(reader.read(&mut buffer).unwrap(), 0);
-}
 
 #[derive(Default)]
 struct TestPasswords {

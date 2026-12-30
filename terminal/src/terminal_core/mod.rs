@@ -2,7 +2,6 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex, TryLockError, Weak};
 use std::thread;
 use std::time::Duration;
@@ -16,10 +15,11 @@ pub use alacritty_terminal::index::Point as GridPoint;
 use alacritty_terminal::index::{Column, Line, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::{Config, cell::LineLength, color::Colors};
-use alacritty_terminal::vte::ansi::{Color, CursorStyle, NamedColor, Processor, StdSyncHandler};
+use alacritty_terminal::vte::ansi::{Color, CursorStyle, NamedColor};
 use anyhow::{Result, anyhow};
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
+mod output;
 mod shell_directory;
 pub mod ssh;
 mod telnet;
@@ -31,7 +31,7 @@ pub use alacritty_terminal::vte::ansi::CursorShape;
 
 pub const MAX_INPUT_BYTES: usize = 64 * 1024;
 #[derive(Clone)]
-struct Events(Weak<SyncSender<String>>);
+struct Events(Weak<async_channel::Sender<String>>);
 
 impl EventListener for Events {
     fn send_event(&self, event: Event) {
@@ -188,12 +188,11 @@ struct TransportIo {
     killer: Option<Box<dyn ChildKiller + Send + Sync>>,
     remote_resize: Option<RemoteResize>,
     shutdown: Option<Box<dyn FnOnce() + Send + Sync>>,
-    track_shell_directory: bool,
 }
 
 pub struct Session {
     state: Arc<Mutex<State>>,
-    input: Option<Arc<SyncSender<String>>>,
+    input: Option<Arc<async_channel::Sender<String>>>,
     master: Master,
     killer: Option<Box<dyn ChildKiller + Send + Sync>>,
     closing: Arc<AtomicBool>,
@@ -256,7 +255,6 @@ impl Session {
                 killer: Some(killer),
                 remote_resize: None,
                 shutdown: None,
-                track_shell_directory: false,
             },
             transcript,
         )?;
@@ -293,7 +291,6 @@ impl Session {
                 killer: None,
                 remote_resize: None,
                 shutdown: None,
-                track_shell_directory: false,
             },
             transcript,
         )
@@ -319,24 +316,13 @@ impl Session {
                 killer: None,
                 remote_resize,
                 shutdown: Some(shutdown),
-                track_shell_directory: false,
             },
             transcript,
         )
     }
 
-    fn start(size: Size, history: u32, io: TransportIo, transcript: Option<File>) -> Result<Self> {
-        let TransportIo {
-            mut reader,
-            mut writer,
-            master,
-            killer,
-            remote_resize,
-            shutdown,
-            track_shell_directory,
-        } = io;
-        let interrupted_by_timeout = master.is_none();
-        let (input, receiver) = sync_channel::<String>(64);
+    fn new(size: Size, history: u32) -> (Self, async_channel::Receiver<String>) {
+        let (input, receiver) = async_channel::bounded(64);
         let input = Arc::new(input);
         let config = Config {
             scrolling_history: history.min(25_000) as usize,
@@ -358,22 +344,42 @@ impl Session {
             #[cfg(feature = "terminal-diagnostics")]
             diagnostics: TerminalDiagnostics::default(),
         }));
-        let terminal = Self {
-            state,
-            updates: updates.clone(),
-            notifications,
-            input: Some(input),
-            master: Arc::new(Mutex::new(master)),
+        (
+            Self {
+                state,
+                updates,
+                notifications,
+                input: Some(input),
+                master: Arc::new(Mutex::new(None)),
+                killer: None,
+                closing: Arc::new(AtomicBool::new(false)),
+                remote_resize: None,
+                shutdown: None,
+            },
+            receiver,
+        )
+    }
+
+    fn start(size: Size, history: u32, io: TransportIo, transcript: Option<File>) -> Result<Self> {
+        let TransportIo {
+            mut reader,
+            mut writer,
+            master,
             killer,
-            closing: Arc::new(AtomicBool::new(false)),
             remote_resize,
             shutdown,
-        };
+        } = io;
+        let interrupted_by_timeout = master.is_none();
+        let (mut terminal, receiver) = Self::new(size, history);
+        *terminal.master.lock().unwrap() = master;
+        terminal.killer = killer;
+        terminal.remote_resize = remote_resize;
+        terminal.shutdown = shutdown;
         let writer_closing = Arc::clone(&terminal.closing);
         thread::Builder::new()
             .name("relay-pty-write".into())
             .spawn(move || {
-                while let Ok(text) = receiver.recv() {
+                while let Ok(text) = receiver.recv_blocking() {
                     if writer_closing.load(Ordering::Relaxed)
                         || writer.write_all(text.as_bytes()).is_err()
                     {
@@ -382,17 +388,12 @@ impl Session {
                 }
             })
             .map_err(native_error)?;
-        let reader_state = Arc::clone(&terminal.state);
+        let mut output = output::Output::new(&terminal, transcript, false);
         let closing = Arc::clone(&terminal.closing);
         thread::Builder::new()
             .name("relay-pty-read".into())
             .spawn(move || {
-                let mut parser = Processor::<StdSyncHandler>::new();
-                let mut directory_parser =
-                    track_shell_directory.then(alacritty_terminal::vte::Parser::new);
-                let mut directory = shell_directory::DirectoryReport::default();
                 let mut buffer = [0; 8192];
-                let mut transcript = transcript.map(transcript::Transcript::new);
                 while !interrupted_by_timeout || !closing.load(Ordering::Relaxed) {
                     #[cfg(feature = "terminal-diagnostics")]
                     let read_started = Instant::now();
@@ -411,51 +412,38 @@ impl Session {
                         }
                         Err(_) => break,
                     };
-                    #[cfg(feature = "terminal-diagnostics")]
-                    let read_elapsed = read_started.elapsed();
-                    if let Some(log) = &mut transcript
-                        && let Err(error) = log.record(&buffer[..count])
-                    {
-                        eprintln!("Could not write session transcript: {error}");
-                        transcript = None;
-                    }
-                    if let Some(parser) = &mut directory_parser {
-                        parser.advance(&mut directory, &buffer[..count]);
-                    }
-                    #[cfg(feature = "terminal-diagnostics")]
-                    let lock_started = Instant::now();
-                    let mut state = reader_state.lock().unwrap();
-                    #[cfg(feature = "terminal-diagnostics")]
-                    {
-                        state.diagnostics.lock_wait += lock_started.elapsed();
-                        state.diagnostics.read_time += read_elapsed;
-                    }
-                    #[cfg(feature = "terminal-diagnostics")]
-                    let start = Instant::now();
-                    parser.advance(&mut state.term, &buffer[..count]);
-                    #[cfg(feature = "terminal-diagnostics")]
-                    {
-                        state.diagnostics.parse_time += start.elapsed();
-                        state.diagnostics.bytes_read += count as u64;
-                        state.diagnostics.reads += 1;
-                    }
-                    if let Some(path) = directory.0.take() {
-                        state.shell_directory = Some(path);
-                    }
-                    state.revision += 1;
-                    drop(state);
-                    let _ = updates.try_send(());
+                    output.advance(
+                        &buffer[..count],
+                        #[cfg(feature = "terminal-diagnostics")]
+                        read_started.elapsed(),
+                    );
                 }
-                let mut state = reader_state.lock().unwrap();
-                parser.stop_sync(&mut state.term);
-                state.ended = true;
-                state.revision += 1;
-                drop(state);
-                let _ = updates.try_send(());
-                updates.close();
             })
             .map_err(native_error)?;
         Ok(terminal)
+    }
+
+    /// Network transports share an asynchronous input queue and a bounded
+    /// parser pool rather than starting blocking reader/writer threads.
+    fn start_async(
+        runtime: &tokio::runtime::Runtime,
+        size: Size,
+        history: u32,
+        transcript: Option<File>,
+        remote_resize: RemoteResize,
+        shutdown: Box<dyn FnOnce() + Send + Sync>,
+    ) -> (
+        Self,
+        async_channel::Receiver<String>,
+        async_channel::Sender<bytes::Bytes>,
+    ) {
+        let (mut terminal, input) = Self::new(size, history);
+        terminal.remote_resize = Some(remote_resize);
+        terminal.shutdown = Some(shutdown);
+        let (outbound, inbound) = async_channel::bounded(32);
+        let output = output::Output::new(&terminal, transcript, true);
+        runtime.spawn(output::run_async(output, inbound));
+        (terminal, input, outbound)
     }
 }
 
@@ -470,8 +458,10 @@ impl Session {
             .ok_or_else(|| native_error("Terminal closed"))?;
         match sender.try_send(text) {
             Ok(()) => Ok(true),
-            Err(TrySendError::Full(_)) => Ok(false),
-            Err(TrySendError::Disconnected(_)) => Err(native_error("Terminal input closed")),
+            Err(async_channel::TrySendError::Full(_)) => Ok(false),
+            Err(async_channel::TrySendError::Closed(_)) => {
+                Err(native_error("Terminal input closed"))
+            }
         }
     }
 

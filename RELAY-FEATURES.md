@@ -180,3 +180,20 @@ Observed on the local Windows debug build (2026-12-30), with a release compilati
 All sessions returned their expected input/output markers and exited. At 50 sessions, the ConPTY test reported a 112.34 MiB private-memory delta and 150 added threads; shared SSH reported a 94.12 MiB delta and 100 added threads. No process CPU time was recorded during the sampled one-second idle windows. This identifies per-session thread and memory overhead as a candidate for future profiling, not a guarantee of idle CPU usage in the desktop application.
 
 Two runs of the 10,000-hit SSH pool benchmark measured 77.90–94.89 ms for the previous path and 35.31–38.31 ms for direct lookup with 50 live entries. At 500 live entries, the respective ranges were 409.11–732.06 ms and 25.06–41.19 ms.
+
+SSH shell input now uses a single bounded, asynchronous 64-entry queue. SSH output is processed in order by up to four shared blocking parser jobs, each coalescing available packets into 8 KiB parse chunks and yielding the worker after a bounded batch. The SSH runtime does not perform the synchronous transcript writes or acquire terminal grid locks during parsing. Idle SSH shells no longer own reader or writer threads. ConPTY, serial and Telnet retain their blocking I/O paths.
+
+The follow-up Windows debug benchmark (2026-12-30), run without a concurrent release compilation, verified all 1, 10 and 50 SSH session batches. For 50 shared SSH shells:
+
+| Metric | Previous run | Shared parser pool |
+| --- | ---: | ---: |
+| Test-process threads, including fixture server | 111 | 17 |
+| Added threads during the 50-session batch | 100 | 0 |
+| Private committed memory | 117.16 MiB | 112.96 MiB |
+| Private committed memory delta | +94.12 MiB | +91.08 MiB |
+| All shells opened | 245.6 ms | 97.7 ms |
+| All echo markers received | 789.0 ms | 16.1 ms |
+
+The earlier timing run competed with release compilation, so the timing figures are observations, not a controlled speedup measurement. The thread count confirms removal of the two dedicated SSH I/O threads per session. Memory remains largely dominated by session state: the pinned `vte 0.15.0` parser eagerly allocates a 2 MiB synchronized-update buffer per processor, a candidate for separate allocation profiling and an upstream fix. No parser dependency was modified.
+
+The follow-up ConPTY benchmark also verified and closed all 1, 10 and 50 shells. Its 50-session batch reported 155 total test-process threads and 117.42 MiB private committed memory; reducing local terminal thread and allocation overhead remains separate work.

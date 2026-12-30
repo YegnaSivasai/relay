@@ -1,5 +1,103 @@
 use super::*;
+use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
 use std::time::Instant;
+
+#[test]
+fn async_output_drains_queued_batches_in_order() -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let (session, _input) = Session::new(Size::checked(80, 24)?, 5000);
+    let transcript = tempfile::NamedTempFile::new()?;
+    let parser = output::Output::new(&session, Some(transcript.reopen()?), true);
+    let (send, inbound) = async_channel::bounded(128);
+    let mut expected = String::new();
+    // Prequeue more than one worker batch, including split VT sequences
+    // and a packet larger than the parser's 8 KiB buffer.
+    for packet in [
+        b"\x1b[3".as_slice(),
+        b"2m",
+        b"\x1b]7;file://fixture/with",
+        b"%20spaces\x07",
+        b"\x1b[?1h",
+    ] {
+        send.try_send(bytes::Bytes::copy_from_slice(packet))?;
+    }
+    for i in 0..96 {
+        let line = format!("row-{i:03}\n");
+        expected.push_str(&line);
+        send.try_send(bytes::Bytes::from(line))?;
+    }
+    let large = "x".repeat(70_000);
+    expected.push_str(&large);
+    send.try_send(bytes::Bytes::from(large))?;
+    expected.push_str("\nready");
+    send.try_send(bytes::Bytes::from_static(b"\nrea"))?;
+    send.try_send(bytes::Bytes::from_static(b"dy\x1b[0m"))?;
+    send.close();
+    runtime.spawn(output::run_async(parser, inbound));
+    runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let updates = session.notifications();
+            while updates.recv().await.is_ok() {}
+        })
+        .await
+    })?;
+    let view = session.snapshot(None, &mut Vec::new())?;
+    assert!(view.ended);
+    assert!(view.mode.contains(TermMode::APP_CURSOR));
+    assert_eq!(
+        session.try_shell_directory(None).as_deref(),
+        Some("/with spaces")
+    );
+    assert!(session.find_latest("ready").is_some());
+    assert_eq!(std::fs::read_to_string(transcript.path())?, expected);
+    Ok(())
+}
+
+#[test]
+fn async_session_input_preserves_backpressure_and_terminal_replies() -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let closed = Arc::new(AtomicBool::new(false));
+    let shutdown = closed.clone();
+    let (mut session, input, output) = Session::start_async(
+        &runtime,
+        Size::checked(80, 24)?,
+        100,
+        None,
+        Box::new(|_| Ok(())),
+        Box::new(move || {
+            shutdown.store(true, Ordering::Relaxed);
+        }),
+    );
+    for i in 0..64 {
+        assert!(session.input(i.to_string())?);
+    }
+    assert!(!session.input("overflow".into())?);
+    assert!(session.input("x".repeat(MAX_INPUT_BYTES + 1)).is_err());
+    for i in 0..64 {
+        assert_eq!(input.try_recv()?, i.to_string());
+    }
+    output.try_send(bytes::Bytes::from_static(b"\x1b[6n"))?;
+    let reply = runtime
+        .block_on(async { tokio::time::timeout(Duration::from_secs(5), input.recv()).await })??;
+    assert_eq!(reply, "\x1b[1;1R");
+    session.close();
+    assert!(closed.load(Ordering::Relaxed));
+    assert!(session.input("closed".into()).is_err());
+    output.close();
+    runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let updates = session.notifications();
+            while updates.recv().await.is_ok() {}
+        })
+        .await
+    })?;
+    assert!(session.snapshot(None, &mut Vec::new())?.ended);
+    Ok(())
+}
 
 #[test]
 fn command_copy_excludes_git_bash_prompt_header() {
@@ -28,7 +126,6 @@ fn session_from_output_sized(output: &str, history: u32, size: Size) -> Session 
             killer: None,
             remote_resize: None,
             shutdown: None,
-            track_shell_directory: false,
         },
         None,
     )
