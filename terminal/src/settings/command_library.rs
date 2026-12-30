@@ -122,6 +122,7 @@ impl CommandTabs {
             !name.is_empty() && name.chars().count() <= 32 && !name.chars().any(char::is_control),
             "Enter a tab name of 1 to 32 characters."
         );
+        let folded = name.to_lowercase();
         let reserved = [MY_COMMANDS, "Recent", "New tab", "New command"]
             .into_iter()
             .chain(GROUPS);
@@ -134,7 +135,7 @@ impl CommandTabs {
                         .filter(|(index, _)| Some(*index) != current)
                         .map(|(_, name)| name.as_str())
                 )
-                .any(|other| other.to_lowercase() == name.to_lowercase()),
+                .any(|other| other.to_lowercase() == folded),
             "That tab name is already in use."
         );
         Ok(())
@@ -752,25 +753,39 @@ impl Render for CommandLibrary {
             "No matching commands"
         };
         let recent = self.section == Section::Recent;
+        let mut search = catalog::Search::new(&query);
         let entries: Vec<_> = match self.section {
             Section::Recent => target
                 .as_ref()
                 .map(|terminal| terminal.read(cx).recent_commands())
                 .unwrap_or_default()
                 .into_iter()
+                .filter(|command| {
+                    search.matches(
+                        catalog::EntryRef {
+                            name: command,
+                            template: command,
+                            group: "Recent",
+                        },
+                        None,
+                    )
+                })
                 .map(|command| Entry {
                     name: command.clone(),
                     template: command,
                     group: "Recent",
                 })
-                .filter(|entry| catalog::matches(entry, &query, None))
                 .collect(),
             Section::Saved | Section::Custom(_) => catalog::entries(saved_snippets(cx))
-                .filter(|entry| tabs.section(&entry.template) == self.section)
-                .filter(|entry| catalog::matches(entry, &query, Some(MY_COMMANDS)))
+                .filter(|entry| {
+                    entry.group == MY_COMMANDS && tabs.section(entry.template) == self.section
+                })
+                .filter(|entry| search.matches(*entry, Some(MY_COMMANDS)))
+                .map(catalog::EntryRef::into_owned)
                 .collect(),
             Section::Group(group) => catalog::entries(&[])
-                .filter(|entry| catalog::matches(entry, &query, Some(group)))
+                .filter(|entry| search.matches(*entry, Some(group)))
+                .map(catalog::EntryRef::into_owned)
                 .collect(),
         };
         let ordered = tabs

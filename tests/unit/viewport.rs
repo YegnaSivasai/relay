@@ -219,3 +219,24 @@ fn serial_session_exchanges_bytes_over_loopback() -> anyhow::Result<()> {
     session.close();
     Ok(())
 }
+
+#[test]
+fn snapshot_color_runs_keep_inversion_and_reset_between_cells() {
+    let session = session_from_output("\x1b[38;5;46;48;5;244mAB\x1b[7mC\x1b[27mD\x1b[0mE", 0);
+    let mut cells = Vec::new();
+    session.snapshot(None, &mut cells).unwrap();
+    let colors: Vec<_> = cells[..5]
+        .iter()
+        .map(|cell| (cell.foreground, cell.background))
+        .collect();
+    assert_eq!(
+        colors,
+        [
+            (0x00ff00, 0x808080),
+            (0x00ff00, 0x808080),
+            (0x808080, 0x00ff00),
+            (0x00ff00, 0x808080),
+            (0xe5e5e5, 0),
+        ]
+    );
+}

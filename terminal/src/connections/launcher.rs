@@ -64,6 +64,28 @@ pub(crate) fn quick_shells() -> &'static [Profile] {
     })
 }
 
+fn order_recent_profiles(profiles: &mut [(bool, &Profile)], recent: &[String]) {
+    if recent.is_empty() {
+        return;
+    }
+    let mut ranks = std::collections::HashMap::with_capacity(recent.len());
+    for (rank, id) in recent.iter().enumerate() {
+        // Retain the first occurrence if an older preference file has duplicates.
+        ranks.entry(id.as_str()).or_insert(rank);
+    }
+    // Stable ordering keeps non-recent profiles in their original groups.
+    profiles.sort_by_cached_key(|(_, profile)| {
+        ranks
+            .get(profile.id.as_str())
+            .copied()
+            .unwrap_or(usize::MAX)
+    });
+}
+
+#[cfg(test)]
+#[path = "../../../tests/unit/launcher.rs"]
+mod tests;
+
 impl Workspace {
     pub(crate) fn launcher_profiles(&self) -> Vec<(bool, &Profile)> {
         let mut profiles: Vec<_> = self
@@ -85,12 +107,7 @@ impl Workspace {
                 profiles.push((false, shell));
             }
         }
-        profiles.sort_by_cached_key(|(_, profile)| {
-            self.recent_profiles
-                .iter()
-                .position(|id| id == &profile.id)
-                .unwrap_or(usize::MAX)
-        });
+        order_recent_profiles(&mut profiles, &self.recent_profiles);
         profiles
     }
 

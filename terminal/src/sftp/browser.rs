@@ -72,11 +72,50 @@ impl Render for DownloadDragPreview {
     }
 }
 
+#[derive(Default)]
+struct DirectoryFilter {
+    query: String,
+    matching: Option<Arc<[usize]>>,
+}
+
+impl DirectoryFilter {
+    fn update(&mut self, entries: &[crate::terminal_core::ssh::SftpEntry], query: String) -> bool {
+        if self.query == query {
+            return false;
+        }
+        self.matching = if query.is_empty() {
+            None
+        } else {
+            let mut folded = String::new();
+            let mut matches =
+                |index: usize| name_matches_filter(&entries[index].name, &query, &mut folded);
+            // Adding text can only narrow a substring search. Reuse the last
+            // result, including an empty result, instead of scanning all files.
+            Some(
+                match self
+                    .matching
+                    .as_ref()
+                    .filter(|_| query.contains(&self.query))
+                {
+                    Some(previous) => previous
+                        .iter()
+                        .copied()
+                        .filter(|&index| matches(index))
+                        .collect(),
+                    None => (0..entries.len()).filter(|&index| matches(index)).collect(),
+                },
+            )
+        };
+        self.query = query;
+        true
+    }
+}
+
 pub struct SftpBrowser {
     connection: SshConnection,
     input: Entity<InputState>,
     filter: Entity<InputState>,
-    matching_entries: Option<Arc<[usize]>>,
+    directory_filter: DirectoryFilter,
     edit_path: bool,
     _filter_events: Subscription,
     new_folder: Option<Entity<InputState>>,
@@ -122,8 +161,7 @@ impl SftpBrowser {
         });
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter files"));
         let filter_events = cx.subscribe(&filter, |browser: &mut Self, _, event, cx| {
-            if matches!(event, InputEvent::Change) {
-                browser.update_filter(cx);
+            if matches!(event, InputEvent::Change) && browser.update_filter(cx) {
                 browser.scroll.scroll_to_item(0, ScrollStrategy::Top);
                 cx.notify();
             }
@@ -132,7 +170,7 @@ impl SftpBrowser {
             connection,
             input,
             filter,
-            matching_entries: None,
+            directory_filter: DirectoryFilter::default(),
             edit_path: false,
             _filter_events: filter_events,
             new_folder: None,
@@ -158,23 +196,13 @@ impl SftpBrowser {
         browser
     }
 
-    fn update_filter(&mut self, cx: &App) {
+    fn update_filter(&mut self, cx: &App) -> bool {
         let query = self.filter.read(cx).value().trim().to_lowercase();
-        self.matching_entries =
-            self.directory
-                .as_ref()
-                .filter(|_| !query.is_empty())
-                .map(|directory| {
-                    let mut folded = String::new();
-                    directory
-                        .entries
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(index, entry)| {
-                            name_matches_filter(&entry.name, &query, &mut folded).then_some(index)
-                        })
-                        .collect()
-                });
+        let entries = self
+            .directory
+            .as_ref()
+            .map_or(&[][..], |directory| directory.entries.as_slice());
+        self.directory_filter.update(entries, query)
     }
 
     pub fn shell_directory_changed(&mut self, path: String, cx: &mut Context<Self>) {
@@ -225,6 +253,8 @@ impl SftpBrowser {
                 match result {
                     Ok(directory) => {
                         browser.directory = Some(directory);
+                        // Indices belong to the old listing, even if the query did not change.
+                        browser.directory_filter = DirectoryFilter::default();
                         browser.update_filter(cx);
                         browser.scroll.scroll_to_item(0, ScrollStrategy::Top);
                         browser.status = None;
@@ -1386,7 +1416,7 @@ impl Render for SftpBrowser {
             if self.edit_path {
                 panel = panel.child(ui::input(&self.input).aria_label("Remote directory path"));
             }
-            let matching = self.matching_entries.clone();
+            let matching = self.directory_filter.matching.clone();
             let item_count = matching
                 .as_ref()
                 .map_or(directory.entries.len(), |entries| entries.len());

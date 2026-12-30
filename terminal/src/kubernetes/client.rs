@@ -170,16 +170,13 @@ pub(crate) fn run_check(
 }
 
 pub(super) fn command_output(stdout: &str, stderr: &str) -> String {
-    let mut output = String::new();
+    let mut output = String::with_capacity(stdout.len() + stderr.len() + 1);
     for text in [stdout, stderr] {
         if !text.is_empty() {
             if !output.is_empty() && !output.ends_with('\n') {
                 output.push('\n');
             }
-            output.extend(
-                text.chars()
-                    .filter(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t')),
-            );
+            super::append_clean_text(&mut output, text, true);
         }
     }
     output
@@ -221,11 +218,12 @@ pub(crate) fn capture(
     };
     fn read_capture(file: &mut File, stream: &str) -> Result<Vec<u8>> {
         const LIMIT: u64 = 16 * 1024 * 1024;
-        if file.metadata()?.len() > LIMIT {
+        let len = file.metadata()?.len();
+        if len > LIMIT {
             bail!("kubectl {stream} exceeded 16 MiB. Narrow the command and run it again.");
         }
         file.rewind()?;
-        let mut bytes = Vec::new();
+        let mut bytes = Vec::with_capacity(len as usize);
         file.take(LIMIT).read_to_end(&mut bytes)?;
         Ok(bytes)
     }

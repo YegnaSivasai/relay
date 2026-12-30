@@ -318,3 +318,12 @@ fn keeps_command_output_past_the_old_display_limit() {
     let stderr = format!("{}\nlast diagnostic\n", "y".repeat(9_000));
     assert_eq!(super::command_output(&stdout, &stderr), stdout + &stderr);
 }
+
+#[test]
+fn kubectl_output_preserves_utf8_and_removes_control_characters() {
+    assert_eq!(
+        super::command_output("a\u{009b}\u{00e9}\t\r", "\x1b\n\u{754c}\0"),
+        "a\u{00e9}\t\r\n\n\u{754c}"
+    );
+    assert_eq!(super::command_output("\0", "visible"), "visible");
+}

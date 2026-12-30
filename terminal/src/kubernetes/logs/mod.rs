@@ -51,6 +51,31 @@ use discovery::{Pod, discover, valid_name};
 use worker::Tail;
 use worker::{Update, follow};
 
+// The picker is bounded; allocate owned labels and pod copies only for the
+// rows it can actually display, not for every nonmatching discovered container.
+fn matching_pods(
+    pods: &[Pod],
+    targets: &[String],
+    filter: &str,
+    streams: &[Stream],
+) -> Vec<(Pod, String, bool)> {
+    let mut label = String::new();
+    let mut folded = String::new();
+    pods.iter()
+        .filter(|pod| targets.contains(&pod.context))
+        .filter_map(|pod| {
+            pod.write_label(&mut label);
+            if !ui::matches_filter(&label, filter, &mut folded) {
+                return None;
+            }
+            let disabled =
+                streams.len() >= MAX_STREAMS || streams.iter().any(|stream| &stream.pod == pod);
+            Some((pod.clone(), label.clone(), disabled))
+        })
+        .take(PICKER_LIMIT + 1)
+        .collect()
+}
+
 impl Workspace {
     pub(crate) fn toggle_live_logs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.kube_logs.take().is_none() {
@@ -280,32 +305,12 @@ impl Workspace {
         let logs = self.kube_logs.as_ref().expect("Open live logs");
         let filter = logs.filter.read(cx).value().to_lowercase();
         let targets = self.kubernetes_targets();
-        let mut folded = String::new();
-        let matching: Vec<_> = logs
-            .pods
-            .iter()
-            .filter(|pod| targets.contains(&pod.context))
-            .filter_map(|pod| {
-                let label = pod.label();
-                ui::matches_filter(&label, &filter, &mut folded).then_some((pod, label))
-            })
-            .take(PICKER_LIMIT + 1)
-            .collect();
-        // Containers for the Pods drop-down. A container that is already followed, or any
-        // container once the stream limit is reached, is shown but cannot be chosen again.
-        let menu_items: Vec<(Pod, String, bool)> = matching
-            .iter()
-            .take(PICKER_LIMIT)
-            .map(|(pod, label)| {
-                let pod = (*pod).clone();
-                let disabled = logs.streams.len() >= MAX_STREAMS
-                    || logs.streams.iter().any(|stream| stream.pod == pod);
-                (pod, label.clone(), disabled)
-            })
-            .collect();
-        let more_pods = matching.len() > PICKER_LIMIT;
+        let mut menu_items = matching_pods(&logs.pods, &targets, &filter, &logs.streams);
+        let more_pods = menu_items.len() > PICKER_LIMIT;
+        let matching_count = menu_items.len();
+        menu_items.truncate(PICKER_LIMIT);
         // Keep an active query editable even when it matches no containers.
-        let show_filter = !filter.is_empty() || matching.len() > FILTER_THRESHOLD;
+        let show_filter = !filter.is_empty() || matching_count > FILTER_THRESHOLD;
         let picker_min = px(208.);
         let pods_label = match menu_items.len() {
             0 => "Pods".to_owned(),

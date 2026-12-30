@@ -663,19 +663,18 @@ impl Session {
                 cells.clear();
                 cells.reserve(visible_cells);
             }
+            let mut foreground_cache = (foreground_color, default_foreground);
+            let mut background_cache = (background_color, default_background);
             for row in 0..rows {
                 let line = Line(row as i32 - content.display_offset as i32);
                 for cell in &state.term.grid()[line][..] {
-                    let mut foreground = if cell.fg == foreground_color {
-                        default_foreground
-                    } else {
-                        rgb(content.colors, cell.fg, &state.palette)
-                    };
-                    let mut background = if cell.bg == background_color {
-                        default_background
-                    } else {
-                        rgb(content.colors, cell.bg, &state.palette)
-                    };
+                    if cell.fg != foreground_cache.0 {
+                        foreground_cache = (cell.fg, rgb(content.colors, cell.fg, &state.palette));
+                    }
+                    if cell.bg != background_cache.0 {
+                        background_cache = (cell.bg, rgb(content.colors, cell.bg, &state.palette));
+                    }
+                    let (mut foreground, mut background) = (foreground_cache.1, background_cache.1);
                     if cell.flags.contains(CellFlags::INVERSE) {
                         std::mem::swap(&mut foreground, &mut background);
                     }

@@ -22,7 +22,8 @@ impl Workspace {
         narrow: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let profile = profile.clone();
+        // Share the immutable row snapshot between click and menu callbacks.
+        let profile = std::sync::Arc::new(profile.clone());
         let open = profile.clone();
         let mut row = connections_smoke::track(div(), "connection actions", 1, cx)
             .flex()
@@ -50,7 +51,7 @@ impl Workspace {
                                     workspace.toggle_profiles(window, cx);
                                 }
                                 workspace.open_selected_profile(
-                                    open.clone(),
+                                    open.as_ref().clone(),
                                     managed,
                                     None,
                                     window,
@@ -93,7 +94,7 @@ impl Workspace {
 
         if let Transport::Ssh(ssh) = &profile.transport {
             let password = ssh.password_prompt;
-            let passphrase = ssh.key_passphrase_store(&profile.id).is_some();
+            let passphrase = ssh.can_save_key_passphrase();
             if managed || password || passphrase {
                 let workspace = cx.entity().downgrade();
                 row = row.child(
@@ -114,8 +115,11 @@ impl Workspace {
                             menu = menu.item(PopupMenuItem::new("Edit login").on_click(
                                 move |_, window, cx| {
                                     let _ = target.update(cx, |workspace, cx| {
-                                        let editor =
-                                            LoginEditor::new(Some(edit.clone()), window, cx);
+                                        let editor = LoginEditor::new(
+                                            Some(edit.as_ref().clone()),
+                                            window,
+                                            cx,
+                                        );
                                         workspace.edit_login(editor, window, cx);
                                     });
                                 },
@@ -225,7 +229,7 @@ impl Workspace {
                                         move |_, window, cx| {
                                             let _ = target.update(cx, |workspace, cx| {
                                                 workspace.remove_ssh_login(
-                                                    remove.clone(),
+                                                    remove.as_ref().clone(),
                                                     window,
                                                     cx,
                                                 );

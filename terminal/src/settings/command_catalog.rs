@@ -64,33 +64,77 @@ const BUILT_INS: &[(&str, &str, &str)] = &[
     ("Git", "Local branches", "git branch --list"),
 ];
 
-pub(super) fn entries(saved: &[String]) -> impl Iterator<Item = Entry> + '_ {
+#[derive(Clone, Copy)]
+pub(super) struct EntryRef<'a> {
+    pub name: &'a str,
+    pub template: &'a str,
+    pub group: &'static str,
+}
+
+impl EntryRef<'_> {
+    pub fn into_owned(self) -> Entry {
+        Entry {
+            name: self.name.to_owned(),
+            template: self.template.to_owned(),
+            group: self.group,
+        }
+    }
+}
+
+pub(super) fn entries(saved: &[String]) -> impl Iterator<Item = EntryRef<'_>> {
     BUILT_INS
         .iter()
-        .map(|&(group, name, template)| Entry {
-            name: name.into(),
-            template: template.into(),
+        .map(|&(group, name, template)| EntryRef {
+            name,
+            template,
             group,
         })
-        .chain(saved.iter().map(|command| Entry {
-            name: command.clone(),
-            template: command.clone(),
+        .chain(saved.iter().map(|command| EntryRef {
+            name: command,
+            template: command,
             group: MY_COMMANDS,
         }))
 }
 
-pub(super) fn matches(entry: &Entry, query: &str, group: Option<&str>) -> bool {
-    if group.is_some_and(|group| entry.group != group) {
-        return false;
+/// Normalize the query once and reuse the ASCII search buffer across entries.
+pub(super) struct Search {
+    query: String,
+    scratch: String,
+}
+
+impl Search {
+    pub fn new(query: &str) -> Self {
+        Self {
+            query: query.trim().to_lowercase(),
+            scratch: String::new(),
+        }
     }
-    if query.trim().is_empty() {
-        return true;
+
+    pub fn matches(&mut self, entry: EntryRef<'_>, group: Option<&str>) -> bool {
+        if group.is_some_and(|group| entry.group != group) {
+            return false;
+        }
+        if self.query.is_empty() {
+            return true;
+        }
+        self.scratch.clear();
+        self.scratch.push_str(entry.name);
+        self.scratch.push(' ');
+        self.scratch.push_str(entry.template);
+        self.scratch.push(' ');
+        self.scratch.push_str(entry.group);
+        if self.scratch.is_ascii() {
+            self.scratch.make_ascii_lowercase();
+            self.query
+                .split_whitespace()
+                .all(|term| self.scratch.contains(term))
+        } else {
+            let folded = self.scratch.to_lowercase();
+            self.query
+                .split_whitespace()
+                .all(|term| folded.contains(term))
+        }
     }
-    let searchable = format!("{} {} {}", entry.name, entry.template, entry.group).to_lowercase();
-    query
-        .to_lowercase()
-        .split_whitespace()
-        .all(|term| searchable.contains(term))
 }
 
 static VARIABLE: LazyLock<Regex> = LazyLock::new(|| {
