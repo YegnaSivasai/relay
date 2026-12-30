@@ -19,6 +19,7 @@ use alacritty_terminal::vte::ansi::{Color, CursorStyle, NamedColor};
 use anyhow::{Result, anyhow};
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
+mod input;
 mod output;
 mod process_wait;
 mod shell_directory;
@@ -356,7 +357,7 @@ impl Session {
     fn start(size: Size, history: u32, io: TransportIo, transcript: Option<File>) -> Result<Self> {
         let TransportIo {
             mut reader,
-            mut writer,
+            writer,
             master,
             killer,
             remote_resize,
@@ -369,18 +370,23 @@ impl Session {
         terminal.remote_resize = remote_resize;
         terminal.shutdown = shutdown;
         let writer_closing = Arc::clone(&terminal.closing);
-        thread::Builder::new()
-            .name("relay-pty-write".into())
-            .spawn(move || {
-                while let Ok(text) = receiver.recv_blocking() {
-                    if writer_closing.load(Ordering::Relaxed)
-                        || writer.write_all(text.as_bytes()).is_err()
-                    {
-                        break;
+        if interrupted_by_timeout {
+            thread::Builder::new()
+                .name("relay-pty-write".into())
+                .spawn(move || {
+                    let mut writer = writer;
+                    while let Ok(text) = receiver.recv_blocking() {
+                        if writer_closing.load(Ordering::Relaxed)
+                            || writer.write_all(text.as_bytes()).is_err()
+                        {
+                            break;
+                        }
                     }
-                }
-            })
-            .map_err(native_error)?;
+                })
+                .map_err(native_error)?;
+        } else {
+            input::start(receiver, writer, writer_closing).map_err(native_error)?;
+        }
         let mut output = output::Output::new(&terminal, transcript, false);
         let closing = Arc::clone(&terminal.closing);
         thread::Builder::new()
