@@ -224,7 +224,7 @@ fn check_page(category: Category, cx: &App) -> anyhow::Result<()> {
         !matches!(category, Category::Connections | Category::CommandLibrary),
     )?;
     match category {
-        Category::Appearance | Category::Terminal | Category::SessionLogs => {
+        Category::Appearance | Category::Terminal | Category::SessionLogs | Category::About => {
             require(cx, Part::SettingsStack(category.label()))?;
         }
         Category::Connections => {
@@ -251,6 +251,7 @@ fn check_page(category: Category, cx: &App) -> anyhow::Result<()> {
             | Category::Connections
             | Category::SessionLogs
             | Category::Windows
+            | Category::About
     ) {
         for &(page, label, _) in OPTIONS {
             if page == category {
@@ -267,6 +268,7 @@ pub(crate) async fn verify_search(
 ) -> anyhow::Result<()> {
     for (query, category, label) in [
         ("jump host", Category::Connections, "Saved connections"),
+        ("version", Category::About, "Version"),
         ("wave speed", Category::Appearance, "Active tab animation"),
     ] {
         cx.update(|window, cx| {

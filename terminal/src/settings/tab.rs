@@ -4,6 +4,7 @@ use super::{
     command_library::CommandLibrary,
     tab_motion::TabMotionSliders,
     toolbox::{Tool, Toolbox},
+    updates::{self, Update},
 };
 use crate::panel_layout::{self, Part};
 use crate::ui::RelayStyle as _;
@@ -26,10 +27,11 @@ enum Category {
     Tool(Tool),
     SessionLogs,
     Windows,
+    About,
 }
 
 impl Category {
-    const ALL: [Self; 14] = [
+    const ALL: [Self; 15] = [
         Self::Appearance,
         Self::Terminal,
         Self::Connections,
@@ -44,6 +46,7 @@ impl Category {
         Self::Tool(Tool::Cron),
         Self::SessionLogs,
         Self::Windows,
+        Self::About,
     ];
 
     fn label(self) -> &'static str {
@@ -59,12 +62,14 @@ impl Category {
             Self::Tool(tool) => tool.label(),
             Self::SessionLogs => "Session logs",
             Self::Windows => "Windows integration",
+            Self::About => "About Relay",
         }
     }
 }
 
 pub(crate) struct SettingsTab {
     category: Category,
+    updates: UpdateStatus,
     pub(crate) focus: FocusHandle,
     pub(crate) motion: Entity<TabMotionSliders>,
     search: Entity<InputState>,
@@ -75,7 +80,24 @@ pub(crate) struct SettingsTab {
     scroll: ScrollHandle,
 }
 
+#[derive(Default)]
+enum UpdateStatus {
+    #[default]
+    Idle,
+    Checking,
+    Current,
+    Available(Update),
+    Failed,
+}
+
 const OPTIONS: &[(Category, &str, &str)] = &[
+    (
+        Category::About,
+        "Version",
+        "software build platform architecture",
+    ),
+    (Category::About, "License", "mit source code github"),
+    (Category::About, "Updates", "check download latest release"),
     (Category::Appearance, "Theme", "color palette dark light"),
     (
         Category::Appearance,
@@ -190,6 +212,30 @@ fn matching_options(query: &str) -> impl Iterator<Item = (Category, &'static str
 }
 
 impl SettingsTab {
+    fn check_for_updates(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.updates, UpdateStatus::Checking) {
+            return;
+        }
+        self.updates = UpdateStatus::Checking;
+        let check = cx.background_executor().spawn(async { updates::check() });
+        cx.spawn(async move |tab, cx| {
+            let status = match check.await {
+                Ok(Some(update)) => UpdateStatus::Available(update),
+                Ok(None) => UpdateStatus::Current,
+                Err(error) => {
+                    eprintln!("Relay update check failed: {error:#}");
+                    UpdateStatus::Failed
+                }
+            };
+            let _ = tab.update(cx, |tab, cx| {
+                tab.updates = status;
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn navigate(&mut self, category: Category, jump: Option<&'static str>) {
         self.category = category;
         self.jump = jump;
@@ -253,6 +299,110 @@ fn preference(
 ) -> Div {
     let row = ui::setting_row(cx, label, description, control);
     tab.read(cx).option(label, row, cx)
+}
+
+fn about_panel(tab: &Entity<SettingsTab>, cx: &App) -> Div {
+    let version = updates::installed_version();
+    let architecture = updates::architecture();
+    let details = format!("Relay {version}\nWindows {architecture}\nMIT License");
+
+    ui::preference_stack()
+        .child(
+            div()
+                .body_text(cx)
+                .child("A native Windows terminal for local shells, SSH, and SFTP."),
+        )
+        .child(
+            tab.read(cx).option(
+                "Version",
+                ui::setting_row(
+                    cx,
+                    format!("Version {version} · Windows {architecture}"),
+                    "",
+                    ui::button("about-copy-details")
+                        .outline()
+                        .label("Copy details")
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(details.clone()));
+                        }),
+                ),
+                cx,
+            ),
+        )
+        .child(
+            tab.read(cx).option(
+                "License",
+                ui::setting_row(
+                    cx,
+                    "MIT License",
+                    "",
+                    ui::button("about-source")
+                        .outline()
+                        .label("Source code")
+                        .on_click(|_, _, cx| cx.open_url(updates::REPOSITORY)),
+                ),
+                cx,
+            ),
+        )
+        .child(update_row(tab, cx))
+}
+
+fn update_row(tab: &Entity<SettingsTab>, cx: &App) -> Div {
+    let state = tab.read(cx);
+    let (status, download) = match &state.updates {
+        UpdateStatus::Idle => (None, None),
+        UpdateStatus::Checking => (Some("Checking GitHub…".into()), None),
+        UpdateStatus::Current => (Some("Relay is up to date.".into()), None),
+        UpdateStatus::Failed => (Some("Could not check GitHub. Try again.".into()), None),
+        UpdateStatus::Available(update) => {
+            let url = update.url.clone();
+            let label = if update.direct_download {
+                "Download update"
+            } else {
+                "View release"
+            };
+            (
+                Some(format!("Version {} is available.", update.version)),
+                Some(
+                    ui::button("about-download-update")
+                        .outline()
+                        .label(label)
+                        .on_click(move |_, _, cx| cx.open_url(&url)),
+                ),
+            )
+        }
+    };
+    let weak_tab = tab.downgrade();
+    let check_button = ui::button("about-check-updates")
+        .outline()
+        .label("Check for updates")
+        .disabled(matches!(state.updates, UpdateStatus::Checking))
+        .on_click(move |_, _, cx| {
+            let _ = weak_tab.update(cx, |tab, cx| tab.check_for_updates(cx));
+        });
+    state.option(
+        "Updates",
+        ui::setting_row(
+            cx,
+            div().child("Updates").when_some(status, |row, status| {
+                row.child(
+                    div()
+                        .caption_text()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(status),
+                )
+            }),
+            "",
+            div()
+                .flex()
+                .flex_wrap()
+                .justify_end()
+                .gap(ui::space::XS)
+                .child(check_button)
+                .children(download),
+        ),
+        cx,
+    )
 }
 
 #[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
@@ -494,6 +644,7 @@ impl Workspace {
             toolbox: cx.new(|cx| Toolbox::new(window, cx)),
             command_library: cx.new(|cx| CommandLibrary::new(workspace, window, cx)),
             category: Category::default(),
+            updates: UpdateStatus::default(),
             focus: cx.focus_handle(),
             motion: cx.new(TabMotionSliders::new),
             jump: None,
@@ -772,9 +923,10 @@ impl Workspace {
                 ));
                 panel
             }
+            Category::About => about_panel(tab, cx),
         };
         let panel = match category {
-            Category::Appearance | Category::Terminal | Category::SessionLogs => {
+            Category::Appearance | Category::Terminal | Category::SessionLogs | Category::About => {
                 panel_layout::track(panel, Part::SettingsStack(category.label()), cx)
             }
             Category::Connections if jump.is_none() => {
