@@ -336,16 +336,22 @@ pub(crate) fn check_settings_alignment(
             continue;
         }
         // The Connections list is a bordered card inside the settings panel.
-        let inset = if matches!(part, Part::SettingsStack("Saved connections list")) {
-            crate::ui::space::SM + px(1.)
-        } else {
-            px(0.)
+        let (left_inset, right_inset) = match (page, part) {
+            (_, Part::SettingsStack("Saved connections list")) => {
+                let inset = crate::ui::space::SM + px(1.);
+                (inset, inset)
+            }
+            ("About Relay", Part::SettingsOption("Version" | "License" | "Updates")) => (
+                crate::settings::tab::ABOUT_ICON_SIZE + crate::ui::space::LG,
+                px(0.),
+            ),
+            _ => (px(0.), px(0.)),
         };
         for (index, row) in children.iter().enumerate() {
             // Settings scrolls vertically; horizontal drift and clipping are regressions.
             anyhow::ensure!(
-                (row.left() - panel.left() - inset).abs() <= px(1.)
-                    && row.right() <= panel.right() - inset + px(1.),
+                (row.left() - panel.left() - left_inset).abs() <= px(1.)
+                    && row.right() <= panel.right() - right_inset + px(1.),
                 "{page}: {part:?} row {index} is misaligned or too wide: {row:?}, panel {panel:?}"
             );
         }

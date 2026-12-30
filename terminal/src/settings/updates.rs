@@ -5,11 +5,22 @@ use serde::Deserialize;
 
 pub(super) const REPOSITORY: &str = "https://github.com/yagnasivasai/relay";
 
-pub(super) fn installed_version() -> &'static str {
+fn tagged_version() -> Option<&'static str> {
     option_env!("RELAY_RELEASE_TAG")
         .and_then(|tag| tag.strip_prefix('v'))
         .filter(|version| !version.is_empty())
-        .unwrap_or(env!("CARGO_PKG_VERSION"))
+}
+
+pub(super) fn installed_version() -> &'static str {
+    tagged_version().unwrap_or(env!("CARGO_PKG_VERSION"))
+}
+
+pub(super) fn release_channel() -> &'static str {
+    if tagged_version().is_some() {
+        "Stable"
+    } else {
+        "Local"
+    }
 }
 
 pub(super) fn architecture() -> &'static str {

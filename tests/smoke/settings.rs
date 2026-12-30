@@ -221,10 +221,13 @@ fn check_page(category: Category, cx: &App) -> anyhow::Result<()> {
     panel_layout::require_panel(cx, "Settings background")?;
     panel_layout::check_cards(
         cx,
-        !matches!(category, Category::Connections | Category::CommandLibrary),
+        !matches!(
+            category,
+            Category::Connections | Category::CommandLibrary | Category::About
+        ),
     )?;
     match category {
-        Category::Appearance | Category::Terminal | Category::SessionLogs | Category::About => {
+        Category::Appearance | Category::Terminal | Category::SessionLogs => {
             require(cx, Part::SettingsStack(category.label()))?;
         }
         Category::Connections => {
@@ -241,7 +244,7 @@ fn check_page(category: Category, cx: &App) -> anyhow::Result<()> {
             require(cx, Part::SettingsStack("Tool results"))?;
             require(cx, Part::ToolResult)?;
         }
-        Category::Windows => {}
+        Category::Windows | Category::About => {}
         _ => unreachable!("Workspace tools have separate smoke checks"),
     }
     if matches!(

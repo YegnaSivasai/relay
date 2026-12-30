@@ -237,7 +237,8 @@ gpui_kit::assets::icon_assets!(
 
 pub struct Assets;
 
-const PROFILE_ICONS: [(&str, &[u8]); 2] = [
+const EMBEDDED_ASSETS: [(&str, &[u8]); 3] = [
+    ("relay.png", include_bytes!("../../assets/relay.png")),
     (
         "profiles/git.svg",
         include_bytes!("../../assets/profile-git.svg"),
@@ -250,8 +251,8 @@ const PROFILE_ICONS: [(&str, &[u8]); 2] = [
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
-        if let Some((_, svg)) = PROFILE_ICONS.iter().find(|(name, _)| *name == path) {
-            return Ok(Some(Cow::Borrowed(svg)));
+        if let Some((_, bytes)) = EMBEDDED_ASSETS.iter().find(|(name, _)| *name == path) {
+            return Ok(Some(Cow::Borrowed(bytes)));
         }
         if let Some(svg) = SftpIcons.load(path)? {
             return Ok(Some(svg));
@@ -263,7 +264,7 @@ impl AssetSource for Assets {
         let mut assets = gpui_kit::assets::Assets.list(path)?;
         assets.extend(SftpIcons.list(path)?);
         assets.extend(
-            PROFILE_ICONS
+            EMBEDDED_ASSETS
                 .iter()
                 .filter(|(name, _)| name.starts_with(path))
                 .map(|(name, _)| SharedString::from(*name)),
