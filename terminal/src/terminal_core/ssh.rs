@@ -250,9 +250,34 @@ impl client::Handler for Handler {
     }
 }
 
+type PoolEntry = tokio::sync::Mutex<std::sync::Weak<Connection>>;
+
+#[derive(Default)]
+struct ConnectionPool {
+    slots: HashMap<(String, Keepalive), std::sync::Weak<PoolEntry>>,
+    sweep_at: usize,
+}
+
+impl ConnectionPool {
+    fn slot(&mut self, key: (String, Keepalive)) -> Arc<PoolEntry> {
+        if let Some(slot) = self.slots.get(&key).and_then(std::sync::Weak::upgrade) {
+            return slot;
+        }
+        // Reuse hits never scan the pool. Sweep expired slots only when the
+        // map grows, amortizing cleanup across new connections.
+        if self.slots.len() >= self.sweep_at.max(64) {
+            self.slots.retain(|_, slot| slot.strong_count() > 0);
+            self.sweep_at = self.slots.len().saturating_mul(2);
+        }
+        let slot = Arc::new(PoolEntry::default());
+        self.slots.insert(key, Arc::downgrade(&slot));
+        slot
+    }
+}
+
 struct Connection {
     login_script: Vec<LoginStep>,
-    pool_entry: Option<Arc<tokio::sync::Mutex<std::sync::Weak<Connection>>>>,
+    pool_entry: Option<Arc<PoolEntry>>,
     session_forwarding: Arc<SessionForwarding>,
     authentication_notice: Option<String>,
     jumps: Vec<SshConnection>,
@@ -336,25 +361,13 @@ impl SshConnection {
         prompts: Option<async_channel::Sender<AuthChallenge>>,
         keepalive: Keepalive,
     ) -> Result<Self> {
-        type Entry = tokio::sync::Mutex<std::sync::Weak<Connection>>;
-        type Pool = HashMap<(String, Keepalive), std::sync::Weak<Entry>>;
-        static POOL: OnceLock<std::sync::Mutex<Pool>> = OnceLock::new();
+        static POOL: OnceLock<std::sync::Mutex<ConnectionPool>> = OnceLock::new();
         let Some(key) = &options.reuse_key else {
             return Self::connect_route(options, prompts, keepalive).await;
         };
         // A shared transport retains its original timers for its full lifetime.
         let key = (key.clone(), keepalive);
-        let slot = {
-            let mut pool = POOL.get_or_init(Default::default).lock().unwrap();
-            pool.retain(|_, entry| entry.strong_count() > 0);
-            if let Some(slot) = pool.get(&key).and_then(std::sync::Weak::upgrade) {
-                slot
-            } else {
-                let slot = Arc::new(Entry::default());
-                pool.insert(key, Arc::downgrade(&slot));
-                slot
-            }
-        };
+        let slot = POOL.get_or_init(Default::default).lock().unwrap().slot(key);
         let mut cached = slot.lock().await;
         if let Some(existing) = cached.upgrade()
             && !existing.peer.is_closed()

@@ -1,6 +1,84 @@
 use super::*;
 
 #[test]
+fn ssh_pool_reuses_live_slots_and_bounds_expired_entries() {
+    let mut pool = ConnectionPool::default();
+    let keepalive = Keepalive::default();
+    let key = ("live".to_owned(), keepalive);
+    let live = pool.slot(key.clone());
+    for i in 0..1000 {
+        drop(pool.slot((format!("expired-{i}"), keepalive)));
+        assert!(Arc::ptr_eq(&live, &pool.slot(key.clone())));
+        assert!(pool.slots.len() <= 64);
+    }
+    let other = pool.slot((
+        "live".to_owned(),
+        Keepalive {
+            interval_seconds: 60,
+            ..keepalive
+        },
+    ));
+    assert!(!Arc::ptr_eq(&live, &other));
+    let expired = Arc::downgrade(&live);
+    drop(live);
+    assert!(expired.upgrade().is_none());
+    pool.slot(key);
+    assert!(expired.upgrade().is_none());
+}
+
+#[test]
+fn ssh_pool_keeps_large_live_sets_when_sweeping() {
+    let mut pool = ConnectionPool::default();
+    let keepalive = Keepalive::default();
+    let live: Vec<_> = (0..256)
+        .map(|i| pool.slot((i.to_string(), keepalive)))
+        .collect();
+    for (i, slot) in live.iter().enumerate() {
+        assert!(Arc::ptr_eq(slot, &pool.slot((i.to_string(), keepalive))));
+    }
+    drop(live);
+    for i in 256..1024 {
+        drop(pool.slot((i.to_string(), keepalive)));
+    }
+    assert!(pool.slots.len() <= 64);
+}
+
+#[test]
+#[ignore = "opt-in SSH pool lookup measurement"]
+fn ssh_pool_lookup_benchmark() {
+    use std::hint::black_box;
+
+    let keepalive = Keepalive::default();
+    for count in [50, 500] {
+        let mut pool = ConnectionPool::default();
+        let keys: Vec<_> = (0..count).map(|i| (i.to_string(), keepalive)).collect();
+        let live: Vec<_> = keys.iter().map(|key| pool.slot(key.clone())).collect();
+        let mut previous = pool.slots.clone();
+        let start = Instant::now();
+        for i in 0..10_000 {
+            let key = keys[i % count].clone();
+            previous.retain(|_, slot| slot.strong_count() > 0);
+            let slot = previous
+                .get(&key)
+                .and_then(std::sync::Weak::upgrade)
+                .unwrap();
+            assert!(Arc::ptr_eq(black_box(&slot), &live[i % count]));
+        }
+        let previous_elapsed = start.elapsed();
+        let start = Instant::now();
+        for i in 0..10_000 {
+            let slot = pool.slot(keys[i % count].clone());
+            assert!(Arc::ptr_eq(black_box(&slot), &live[i % count]));
+        }
+        println!(
+            "SSH pool: {count} live slots, 10000 hits, previous={:.2} ms, direct={:.2} ms",
+            previous_elapsed.as_secs_f64() * 1000.0,
+            start.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+}
+
+#[test]
 fn sftp_remote_children_preserve_names_and_reject_nested_paths() {
     assert_eq!(remote_child("/", ".env").unwrap(), "/.env");
     assert_eq!(
@@ -1363,34 +1441,14 @@ fn loopback_ssh_shell_forwards_and_sftp() -> Result<()> {
 }
 
 #[cfg(windows)]
-fn windows_forwarding_fixture(
-    identity: &PrivateKey,
-    agent_probe: Option<std::sync::mpsc::Sender<server::Handle>>,
-    x11_probe: Option<std::sync::mpsc::Sender<(server::Handle, String)>>,
-    managed_remote: Option<std::sync::mpsc::Sender<RemoteEvent>>,
-) -> Result<(
-    SshOptions,
-    tokio::task::JoinHandle<Result<()>>,
-    tempfile::TempDir,
-)> {
-    let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)?;
-    let directory = tempfile::tempdir()?;
-    let path = directory.path().join("identity");
-    std::fs::write(&path, identity.to_openssh(Default::default())?.as_bytes())?;
-    let listener = runtime()?.block_on(async { TcpListener::bind(("127.0.0.1", 0)).await })?;
-    let port = listener.local_addr()?.port();
-    let options = SshOptions {
+fn loopback_options(port: u16, fingerprint: String, path: PathBuf) -> SshOptions {
+    SshOptions {
         tofu_directory: None,
         ec2_instance_connect: None,
         host: "127.0.0.1".into(),
         port,
         user: "relay-test".into(),
-        host_key_sha256: Some(
-            host_key
-                .public_key()
-                .fingerprint(HashAlg::Sha256)
-                .to_string(),
-        ),
+        host_key_sha256: Some(fingerprint),
         identity_file: Some(path),
         known_hosts: None,
         jump_hosts: vec![],
@@ -1410,7 +1468,34 @@ fn windows_forwarding_fixture(
         saved_key_passphrase: None,
         local_forwards: vec![],
         remote_forwards: vec![],
-    };
+    }
+}
+
+#[cfg(windows)]
+fn windows_forwarding_fixture(
+    identity: &PrivateKey,
+    agent_probe: Option<std::sync::mpsc::Sender<server::Handle>>,
+    x11_probe: Option<std::sync::mpsc::Sender<(server::Handle, String)>>,
+    managed_remote: Option<std::sync::mpsc::Sender<RemoteEvent>>,
+) -> Result<(
+    SshOptions,
+    tokio::task::JoinHandle<Result<()>>,
+    tempfile::TempDir,
+)> {
+    let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)?;
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("identity");
+    std::fs::write(&path, identity.to_openssh(Default::default())?.as_bytes())?;
+    let listener = runtime()?.block_on(async { TcpListener::bind(("127.0.0.1", 0)).await })?;
+    let port = listener.local_addr()?.port();
+    let options = loopback_options(
+        port,
+        host_key
+            .public_key()
+            .fingerprint(HashAlg::Sha256)
+            .to_string(),
+        path,
+    );
     let mut fixture = Fixture {
         agent_probe,
         x11_probe,
@@ -1435,6 +1520,96 @@ fn windows_forwarding_fixture(
         Ok(())
     });
     Ok((options, server, directory))
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "opt-in loopback SSH scaling measurement"]
+fn ssh_session_scaling_benchmark() -> Result<()> {
+    use crate::terminal_core::session_scaling::{COUNTS, Resources, wait_until};
+
+    let identity = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)?;
+    let (options, server, _directory) = windows_forwarding_fixture(&identity, None, None, None)?;
+    let result = (|| {
+        let size = Size::checked(80, 24)?;
+        for count in COUNTS {
+            for shared in [false, true] {
+                let baseline = Resources::sample()?;
+                let start = Instant::now();
+                let connections = runtime()?.block_on(async {
+                    futures_util::future::try_join_all((0..count).map(|_| {
+                        let mut session = loopback_options(
+                            options.port,
+                            options.host_key_sha256.clone().unwrap(),
+                            options.identity_file.clone().unwrap(),
+                        );
+                        if shared {
+                            session.reuse_key = Some(format!("scaling-{}-{count}", options.port));
+                        }
+                        SshConnection::connect_with_prompts(session, None)
+                    }))
+                    .await
+                })?;
+                let mut transports = std::collections::HashSet::new();
+                for connection in &connections {
+                    transports.insert(Arc::as_ptr(&connection.0));
+                }
+                assert_eq!(transports.len(), if shared { 1 } else { count });
+                let connected = start.elapsed();
+                let sessions = connections
+                    .iter()
+                    .map(|connection| {
+                        connection
+                            .open_shell(size, 5000, None, false)
+                            .map(|(session, _)| session)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let startup = start.elapsed();
+                let start = Instant::now();
+                for (i, session) in sessions.iter().enumerate() {
+                    ensure!(
+                        session.input(format!("relay-echo-{i}"))?,
+                        "SSH input queue full"
+                    );
+                }
+                let mut pending: Vec<_> = (0..count).collect();
+                wait_until(
+                    || {
+                        pending.retain(|&i| {
+                            sessions[i]
+                                .find_latest(&format!("relay-echo-{i}"))
+                                .is_none()
+                        });
+                        pending.is_empty()
+                    },
+                    "SSH echo marker timed out",
+                )?;
+                let label = if shared { "SSH shared" } else { "SSH separate" };
+                println!(
+                    "{label}: {count} sessions, transports={}, connected={:.1} ms",
+                    transports.len(),
+                    connected.as_secs_f64() * 1000.0
+                );
+                baseline.report(label, count, startup, start.elapsed())?;
+                for session in &sessions {
+                    ensure!(session.input("fixture-exit".into())?, "SSH exit queue full");
+                }
+                wait_until(
+                    || sessions.iter().all(|s| s.notifications().is_closed()),
+                    "SSH shells did not exit",
+                )?;
+                drop(sessions);
+                for connection in &connections {
+                    connection.disconnect();
+                }
+                drop(connections);
+                thread::sleep(Duration::from_millis(250));
+            }
+        }
+        Ok(())
+    })();
+    server.abort();
+    result
 }
 
 #[cfg(windows)]

@@ -152,3 +152,31 @@ cargo test --locked --workspace terminal_projection_benchmark -- --ignored --noc
 On the local Windows debug build (2026-12-30), the 2,000-frame sparse fixture at 160 by 48 cells projected 2,094 rows instead of 96,000. Full projection took 5,054.59 ms and cached projection took 192.77 ms in that single paired run. Each cached frame matched the full reference.
 
 This isolates CPU-side viewport projection. It does not measure GPU drawing, startup, keyboard-to-screen latency, or performance of a remote SSH connection. For comparable timings, use the same machine, profile, and grid dimensions; release-mode results can be obtained by adding `--release` before the test filter.
+
+The opt-in session scaling benchmarks open 1, 10 and 50 live terminals at 80 by 24 cells with a configured 5,000-line history. The SSH fixture compares independently authenticated transports with channels on a single shared transport, verifies the transport count, and checks input/output on every channel.
+
+```powershell
+cargo test --locked -p relay session_scaling_benchmark -- --ignored --nocapture --test-threads=1
+```
+
+Each batch reports time to open the sessions, batch input/output round-trip time, private committed memory, working set, thread count, and CPU time over a one-second idle interval (as a percentage of one logical core). Memory and CPU refer to the test process, not ConPTY child processes, and SSH measurements include the in-process loopback server. These are terminal-core measurements rather than GPUI startup, GPU, WAN latency, or production SSH server capacity. The tests use disposable shells, a temporary key and a pinned loopback host key. Timing is observational, not a CI threshold.
+
+The SSH connection pool uses direct lookup for live shared transports and sweeps expired entries as the pool grows, rather than scanning every entry on every connection request.
+
+```powershell
+cargo test --locked -p relay ssh_pool_lookup_benchmark -- --ignored --nocapture
+```
+
+That synthetic lookup benchmark compares the previous full-map sweep with the current lookup path for 10,000 hits against 50 and 500 live pool entries. It excludes network I/O and authentication.
+
+Observed on the local Windows debug build (2026-12-30), with a release compilation running concurrently:
+
+| Sessions | Local ConPTY ready | Separate SSH ready | Shared SSH ready |
+| ---: | ---: | ---: | ---: |
+| 1 | 1,031.6 ms | 81.2 ms | 58.1 ms |
+| 10 | 2,098.0 ms | 516.5 ms | 88.2 ms |
+| 50 | 9,607.4 ms | 2,197.3 ms | 245.6 ms |
+
+All sessions returned their expected input/output markers and exited. At 50 sessions, the ConPTY test reported a 112.34 MiB private-memory delta and 150 added threads; shared SSH reported a 94.12 MiB delta and 100 added threads. No process CPU time was recorded during the sampled one-second idle windows. This identifies per-session thread and memory overhead as a candidate for future profiling, not a guarantee of idle CPU usage in the desktop application.
+
+Two runs of the 10,000-hit SSH pool benchmark measured 77.90–94.89 ms for the previous path and 35.31–38.31 ms for direct lookup with 50 live entries. At 500 live entries, the respective ranges were 409.11–732.06 ms and 25.06–41.19 ms.

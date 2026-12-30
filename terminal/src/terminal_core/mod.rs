@@ -985,3 +985,7 @@ fn pack(red: u8, green: u8, blue: u8) -> u32 {
 #[cfg(test)]
 #[path = "../../../tests/unit/viewport.rs"]
 mod tests;
+
+#[cfg(all(test, windows))]
+#[path = "../../../tests/unit/session_scaling.rs"]
+mod session_scaling;
