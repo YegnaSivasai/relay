@@ -242,3 +242,18 @@ The 50-shell batch recorded a 23.19 MiB working set and 0.00% process CPU over t
 ```powershell
 cargo test --locked -p relay local_session_scaling_benchmark -- --ignored --nocapture --test-threads=1
 ```
+
+Windows ConPTY output now comes through a local named pipe. ConPTY writes to its synchronous end, and one shared Tokio runtime handles overlapped reads on Relay's end. Each session feeds the existing parser through a bounded queue in byte order. Process exit closes the pseudoconsole separately, so Relay can keep reading until pipe EOF and finish parsing the queued bytes before marking the terminal ended. [Microsoft's ConPTY shutdown documentation](https://learn.microsoft.com/en-us/windows/console/closepseudoconsole)
+
+The Windows debug benchmark on 2026-12-30 passed all 1, 10, and 50 session batches. The updated fixture checks a final marker after each shell exits, and a separate test verifies a 1,500-line burst reaches the transcript in order. The 50-session measurements use the same sampling intervals in both runs. The new marker is sent after the timed samples.
+
+| 50-shell measurement | Dedicated readers | Shared async reads |
+| --- | ---: | ---: |
+| Relay test-process threads at 1 s idle | 71 | 25 |
+| Relay test-process threads at 3 s idle | 63 | 14 |
+| Private committed memory at 1 s idle | 13.22 MiB | 10.93 MiB |
+| Working set at 1 s idle | 23.51 MiB | 22.98 MiB |
+| Time until all shells were ready | 1,471.5 ms | 1,287.6 ms |
+| Batch input/output round trip | 33.4 ms | 40.6 ms |
+
+Both runs recorded 0.00% test-process CPU during the one-second idle sample. The timings are single-run observations. The thread totals include shared workers, which can retire between samples.

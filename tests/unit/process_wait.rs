@@ -1,6 +1,7 @@
 use super::super::{Session, Size, session_scaling::wait_until};
 use anyhow::Result;
 use std::{
+    fs::{self, File},
     os::windows::process::CommandExt,
     path::Path,
     process::Command,
@@ -57,6 +58,42 @@ fn rapid_local_process_exits_preserve_output_and_release_waits() -> Result<()> {
         assert!(session.snapshot(None, &mut Vec::new())?.ended);
         assert!(session.find_latest(&format!("RELAY_EXIT_{i}")).is_some());
     }
+    Ok(())
+}
+
+#[test]
+fn exiting_shell_drains_a_burst_to_the_transcript_in_order() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let transcript = directory.path().join("output.log");
+    let session = Session::open_with_transcript(
+        "cmd.exe".into(),
+        [
+            "/d",
+            "/q",
+            "/c",
+            "for /l %i in (1,1,1500) do @echo RELAY_DRAIN_%i_abcdefghijklmnopqrstuvwxyz0123456789",
+        ]
+        .map(String::from)
+        .into(),
+        directory.path().to_string_lossy().into_owned(),
+        Size::checked(80, 24)?,
+        100,
+        None,
+        Some(File::create(&transcript)?),
+    )?;
+    wait_until(
+        || session.notifications().is_closed(),
+        "ConPTY output did not finish after the shell exited",
+    )?;
+    let text = fs::read_to_string(transcript)?;
+    let numbers = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("RELAY_DRAIN_"))
+        .map(|line| line.split_once('_').unwrap().0.parse::<usize>())
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(numbers, (1..=1500).collect::<Vec<_>>());
+    assert!(session.find_latest("RELAY_DRAIN_1500_").is_some());
+    assert!(session.snapshot(None, &mut Vec::new())?.ended);
     Ok(())
 }
 

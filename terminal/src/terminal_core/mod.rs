@@ -17,8 +17,12 @@ use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::{Config, cell::LineLength, color::Colors};
 use alacritty_terminal::vte::ansi::{Color, CursorStyle, NamedColor};
 use anyhow::{Result, anyhow};
-use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
+#[cfg(not(windows))]
+use portable_pty::native_pty_system;
+use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize};
 
+#[cfg(windows)]
+mod conpty;
 mod input;
 mod output;
 mod process_wait;
@@ -228,9 +232,6 @@ impl Session {
         environment: Option<HashMap<String, String>>,
         transcript: Option<File>,
     ) -> Result<Self> {
-        let pair = native_pty_system()
-            .openpty(size.pty())
-            .map_err(native_error)?;
         let mut command = CommandBuilder::new(executable);
         command.args(args);
         command.cwd(cwd);
@@ -242,6 +243,26 @@ impl Session {
                 command.env(key, value);
             }
         }
+        #[cfg(windows)]
+        {
+            conpty::open(command, size, history, transcript)
+        }
+        #[cfg(not(windows))]
+        {
+            Self::open_native_pty(command, size, history, transcript)
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn open_native_pty(
+        command: CommandBuilder,
+        size: Size,
+        history: u32,
+        transcript: Option<File>,
+    ) -> Result<Self> {
+        let pair = native_pty_system()
+            .openpty(size.pty())
+            .map_err(native_error)?;
         let reader = pair.master.try_clone_reader().map_err(native_error)?;
         let writer = pair.master.take_writer().map_err(native_error)?;
         let child = pair.slave.spawn_command(command).map_err(native_error)?;
