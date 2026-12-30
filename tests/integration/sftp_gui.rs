@@ -873,7 +873,7 @@ fn run_fixture(download: bool, embedded: bool) -> anyhow::Result<()> {
                                         is_symlink: false,
                                     };
                                     browser.update(cx, |browser, cx| {
-                                        browser.prepare_download(entry, cx)
+                                        browser.prepare_download_for(entry, None, cx)
                                     });
                                     stage_index += 1;
                                 }

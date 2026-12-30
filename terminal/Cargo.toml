@@ -4,6 +4,13 @@ version = "0.1.0"
 edition.workspace = true
 publish.workspace = true
 
+[features]
+terminal-diagnostics = []
+
+[[example]]
+name = "burst"
+required-features = ["terminal-diagnostics"]
+
 [dependencies]
 anyhow = "1"
 glob = "0.3"

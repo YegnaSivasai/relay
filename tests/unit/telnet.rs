@@ -29,8 +29,14 @@ fn telnet_session_negotiates_and_renders_a_loopback_echo() {
         let mut byte = [0];
         assert_eq!(socket.read(&mut byte).unwrap(), 0);
     });
-    let mut session =
-        Session::open_telnet("127.0.0.1", port, Size::checked(80, 24).unwrap(), 200).unwrap();
+    let mut session = Session::open_telnet_with_transcript(
+        "127.0.0.1",
+        port,
+        Size::checked(80, 24).unwrap(),
+        200,
+        None,
+    )
+    .unwrap();
     negotiated.recv_timeout(Duration::from_secs(4)).unwrap();
     let deadline = Instant::now() + Duration::from_secs(4);
     let mut cells = Vec::new();

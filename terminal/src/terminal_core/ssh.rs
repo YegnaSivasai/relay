@@ -4,7 +4,6 @@ use russh::{
     Channel, ChannelMsg, ChannelOpenFailure, Disconnect, client, keys::PublicKeyOrCertificate,
 };
 use russh_sftp::client::SftpSession;
-use russh_sftp::protocol::OpenFlags;
 #[cfg(test)]
 use std::net::Ipv4Addr;
 use std::{
@@ -15,7 +14,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncWriteExt, copy_bidirectional},
+    io::copy_bidirectional,
     net::TcpStream,
     runtime::Runtime,
     sync::{Semaphore, watch},
@@ -379,11 +378,13 @@ impl SshConnection {
         self.0.disconnect();
     }
 
-    /// Call from a background worker, outside the GUI and Tokio executors.
+    /// Synchronous connection helper for loopback fixtures.
+    #[cfg(test)]
     pub fn connect(options: SshOptions) -> Result<Self> {
         runtime()?.block_on(Self::connect_with_prompts(options, None))
     }
 
+    #[cfg(test)]
     pub async fn connect_with_prompts(
         options: SshOptions,
         prompts: Option<async_channel::Sender<AuthChallenge>>,
@@ -646,8 +647,10 @@ impl SshConnection {
         Ok(SshLocalForward { task })
     }
 
+    #[cfg(test)]
     pub fn terminal(&self, size: Size, history: u32) -> Result<Session> {
-        self.terminal_with_transcript(size, history, None)
+        self.open_shell(size, history, None, false)
+            .map(|(session, _)| session)
     }
 
     pub fn start_dynamic_forward(&self, port: u16) -> Result<SshLocalForward> {
@@ -677,22 +680,12 @@ impl SshConnection {
         Ok(SshRemoteForward::new(&self.0, port))
     }
 
-    pub fn terminal_with_transcript(
-        &self,
-        size: Size,
-        history: u32,
-        transcript: Option<std::fs::File>,
-    ) -> Result<Session> {
-        self.open_shell(size, history, transcript, false)
-            .map(|(session, _)| session)
-    }
-
     /// True when the transport closed without a local disconnect request.
     pub fn transport_lost(&self) -> bool {
         self.0.peer.is_closed() && !*self.0.cancel.borrow()
     }
 
-    pub(crate) fn open_shell(
+    pub fn open_shell(
         &self,
         size: Size,
         history: u32,
@@ -853,7 +846,7 @@ impl SshConnection {
                                 .iter()
                                 .any(|byte| matches!(byte, b'/' | 0));
                         SftpEntry {
-                            name: filename.to_string(),
+                            name: filename,
                             path: safe_basename
                                 .then(|| String::from_utf8(entry.path().as_bytes().to_vec()).ok())
                                 .flatten(),
@@ -879,9 +872,9 @@ impl SshConnection {
         })
     }
 
-    pub fn rename_entry(&self, parent: String, old: String, new: String) -> Result<()> {
-        let source = remote_child(&parent, &old)?;
-        let target = remote_child(&parent, &new)?;
+    pub fn rename_entry(&self, parent: &str, old: &str, new: &str) -> Result<()> {
+        let source = remote_child(parent, old)?;
+        let target = remote_child(parent, new)?;
         ensure!(source != target, "Enter a different SFTP entry name");
         runtime()?.block_on(async {
             timeout(DEADLINE, async {
@@ -899,8 +892,8 @@ impl SshConnection {
         })
     }
 
-    pub fn delete_entry(&self, parent: String, name: String) -> Result<()> {
-        let path = remote_child(&parent, &name)?;
+    pub fn delete_entry(&self, parent: &str, name: &str) -> Result<()> {
+        let path = remote_child(parent, name)?;
         runtime()?.block_on(async {
             timeout(DEADLINE, async {
                 let sftp = self.sftp().await?;
@@ -925,13 +918,13 @@ impl SshConnection {
         })
     }
 
-    pub fn delete_directory_tree(&self, parent: String, name: String) -> Result<usize> {
-        remote_child(&parent, &name)?;
+    pub fn delete_directory_tree(&self, parent: &str, name: &str) -> Result<usize> {
+        remote_child(parent, name)?;
         runtime()?.block_on(async {
             let sftp = timeout(DEADLINE, self.sftp()).await??;
             let result = timeout(
                 Duration::from_secs(180),
-                sftp_delete::delete_tree(&sftp, &parent, &name),
+                sftp_delete::delete_tree(&sftp, parent, name),
             )
             .await
             .context("Recursive SFTP deletion timed out. Some entries may have been deleted")?;
@@ -940,8 +933,8 @@ impl SshConnection {
         })
     }
 
-    pub fn create_directory(&self, parent: String, name: String) -> Result<()> {
-        let path = remote_child(&parent, &name)?;
+    pub fn create_directory(&self, parent: &str, name: &str) -> Result<()> {
+        let path = remote_child(parent, name)?;
         runtime()?.block_on(async {
             timeout(DEADLINE, async {
                 let sftp = self.sftp().await?;
@@ -963,46 +956,34 @@ impl SshConnection {
         Ok(SftpSession::new(channel.into_stream()).await?)
     }
 
-    pub fn download_directory(&self, parent: String, name: String, local: PathBuf) -> Result<u64> {
-        self.download_directory_with_progress(parent, name, local, &TransferProgress::default())
-    }
-
     pub fn download_directory_with_progress(
         &self,
-        parent: String,
-        name: String,
-        local: PathBuf,
+        parent: &str,
+        name: &str,
+        local: &Path,
         progress: &TransferProgress,
     ) -> Result<u64> {
         runtime()?.block_on(async {
             let session = timeout(DEADLINE, self.sftp()).await??;
             let result =
-                sftp_transfer::download_tree(&session, &parent, &name, &local, progress).await;
+                sftp_transfer::download_tree(&session, parent, name, local, progress).await;
             let _ = timeout(Duration::from_secs(2), session.close()).await;
             result
         })
-    }
-
-    pub fn upload_directory(&self, source: PathBuf, directory: String) -> Result<u64> {
-        self.upload_directory_with_progress(source, directory, &TransferProgress::default())
     }
 
     pub fn upload_directory_with_progress(
         &self,
-        source: PathBuf,
-        directory: String,
+        source: &Path,
+        directory: &str,
         progress: &TransferProgress,
     ) -> Result<u64> {
         runtime()?.block_on(async {
             let session = timeout(DEADLINE, self.sftp()).await??;
-            let result = sftp_transfer::upload_tree(&session, &source, &directory, progress).await;
+            let result = sftp_transfer::upload_tree(&session, source, directory, progress).await;
             let _ = timeout(Duration::from_secs(2), session.close()).await;
             result
         })
-    }
-
-    pub fn download(&self, remote: String, destination: PathBuf) -> Result<u64> {
-        self.download_with_progress(remote, destination, &TransferProgress::default())
     }
 
     pub fn download_with_progress(
@@ -1011,66 +992,47 @@ impl SshConnection {
         destination: PathBuf,
         progress: &TransferProgress,
     ) -> Result<u64> {
-        let parent = destination
-            .parent()
-            .filter(|path| !path.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let staged = tempfile::NamedTempFile::new_in(parent)?;
-        let bytes = runtime()?.block_on(async {
+        runtime()?.block_on(async {
             let sftp = timeout(DEADLINE, self.sftp()).await??;
             let size = sftp
                 .metadata(&remote)
                 .await
                 .ok()
                 .and_then(|metadata| metadata.size);
-            progress.begin(&remote, size);
-            let mut source = sftp.open(remote).await?;
-            let mut destination = tokio::fs::File::from_std(staged.reopen()?);
-            let mut buffer = vec![0; sftp_transfer::COPY_BUFFER_SIZE];
-            let bytes =
-                sftp_transfer::copy_file(&mut source, &mut destination, &mut buffer, progress)
-                    .await?;
-            destination.flush().await?;
-            source.close().await?;
-            Ok::<_, anyhow::Error>(bytes)
-        })?;
-        staged.persist_noclobber(destination)?;
-        progress.complete();
-        Ok(bytes)
-    }
-
-    pub fn upload(&self, source: PathBuf, directory: String) -> Result<u64> {
-        self.upload_with_progress(source, directory, &TransferProgress::default())
+            sftp_transfer::download_file(
+                &sftp,
+                &remote,
+                size,
+                &destination,
+                &mut vec![0; sftp_transfer::COPY_BUFFER_SIZE],
+                progress,
+            )
+            .await
+        })
     }
 
     pub fn upload_with_progress(
         &self,
-        source: PathBuf,
-        directory: String,
+        source: &Path,
+        directory: &str,
         progress: &TransferProgress,
     ) -> Result<u64> {
         let file_name = source
             .file_name()
             .and_then(|name| name.to_str())
             .context("SFTP upload requires a UTF-8 file name")?;
-        let remote = remote_child(&directory, file_name)?;
+        let remote = remote_child(directory, file_name)?;
         runtime()?.block_on(async {
-            let mut source = tokio::fs::File::open(source).await?;
+            let source = tokio::fs::File::open(source).await?;
             let sftp = timeout(DEADLINE, self.sftp()).await??;
-            progress.begin(&remote, Some(source.metadata().await?.len()));
-            let mut destination = sftp
-                .open_with_flags(
-                    remote,
-                    OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE,
-                )
-                .await?;
-            let mut buffer = vec![0; sftp_transfer::COPY_BUFFER_SIZE];
-            let bytes =
-                sftp_transfer::copy_file(&mut source, &mut destination, &mut buffer, progress)
-                    .await?;
-            destination.close().await?;
-            progress.complete();
-            Ok(bytes)
+            sftp_transfer::upload_file(
+                &sftp,
+                &remote,
+                source,
+                &mut vec![0; sftp_transfer::COPY_BUFFER_SIZE],
+                progress,
+            )
+            .await
         })
     }
 }

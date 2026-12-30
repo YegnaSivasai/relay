@@ -1,4 +1,5 @@
 use super::*;
+use std::time::Instant;
 
 #[test]
 fn command_copy_excludes_git_bash_prompt_header() {
@@ -13,8 +14,12 @@ fn command_copy_excludes_git_bash_prompt_header() {
 }
 
 fn session_from_output(output: &str, history: u32) -> Session {
+    session_from_output_sized(output, history, Size::checked(16, 2).unwrap())
+}
+
+fn session_from_output_sized(output: &str, history: u32, size: Size) -> Session {
     let session = Session::start(
-        Size::checked(16, 2).unwrap(),
+        size,
         history,
         TransportIo {
             reader: Box::new(std::io::Cursor::new(output.as_bytes().to_vec())),
@@ -188,7 +193,8 @@ fn serial_session_exchanges_bytes_over_loopback() -> anyhow::Result<()> {
     let mut peer = serial2::SerialPort::open(peer_port, 115_200)?;
     peer.set_read_timeout(Duration::from_secs(2))?;
     peer.set_write_timeout(Duration::from_secs(2))?;
-    let mut session = Session::open_serial(&port, 115_200, Size::checked(80, 24)?, 200)?;
+    let mut session =
+        Session::open_serial_with_transcript(&port, 115_200, Size::checked(80, 24)?, 200, None)?;
     anyhow::ensure!(
         session.input("relay serial input".into())?,
         "Serial input queue was full"
@@ -238,5 +244,147 @@ fn snapshot_color_runs_keep_inversion_and_reset_between_cells() {
             (0x00ff00, 0x808080),
             (0xe5e5e5, 0),
         ]
+    );
+}
+
+#[test]
+fn cached_snapshot_matches_full_projection_across_alternating_buffers() {
+    let session = session_from_output("first\r\nsecond", 20);
+    let mut buffers = [Vec::new(), Vec::new()];
+    let mut revisions = [None, None];
+    let mut displayed = None;
+    let mut changed = Vec::new();
+    let mut expected = Vec::new();
+    let mut parser = Processor::<StdSyncHandler>::new();
+    for (index, input) in [
+        "",
+        "\x1b[1;1HX",
+        "\x1b[2;1HY",
+        "\x1b[1;2HZ",
+        "\x1b[?25l",
+        "\x1b[?25h",
+        "\x1b[2;1H\r\nnew",
+        "\x1b[?1049hALT",
+        "\x1b[?1049l",
+        "\x1b]4;1;rgb:12/34/56\x07",
+        "\x1b[31mR",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        {
+            let mut state = session.state.lock().unwrap();
+            parser.advance(&mut state.term, input.as_bytes());
+            state.revision += 1;
+        }
+        let slot = index % 2;
+        let view = session
+            .snapshot_cached(displayed, revisions[slot], &mut buffers[slot], &mut changed)
+            .unwrap();
+        let baseline = session.snapshot(None, &mut expected).unwrap();
+        assert_eq!(view, baseline, "step {index}");
+        assert_eq!(buffers[slot], expected, "step {index}");
+        revisions[slot] = Some(view.revision);
+        displayed = Some(view.revision);
+    }
+    session.set_palette(Palette {
+        foreground: Some(0xabcdef),
+        ..Palette::default()
+    });
+    let view = session
+        .snapshot_cached(displayed, revisions[0], &mut buffers[0], &mut changed)
+        .unwrap();
+    assert_eq!(changed.len(), view.rows);
+    session.snapshot(None, &mut expected).unwrap();
+    assert_eq!(buffers[0], expected);
+}
+
+#[test]
+fn cached_snapshot_projects_only_the_changed_row_and_invalidates_on_resize() {
+    let session = session_from_output("abc", 20);
+    let mut cells = Vec::new();
+    let mut rows = Vec::new();
+    let initial = session
+        .snapshot_cached(None, None, &mut cells, &mut rows)
+        .unwrap();
+    assert_eq!(rows.len(), initial.rows);
+    {
+        let mut state = session.state.lock().unwrap();
+        Processor::<StdSyncHandler>::new().advance(&mut state.term, b"d");
+        state.revision += 1;
+    }
+    let next = session
+        .snapshot_cached(
+            Some(initial.revision),
+            Some(initial.revision),
+            &mut cells,
+            &mut rows,
+        )
+        .unwrap();
+    assert_eq!(rows, vec![0]);
+    assert_eq!(cells[3].character, 'd');
+    {
+        let mut state = session.state.lock().unwrap();
+        state.term.resize(Size::checked(8, 4).unwrap());
+        state.revision += 1;
+    }
+    let resized = session
+        .snapshot_cached(
+            Some(next.revision),
+            Some(next.revision),
+            &mut cells,
+            &mut rows,
+        )
+        .unwrap();
+    assert_eq!(rows.len(), resized.rows);
+    let mut expected = Vec::new();
+    session.snapshot(None, &mut expected).unwrap();
+    assert_eq!(cells, expected);
+}
+
+#[test]
+#[ignore = "Run explicitly to measure viewport projection on this machine"]
+fn terminal_projection_benchmark() {
+    const FRAMES: usize = 2_000;
+    let session = session_from_output_sized("init", 100, Size::checked(160, 48).unwrap());
+    let mut full = Vec::new();
+    let mut buffers = [Vec::new(), Vec::new()];
+    let mut revisions = [None, None];
+    let mut displayed = None;
+    let mut rows = Vec::new();
+    let mut parser = Processor::<StdSyncHandler>::new();
+    let (mut full_time, mut cached_time) = (Duration::ZERO, Duration::ZERO);
+    let mut projected = 0;
+    for index in 0..FRAMES {
+        {
+            let mut state = session.state.lock().unwrap();
+            let text = format!("\x1b[12;1HFrame {index:05}");
+            parser.advance(&mut state.term, text.as_bytes());
+            state.revision += 1;
+        }
+        let slot = index % 2;
+        let started = Instant::now();
+        let expected = session.snapshot(None, &mut full).unwrap();
+        full_time += started.elapsed();
+        let started = Instant::now();
+        let actual = session
+            .snapshot_cached(displayed, revisions[slot], &mut buffers[slot], &mut rows)
+            .unwrap();
+        cached_time += started.elapsed();
+        assert_eq!(actual, expected);
+        assert_eq!(buffers[slot], full);
+        projected += rows.len();
+        displayed = Some(actual.revision);
+        revisions[slot] = displayed;
+    }
+    println!(
+        "{FRAMES} sparse frames at 160x48: full projection {:.2} ms, cached projection {:.2} ms; projected rows {projected} / {}",
+        full_time.as_secs_f64() * 1000.,
+        cached_time.as_secs_f64() * 1000.,
+        FRAMES * 48
+    );
+    assert!(
+        projected < FRAMES * 2 + 96,
+        "Sparse updates must reuse unchanged rows"
     );
 }

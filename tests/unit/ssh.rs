@@ -38,7 +38,8 @@ use russh::{
 };
 use russh_sftp::{
     protocol::{
-        Attrs, Data, File, FileAttributes, Handle, Name, SftpHandle, SftpString, Status, StatusCode,
+        Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, SftpHandle, SftpString, Status,
+        StatusCode,
     },
     server::Handler as SftpHandler,
 };
@@ -934,7 +935,7 @@ fn loopback_ssh_shell_forwards_and_sftp() -> Result<()> {
             assert!(!challenge.can_remember);
             assert!(challenge.prompts[0].echo);
             assert!(!challenge.prompts[1].echo);
-            challenge.respond(vec!["label".into(), "123456".into()]);
+            challenge.respond_with_remember(vec!["label".into(), "123456".into()], false);
             Ok::<_, anyhow::Error>(())
         };
         let (connection, _) = tokio::try_join!(login, answer)?;
@@ -1106,14 +1107,15 @@ fn loopback_ssh_shell_forwards_and_sftp() -> Result<()> {
 
     let connection = SshConnection::connect(options(fingerprint))?;
     let transcript = tempfile::NamedTempFile::new()?;
-    let terminal = connection.terminal_with_transcript(
+    let (terminal, _) = connection.open_shell(
         Size::checked(80, 24)?,
         200,
         Some(transcript.reopen()?),
+        false,
     )?;
     assert!(terminal.input("\x1b]7;file://fixture/files/with%20spaces\x07".into())?);
     let report_deadline = Instant::now() + Duration::from_secs(3);
-    while terminal.try_shell_directory().as_deref() != Some("/files/with spaces") {
+    while terminal.try_shell_directory(None).as_deref() != Some("/files/with spaces") {
         ensure!(
             Instant::now() < report_deadline,
             "SSH shell directory did not reach the session"
@@ -1228,44 +1230,56 @@ fn loopback_ssh_shell_forwards_and_sftp() -> Result<()> {
         .context("SFTP listing fixture")?;
     assert_eq!(listing.path, "/files");
     assert_eq!(listing.entries[0].name, "demo.txt");
-    connection.create_directory("/files".into(), "new-folder".into())?;
+    connection.create_directory("/files", "new-folder")?;
     assert!(
         connection
-            .create_directory("/files".into(), "../new-folder".into())
+            .create_directory("/files", "../new-folder")
             .is_err()
     );
-    assert!(
-        connection
-            .create_directory("/files".into(), "denied".into())
-            .is_err()
-    );
+    assert!(connection.create_directory("/files", "denied").is_err());
     let downloaded = directory.path().join("download.txt");
+    let progress = TransferProgress::default();
     assert_eq!(
-        connection.download("/files/demo.txt".into(), downloaded.clone())?,
+        connection.download_with_progress(
+            "/files/demo.txt".into(),
+            downloaded.clone(),
+            &progress
+        )?,
         7
     );
+    let state = progress.snapshot();
+    assert_eq!((state.transferred, state.files_completed), (7, 1));
     assert_eq!(std::fs::read(&downloaded)?, b"fixture");
     assert!(
         connection
-            .download("/files/demo.txt".into(), downloaded.clone())
+            .download_with_progress(
+                "/files/demo.txt".into(),
+                downloaded.clone(),
+                &TransferProgress::default()
+            )
             .is_err()
     );
-    assert_eq!(connection.upload(downloaded.clone(), "/files".into())?, 7);
-    assert!(connection.upload(downloaded, "/files".into()).is_err());
+    assert_eq!(
+        connection.upload_with_progress(&downloaded, "/files", &progress)?,
+        7
+    );
+    let state = progress.snapshot();
+    assert_eq!((state.transferred, state.files_completed), (14, 2));
+    assert!(
+        connection
+            .upload_with_progress(&downloaded, "/files", &TransferProgress::default())
+            .is_err()
+    );
     assert_eq!(files.lock().unwrap()["/files/download.txt"], b"fixture");
     assert!(
         connection
-            .rename_entry("/files".into(), "download.txt".into(), "demo.txt".into())
+            .rename_entry("/files", "download.txt", "demo.txt")
             .is_err()
     );
-    assert!(
-        connection
-            .delete_entry("/files".into(), "..".into())
-            .is_err()
-    );
-    connection.rename_entry("/files".into(), "download.txt".into(), "renamed.txt".into())?;
+    assert!(connection.delete_entry("/files", "..").is_err());
+    connection.rename_entry("/files", "download.txt", "renamed.txt")?;
     assert_eq!(files.lock().unwrap()["/files/renamed.txt"], b"fixture");
-    connection.delete_entry("/files".into(), "renamed.txt".into())?;
+    connection.delete_entry("/files", "renamed.txt")?;
     assert!(!files.lock().unwrap().contains_key("/files/renamed.txt"));
     files.lock().unwrap().extend([
         ("/files/tree".into(), vec![]),
@@ -1277,7 +1291,12 @@ fn loopback_ssh_shell_forwards_and_sftp() -> Result<()> {
     ]);
     let local_tree = tempfile::tempdir()?;
     assert_eq!(
-        connection.download_directory("/files".into(), "tree".into(), local_tree.path().into())?,
+        connection.download_directory_with_progress(
+            "/files",
+            "tree",
+            local_tree.path(),
+            &TransferProgress::default()
+        )?,
         5
     );
     assert_eq!(
@@ -1287,7 +1306,12 @@ fn loopback_ssh_shell_forwards_and_sftp() -> Result<()> {
     assert!(!local_tree.path().join("tree/shortcut").exists());
     assert!(
         connection
-            .download_directory("/files".into(), "tree".into(), local_tree.path().into())
+            .download_directory_with_progress(
+                "/files",
+                "tree",
+                local_tree.path(),
+                &TransferProgress::default()
+            )
             .is_err()
     );
     let source = local_tree.path().join("upload-tree");
@@ -1295,7 +1319,7 @@ fn loopback_ssh_shell_forwards_and_sftp() -> Result<()> {
     std::fs::write(source.join("nested/child.txt"), b"upload")?;
     let progress = TransferProgress::default();
     assert_eq!(
-        connection.upload_directory_with_progress(source, "/files".into(), &progress)?,
+        connection.upload_directory_with_progress(&source, "/files", &progress)?,
         6
     );
     let state = progress.snapshot();
@@ -1313,10 +1337,7 @@ fn loopback_ssh_shell_forwards_and_sftp() -> Result<()> {
         files.lock().unwrap()["/files/upload-tree/nested/child.txt"],
         b"upload"
     );
-    assert_eq!(
-        connection.delete_directory_tree("/files".into(), "tree".into())?,
-        4
-    );
+    assert_eq!(connection.delete_directory_tree("/files", "tree")?, 4);
     assert!(
         files
             .lock()

@@ -54,11 +54,6 @@ impl HostTrust {
         }
     }
 
-    #[cfg(test)]
-    fn parse(text: &str, host: &str) -> Result<Self> {
-        Self::parse_host(text, host, host)
-    }
-
     fn parse_host(text: &str, host: &str, hostname: &str) -> Result<Self> {
         let mut authorities = Vec::new();
         let mut trusted = Vec::new();
@@ -119,54 +114,41 @@ impl HostTrust {
         presented: &PublicKeyOrCertificate,
         prompts: Option<&async_channel::Sender<AuthChallenge>>,
     ) -> Result<()> {
-        if let Self::Tofu {
-            path,
-            endpoint,
-            accepted_once,
-        } = self
-        {
-            let key = presented.public_key();
-            let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
-            if let Some(previous) = accepted_once.as_ref() {
-                ensure!(
-                    previous == &fingerprint,
-                    "SSH host key changed during this connection"
-                );
-                check_saved_key(path, &fingerprint)?;
-                return Ok(());
-            }
-            if check_saved_key(path, &fingerprint)? {
-                *accepted_once = Some(fingerprint);
-                return Ok(());
-            }
-            let decision =
-                confirm_host_key(prompts, endpoint, key.algorithm().as_str(), &fingerprint).await?;
-            match decision {
-                HostKeyDecision::TrustOnce => {
-                    // A concurrent connection may have saved a different key while prompting.
-                    check_saved_key(path, &fingerprint)?;
-                }
-                HostKeyDecision::TrustAndSave => remember_first_key(path, &fingerprint)?,
-            }
-            *accepted_once = Some(fingerprint);
-            return Ok(());
-        }
-        self.verify(presented)
-    }
-
-    pub(super) fn verify(&self, presented: &PublicKeyOrCertificate) -> Result<()> {
         let key = presented.public_key();
         match self {
             Self::Pin(pin) => ensure!(
                 key.fingerprint(HashAlg::Sha256).to_string() == *pin,
                 "SSH host key does not match the pinned fingerprint"
             ),
-            Self::Tofu { path, .. } => {
+            Self::Tofu {
+                path,
+                endpoint,
+                accepted_once,
+            } => {
                 let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
-                ensure!(
-                    check_saved_key(path, &fingerprint)?,
-                    "Unknown SSH host key; explicit confirmation is required"
-                );
+                if let Some(previous) = accepted_once.as_ref() {
+                    ensure!(
+                        previous == &fingerprint,
+                        "SSH host key changed during this connection"
+                    );
+                    check_saved_key(path, &fingerprint)?;
+                } else if !check_saved_key(path, &fingerprint)? {
+                    match confirm_host_key(
+                        prompts,
+                        endpoint,
+                        key.algorithm().as_str(),
+                        &fingerprint,
+                    )
+                    .await?
+                    {
+                        HostKeyDecision::TrustOnce => {
+                            // A concurrent connection may have saved a different key while prompting.
+                            check_saved_key(path, &fingerprint)?;
+                        }
+                        HostKeyDecision::TrustAndSave => remember_first_key(path, &fingerprint)?,
+                    }
+                }
+                *accepted_once = Some(fingerprint);
             }
             Self::KnownHosts {
                 hostname,

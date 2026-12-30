@@ -178,3 +178,64 @@ fn aws_browser_handoff_requires_a_complete_prompted_link() {
         None
     );
 }
+
+#[test]
+fn terminal_queue_coalesces_only_adjacent_safe_events() {
+    use super::{GridPoint, ScrollRequest, TerminalRequest, VecDeque, enqueue_request};
+    let mut pending = VecDeque::new();
+    for _ in 0..10_000 {
+        enqueue_request(
+            &mut pending,
+            TerminalRequest::Scroll(ScrollRequest::Lines(1), None),
+        );
+    }
+    assert_eq!(pending.len(), 1);
+    assert!(matches!(
+        pending.front(),
+        Some(TerminalRequest::Scroll(ScrollRequest::Lines(10_000), None))
+    ));
+    enqueue_request(
+        &mut pending,
+        TerminalRequest::Scroll(ScrollRequest::Lines(-1), None),
+    );
+    assert_eq!(pending.len(), 2);
+    let (reply, _) = async_channel::bounded(1);
+    enqueue_request(&mut pending, TerminalRequest::Copy(false, reply));
+    enqueue_request(
+        &mut pending,
+        TerminalRequest::Scroll(ScrollRequest::Offset(2), None),
+    );
+    enqueue_request(
+        &mut pending,
+        TerminalRequest::Scroll(ScrollRequest::Offset(5), None),
+    );
+    assert_eq!(pending.len(), 4);
+    assert!(matches!(
+        pending.get(2),
+        Some(TerminalRequest::Copy(false, _))
+    ));
+    assert!(matches!(
+        pending.back(),
+        Some(TerminalRequest::Scroll(ScrollRequest::Offset(5), None))
+    ));
+    let first = GridPoint::new(
+        alacritty_terminal::index::Line(0),
+        alacritty_terminal::index::Column(1),
+    );
+    let last = GridPoint::new(
+        alacritty_terminal::index::Line(0),
+        alacritty_terminal::index::Column(2),
+    );
+    enqueue_request(&mut pending, TerminalRequest::Extend(first));
+    enqueue_request(&mut pending, TerminalRequest::Extend(last));
+    assert!(matches!(pending.back(), Some(TerminalRequest::Extend(point)) if *point == last));
+    enqueue_request(
+        &mut pending,
+        TerminalRequest::Scroll(ScrollRequest::Lines(1), Some(last)),
+    );
+    enqueue_request(
+        &mut pending,
+        TerminalRequest::Scroll(ScrollRequest::Lines(1), Some(last)),
+    );
+    assert_eq!(pending.len(), 7);
+}

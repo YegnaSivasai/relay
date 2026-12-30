@@ -5,7 +5,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex, TryLockError, Weak};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(feature = "terminal-diagnostics")]
+use std::time::Instant;
 
 use alacritty_terminal::Term;
 use alacritty_terminal::event::{Event, EventListener};
@@ -85,11 +87,10 @@ struct State {
     revision: u64,
     ended: bool,
     shell_directory: Option<String>,
-    bytes_read: u64,
-    reads: u64,
-    parse_time: Duration,
-    read_time: Duration,
-    lock_wait: Duration,
+    projected_view: Option<Viewport>,
+    row_revisions: Vec<u64>,
+    #[cfg(feature = "terminal-diagnostics")]
+    diagnostics: TerminalDiagnostics,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -101,12 +102,14 @@ pub struct Palette {
     pub ansi: [Option<u32>; 16],
 }
 
+#[cfg(feature = "terminal-diagnostics")]
+#[derive(Clone, Copy, Default)]
 pub struct TerminalDiagnostics {
-    pub pty_bytes_read: f64,
-    pub pty_reads: f64,
-    pub vt_parse_milliseconds: f64,
-    pub pty_read_milliseconds: f64,
-    pub grid_lock_wait_milliseconds: f64,
+    pub bytes_read: u64,
+    pub reads: u64,
+    pub parse_time: Duration,
+    pub read_time: Duration,
+    pub lock_wait: Duration,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -269,10 +272,6 @@ impl Session {
         Ok(terminal)
     }
 
-    pub fn open_serial(port: &str, baud_rate: u32, size: Size, history: u32) -> Result<Self> {
-        Self::open_serial_with_transcript(port, baud_rate, size, history, None)
-    }
-
     pub fn open_serial_with_transcript(
         port: &str,
         baud_rate: u32,
@@ -298,10 +297,6 @@ impl Session {
             },
             transcript,
         )
-    }
-
-    pub fn open_telnet(host: &str, port: u16, size: Size, history: u32) -> Result<Self> {
-        Self::open_telnet_with_transcript(host, port, size, history, None)
     }
 
     pub fn open_telnet_with_transcript(
@@ -358,11 +353,10 @@ impl Session {
             revision: 0,
             ended: false,
             shell_directory: None,
-            bytes_read: 0,
-            reads: 0,
-            parse_time: Duration::ZERO,
-            read_time: Duration::ZERO,
-            lock_wait: Duration::ZERO,
+            projected_view: None,
+            row_revisions: Vec::new(),
+            #[cfg(feature = "terminal-diagnostics")]
+            diagnostics: TerminalDiagnostics::default(),
         }));
         let terminal = Self {
             state,
@@ -400,6 +394,7 @@ impl Session {
                 let mut buffer = [0; 8192];
                 let mut transcript = transcript.map(transcript::Transcript::new);
                 while !interrupted_by_timeout || !closing.load(Ordering::Relaxed) {
+                    #[cfg(feature = "terminal-diagnostics")]
                     let read_started = Instant::now();
                     let count = match reader.read(&mut buffer) {
                         Ok(0) => break,
@@ -416,6 +411,7 @@ impl Session {
                         }
                         Err(_) => break,
                     };
+                    #[cfg(feature = "terminal-diagnostics")]
                     let read_elapsed = read_started.elapsed();
                     if let Some(log) = &mut transcript
                         && let Err(error) = log.record(&buffer[..count])
@@ -426,18 +422,26 @@ impl Session {
                     if let Some(parser) = &mut directory_parser {
                         parser.advance(&mut directory, &buffer[..count]);
                     }
+                    #[cfg(feature = "terminal-diagnostics")]
                     let lock_started = Instant::now();
                     let mut state = reader_state.lock().unwrap();
-                    state.lock_wait += lock_started.elapsed();
-                    state.read_time += read_elapsed;
+                    #[cfg(feature = "terminal-diagnostics")]
+                    {
+                        state.diagnostics.lock_wait += lock_started.elapsed();
+                        state.diagnostics.read_time += read_elapsed;
+                    }
+                    #[cfg(feature = "terminal-diagnostics")]
                     let start = Instant::now();
                     parser.advance(&mut state.term, &buffer[..count]);
-                    state.parse_time += start.elapsed();
+                    #[cfg(feature = "terminal-diagnostics")]
+                    {
+                        state.diagnostics.parse_time += start.elapsed();
+                        state.diagnostics.bytes_read += count as u64;
+                        state.diagnostics.reads += 1;
+                    }
                     if let Some(path) = directory.0.take() {
                         state.shell_directory = Some(path);
                     }
-                    state.bytes_read += count as u64;
-                    state.reads += 1;
                     state.revision += 1;
                     drop(state);
                     let _ = updates.try_send(());
@@ -595,8 +599,13 @@ impl Session {
         self.state.lock().unwrap().term.grid().history_size() as u32
     }
 
-    pub fn try_shell_directory(&self) -> Option<String> {
-        self.state.try_lock().ok()?.shell_directory.clone()
+    pub fn try_shell_directory(&self, previous: Option<&str>) -> Option<String> {
+        let state = self.state.try_lock().ok()?;
+        state
+            .shell_directory
+            .as_ref()
+            .filter(|path| Some(path.as_str()) != previous)
+            .cloned()
     }
 
     pub fn notifications(&self) -> async_channel::Receiver<()> {
@@ -606,6 +615,7 @@ impl Session {
     pub fn set_palette(&self, palette: Palette) {
         let mut state = self.state.lock().unwrap();
         state.palette = palette;
+        state.projected_view = None;
         state.revision += 1;
         let _ = self.updates.try_send(());
     }
@@ -635,15 +645,84 @@ impl Session {
         Ok(Self::snapshot_grid(&state, previous_revision, cells))
     }
 
+    /// Reuse rows in a caller-owned buffer, which can be older than the last displayed frame.
+    /// The terminal damage tracker records changes until this reader consumes them.
+    pub fn snapshot_cached(
+        &self,
+        displayed_revision: Option<u64>,
+        buffer_revision: Option<u64>,
+        cells: &mut Vec<DisplayCell>,
+        changed_rows: &mut Vec<usize>,
+    ) -> Result<Viewport> {
+        use alacritty_terminal::term::TermDamage;
+        let mut state = self.state.lock().map_err(native_error)?;
+        let view = Self::viewport(&state);
+        changed_rows.clear();
+        if displayed_revision == Some(view.revision) {
+            return Ok(view);
+        }
+        if state.projected_view != Some(view) {
+            let previous = state.projected_view;
+            let full = previous.is_none_or(|old| {
+                old.columns != view.columns
+                    || old.rows != view.rows
+                    || old.display_offset != view.display_offset
+                    || old.mode.contains(TermMode::ALT_SCREEN)
+                        != view.mode.contains(TermMode::ALT_SCREEN)
+            });
+            let State {
+                term,
+                row_revisions,
+                ..
+            } = &mut *state;
+            row_revisions.resize(view.rows, view.revision);
+            match term.damage() {
+                TermDamage::Partial(damage) if !full => {
+                    for row in damage {
+                        row_revisions[row.line] = view.revision;
+                    }
+                    // Highlighting depends on the displayed cursor row, even when hidden.
+                    for cursor in [previous.and_then(|old| old.cursor), view.cursor]
+                        .into_iter()
+                        .flatten()
+                    {
+                        if let Some(revision) = row_revisions.get_mut(cursor.0) {
+                            *revision = view.revision;
+                        }
+                    }
+                }
+                _ => row_revisions.fill(view.revision),
+            }
+            term.reset_damage();
+            state.projected_view = Some(view);
+        }
+        let valid = buffer_revision.is_some_and(|revision| revision <= view.revision)
+            && cells.len() == view.columns * view.rows;
+        changed_rows.extend(state.row_revisions.iter().enumerate().filter_map(
+            |(row, &revision)| {
+                (!valid || buffer_revision.is_none_or(|old| old < revision)).then_some(row)
+            },
+        ));
+        Self::project_rows(&state, view, cells, changed_rows.iter().copied());
+        Ok(view)
+    }
+
     fn snapshot_grid(
         state: &State,
         previous_revision: Option<u64>,
         cells: &mut Vec<DisplayCell>,
     ) -> Viewport {
+        let view = Self::viewport(state);
+        if previous_revision != Some(view.revision) {
+            Self::project_rows(state, view, cells, 0..view.rows);
+        }
+        view
+    }
+
+    fn viewport(state: &State) -> Viewport {
         let columns = state.term.columns();
         let rows = state.term.screen_lines();
         let content = state.term.renderable_content();
-        let foreground_color = Color::Named(NamedColor::Foreground);
         let background_color = Color::Named(NamedColor::Background);
         let default_background = rgb(content.colors, background_color, &state.palette);
         let cursor_row = content.cursor.point.line.0 + content.display_offset as i32;
@@ -654,46 +733,6 @@ impl Session {
             content.cursor.point.column.0,
             content.cursor.shape,
         ));
-        if previous_revision != Some(state.revision) {
-            let default_foreground = rgb(content.colors, foreground_color, &state.palette);
-            let visible_cells = columns * rows;
-            if cells.capacity() > visible_cells.saturating_mul(4) {
-                *cells = Vec::with_capacity(visible_cells);
-            } else {
-                cells.clear();
-                cells.reserve(visible_cells);
-            }
-            let mut foreground_cache = (foreground_color, default_foreground);
-            let mut background_cache = (background_color, default_background);
-            for row in 0..rows {
-                let line = Line(row as i32 - content.display_offset as i32);
-                for cell in &state.term.grid()[line][..] {
-                    if cell.fg != foreground_cache.0 {
-                        foreground_cache = (cell.fg, rgb(content.colors, cell.fg, &state.palette));
-                    }
-                    if cell.bg != background_cache.0 {
-                        background_cache = (cell.bg, rgb(content.colors, cell.bg, &state.palette));
-                    }
-                    let (mut foreground, mut background) = (foreground_cache.1, background_cache.1);
-                    if cell.flags.contains(CellFlags::INVERSE) {
-                        std::mem::swap(&mut foreground, &mut background);
-                    }
-                    let mut combining = ['\0'; 4];
-                    for (target, source) in
-                        combining.iter_mut().zip(cell.zerowidth().unwrap_or(&[]))
-                    {
-                        *target = *source;
-                    }
-                    cells.push(DisplayCell {
-                        character: cell.c,
-                        foreground,
-                        background,
-                        flags: cell.flags,
-                        combining,
-                    });
-                }
-            }
-        }
         Viewport {
             revision: state.revision,
             columns,
@@ -712,6 +751,67 @@ impl Session {
                 Color::Named(NamedColor::Cursor),
                 &state.palette,
             ),
+        }
+    }
+
+    fn project_rows(
+        state: &State,
+        view: Viewport,
+        cells: &mut Vec<DisplayCell>,
+        rows: impl Iterator<Item = usize>,
+    ) {
+        let visible_cells = view.columns * view.rows;
+        cells.truncate(visible_cells);
+        if cells.capacity() > visible_cells.saturating_mul(4) {
+            cells.shrink_to(visible_cells);
+        }
+        cells.resize(
+            visible_cells,
+            DisplayCell {
+                character: ' ',
+                foreground: 0,
+                background: 0,
+                flags: CellFlags::empty(),
+                combining: ['\0'; 4],
+            },
+        );
+        let content = state.term.renderable_content();
+        let foreground_color = Color::Named(NamedColor::Foreground);
+        let background_color = Color::Named(NamedColor::Background);
+        let mut foreground_cache = (
+            foreground_color,
+            rgb(content.colors, foreground_color, &state.palette),
+        );
+        let mut background_cache = (background_color, view.background);
+        for row in rows {
+            let line = Line(row as i32 - view.display_offset as i32);
+            let start = row * view.columns;
+            for (target, cell) in cells[start..start + view.columns]
+                .iter_mut()
+                .zip(&state.term.grid()[line][..])
+            {
+                if cell.fg != foreground_cache.0 {
+                    foreground_cache = (cell.fg, rgb(content.colors, cell.fg, &state.palette));
+                }
+                if cell.bg != background_cache.0 {
+                    background_cache = (cell.bg, rgb(content.colors, cell.bg, &state.palette));
+                }
+                let (mut foreground, mut background) = (foreground_cache.1, background_cache.1);
+                if cell.flags.contains(CellFlags::INVERSE) {
+                    std::mem::swap(&mut foreground, &mut background);
+                }
+                let mut combining = ['\0'; 4];
+                for (target, source) in combining.iter_mut().zip(cell.zerowidth().unwrap_or(&[])) {
+                    *target = *source;
+                }
+                *target = DisplayCell {
+                    character: cell.c,
+                    foreground,
+                    background,
+                    flags: cell.flags,
+                    combining,
+                };
+            }
         }
     }
 
@@ -798,15 +898,9 @@ impl Session {
         let _ = self.updates.try_send(());
     }
 
+    #[cfg(feature = "terminal-diagnostics")]
     pub fn diagnostics(&self) -> TerminalDiagnostics {
-        let state = self.state.lock().unwrap();
-        TerminalDiagnostics {
-            pty_bytes_read: state.bytes_read as f64,
-            pty_reads: state.reads as f64,
-            vt_parse_milliseconds: state.parse_time.as_secs_f64() * 1000.0,
-            pty_read_milliseconds: state.read_time.as_secs_f64() * 1000.0,
-            grid_lock_wait_milliseconds: state.lock_wait.as_secs_f64() * 1000.0,
-        }
+        self.state.lock().unwrap().diagnostics
     }
 
     pub fn close(&mut self) {

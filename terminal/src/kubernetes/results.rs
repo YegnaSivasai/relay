@@ -39,11 +39,17 @@ pub(super) fn pod_rows(items: &[Value]) -> Vec<PodRow> {
                 .count();
             let total = pod["spec"]["containers"].as_array().map_or(0, Vec::len);
             let phase = status["phase"].as_str().unwrap_or("Unknown");
-            let reason = container_statuses(pod).find_map(|container| {
-                container
-                    .pointer("/state/waiting/reason")
-                    .and_then(Value::as_str)
-            });
+            let (reason, restarts) =
+                container_statuses(pod).fold((None, 0), |(reason, restarts), container| {
+                    (
+                        reason.or_else(|| {
+                            container
+                                .pointer("/state/waiting/reason")
+                                .and_then(Value::as_str)
+                        }),
+                        restarts + container["restartCount"].as_u64().unwrap_or_default(),
+                    )
+                });
             let display = if metadata["deletionTimestamp"].is_string() {
                 "Terminating"
             } else {
@@ -84,9 +90,7 @@ pub(super) fn pod_rows(items: &[Value]) -> Vec<PodRow> {
                 name: metadata["name"].as_str().unwrap_or("—").into(),
                 ready: format!("{ready}/{total}"),
                 status: display.into(),
-                restarts: container_statuses(pod)
-                    .filter_map(|container| container["restartCount"].as_u64())
-                    .sum(),
+                restarts,
                 age,
                 state,
             }

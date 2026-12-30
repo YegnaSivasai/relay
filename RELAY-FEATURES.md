@@ -140,5 +140,15 @@ Use **Settings > Session logs > Open session logs** to find the `git`, `powershe
 Relay reads from ConPTY on a background thread, coalesces UI updates, and paints the visible grid with GPUI. The scrollback burst fixture measures terminal-core drain time and parsing separately from UI frame timing. See the [evidence pack](CODEX-EVIDENCE.md#observed-checks-and-limits) for local results and their limits.
 
 ```powershell
-cargo run --release --locked -p relay --example burst
+cargo run --release --locked -p relay --example burst --features terminal-diagnostics
 ```
+
+The viewport projection benchmark compares full-grid projection with the cached-row path using identical synthetic terminal edits and alternating display buffers. It checks every result against the full grid and reports elapsed projection time and rows processed. It is deliberately opt-in, not a timing threshold in CI:
+
+```powershell
+cargo test --locked --workspace terminal_projection_benchmark -- --ignored --nocapture
+```
+
+On the local Windows debug build (2026-12-30), the 2,000-frame sparse fixture at 160 by 48 cells projected 2,094 rows instead of 96,000. Full projection took 5,054.59 ms and cached projection took 192.77 ms in that single paired run. Each cached frame matched the full reference.
+
+This isolates CPU-side viewport projection. It does not measure GPU drawing, startup, keyboard-to-screen latency, or performance of a remote SSH connection. For comparable timings, use the same machine, profile, and grid dimensions; release-mode results can be obtained by adding `--release` before the test filter.

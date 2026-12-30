@@ -137,8 +137,9 @@ impl Profile {
                 if visited.len() > 8 {
                     return Err(format!("Excessive SSH jumps in profile '{id}'"));
                 }
-                visited.insert(JumpLogin::route_id(id));
-                ordered.push((JumpLogin::route_id(id), jump.ssh()));
+                let route_id = JumpLogin::route_id(id);
+                visited.insert(route_id.clone());
+                ordered.push((route_id, jump.ssh()));
             }
             hop.route = None;
             ordered.push((id.to_owned(), hop));

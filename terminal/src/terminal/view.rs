@@ -31,8 +31,9 @@ use gpui_kit::*;
 use links::{BrowserRequest, web_link_at};
 use std::{
     cell::{Cell, RefCell},
+    collections::VecDeque,
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -198,49 +199,86 @@ fn retryable_ssh_error(error: &anyhow::Error) -> bool {
     })
 }
 
+// Only merge adjacent operations that have no intervening observable result.
+// Copy, selection initialization, output reads and drag-scrolling are ordering barriers.
+fn enqueue_request(pending: &mut VecDeque<TerminalRequest>, request: TerminalRequest) {
+    match (pending.back_mut(), &request) {
+        (Some(TerminalRequest::Extend(previous)), TerminalRequest::Extend(next)) => {
+            *previous = *next;
+        }
+        (
+            Some(TerminalRequest::Scroll(ScrollRequest::Offset(previous), None)),
+            TerminalRequest::Scroll(ScrollRequest::Offset(next), None),
+        ) => {
+            *previous = *next;
+        }
+        (
+            Some(TerminalRequest::Scroll(ScrollRequest::Lines(previous), None)),
+            TerminalRequest::Scroll(ScrollRequest::Lines(next), None),
+        ) if previous.signum() == next.signum() => {
+            // Scrollback is capped at 25,000 rows; more cannot move further.
+            *previous = previous.saturating_add(*next).clamp(-25_000, 25_000);
+        }
+        _ => pending.push_back(request),
+    }
+}
+
 struct TerminalQueue {
-    requests: async_channel::Sender<TerminalRequest>,
+    requests: Arc<Mutex<VecDeque<TerminalRequest>>>,
+    wake: async_channel::Sender<()>,
     _task: Task<()>,
 }
 
 impl TerminalQueue {
+    fn submit(&self, request: TerminalRequest) {
+        enqueue_request(&mut self.requests.lock().unwrap(), request);
+        let _ = self.wake.try_send(());
+    }
+
     fn new(session: &Arc<Session>, cx: &App) -> (Self, async_channel::Receiver<()>) {
-        let (requests, pending) = async_channel::unbounded();
+        let requests = Arc::new(Mutex::new(VecDeque::new()));
+        let pending = requests.clone();
+        let (wake, ready) = async_channel::bounded(1);
         let (completed, scrolled) = async_channel::bounded(1);
         let output = session.notifications();
         let session = Arc::downgrade(session);
         let task = cx.background_executor().spawn(async move {
-            while let Ok(request) = pending.recv().await {
-                let Some(session) = session.upgrade() else {
-                    break;
-                };
-                match request {
-                    TerminalRequest::Scroll(request, end) => {
-                        match request {
-                            ScrollRequest::Lines(lines) => session.scroll(lines),
-                            ScrollRequest::Offset(offset) => session.scroll_to(offset),
+            while ready.recv().await.is_ok() {
+                loop {
+                    let request = pending.lock().unwrap().pop_front();
+                    let Some(request) = request else { break };
+                    let Some(session) = session.upgrade() else {
+                        return;
+                    };
+                    match request {
+                        TerminalRequest::Scroll(request, end) => {
+                            match request {
+                                ScrollRequest::Lines(lines) => session.scroll(lines),
+                                ScrollRequest::Offset(offset) => session.scroll_to(offset),
+                            }
+                            if let Some(end) = end {
+                                session.extend_selection(end, true);
+                            }
                         }
-                        if let Some(end) = end {
-                            session.extend_selection(end, true);
+                        TerminalRequest::Select(range) => session.select(range),
+                        TerminalRequest::Extend(end) => session.extend_selection(end, false),
+                        TerminalRequest::Output(line, next, copied) => {
+                            let _ = copied.try_send(session.command_result(line, next));
+                        }
+                        TerminalRequest::Copy(clear, copied) => {
+                            let _ = copied.try_send(session.copy_selection(clear));
                         }
                     }
-                    TerminalRequest::Select(range) => session.select(range),
-                    TerminalRequest::Extend(end) => session.extend_selection(end, false),
-                    TerminalRequest::Output(line, next, copied) => {
-                        let _ = copied.try_send(session.command_result(line, next));
+                    if output.is_closed() {
+                        let _ = completed.try_send(());
                     }
-                    TerminalRequest::Copy(clear, copied) => {
-                        let _ = copied.try_send(session.copy_selection(clear));
-                    }
-                }
-                if output.is_closed() {
-                    let _ = completed.try_send(());
                 }
             }
         });
         (
             Self {
                 requests,
+                wake,
                 _task: task,
             },
             scrolled,
@@ -261,6 +299,8 @@ pub struct TerminalView {
     snapshot_dirty: bool,
     snapshot_task: Option<Task<()>>,
     spare_cells: Vec<DisplayCell>,
+    spare_revision: Option<u64>,
+    spare_rows: Vec<usize>,
     initial_size: async_channel::Sender<crate::terminal_core::Size>,
     session: Option<Arc<Session>>,
     ssh: Option<SshConnection>,
@@ -369,6 +409,8 @@ impl TerminalView {
             snapshot_dirty: false,
             snapshot_task: None,
             spare_cells: Vec::new(),
+            spare_revision: None,
+            spare_rows: Vec::new(),
             initial_size,
             session: None,
             ssh: None,
@@ -593,18 +635,22 @@ impl TerminalView {
                         if view
                             .update(cx, |view, cx| {
                                 if let Some(browser) = &view.sftp
-                                    && let Some(path) = view
-                                        .session
-                                        .as_ref()
-                                        .and_then(|session| session.try_shell_directory())
+                                    && let Some(path) = view.session.as_ref().and_then(|session| {
+                                        session
+                                            .try_shell_directory(browser.read(cx).shell_directory())
+                                    })
                                 {
                                     browser.update(cx, |browser, cx| {
                                         browser.shell_directory_changed(path, cx)
                                     });
                                 }
-                                view.snapshot_dirty = true;
-                                if view.snapshot_task.is_none() {
-                                    cx.notify();
+                                // A pending dirty frame already covers this output burst.
+                                // Hidden panes do not render, so avoid repeatedly waking them.
+                                if !view.snapshot_dirty {
+                                    view.snapshot_dirty = true;
+                                    if view.snapshot_task.is_none() {
+                                        cx.notify();
+                                    }
                                 }
                             })
                             .is_err()
@@ -638,9 +684,13 @@ impl TerminalView {
                     while scrolled.recv().await.is_ok() {
                         if view
                             .update(cx, |view, cx| {
-                                view.snapshot_dirty = true;
-                                if view.snapshot_task.is_none() {
-                                    cx.notify();
+                                // A pending dirty frame already covers this output burst.
+                                // Hidden panes do not render, so avoid repeatedly waking them.
+                                if !view.snapshot_dirty {
+                                    view.snapshot_dirty = true;
+                                    if view.snapshot_task.is_none() {
+                                        cx.notify();
+                                    }
                                 }
                             })
                             .is_err()
@@ -764,6 +814,8 @@ impl TerminalView {
         self.snapshot_task = None;
         self.applied_theme = TerminalTheme::default();
         self.spare_cells = Vec::new();
+        self.spare_revision = None;
+        self.spare_rows.clear();
         self.grid.update(cx, |grid, cx| {
             grid.frame = self.frame.clone();
             cx.notify();
@@ -944,34 +996,38 @@ impl TerminalView {
         let revision = self.frame.borrow().viewport.map(|view| view.revision);
         // Preserve the displayed cells for paint and selection while the worker fills the spare.
         let mut cells = std::mem::take(&mut self.spare_cells);
+        let buffer_revision = self.spare_revision.take();
+        let mut rows = std::mem::take(&mut self.spare_rows);
         let highlight = self.profile.color_scheme.is_none();
         let snapshot = cx.background_executor().spawn(async move {
             let session = session.upgrade()?;
             if let Some(palette) = palette {
                 session.set_palette(palette);
             }
-            let result = session.snapshot(revision, &mut cells);
+            let result = session.snapshot_cached(revision, buffer_revision, &mut cells, &mut rows);
             if highlight
                 && let Ok(view) = &result
                 && Some(view.revision) != revision
                 && !view.mode.contains(TermMode::ALT_SCREEN)
             {
                 let colors = theme.palette();
-                for (index, row) in cells.chunks_exact_mut(view.columns).enumerate() {
+                for &index in &rows {
                     if view.cursor.is_none_or(|cursor| cursor.0 != index) {
-                        commands::highlight(row, &colors);
+                        let start = index * view.columns;
+                        commands::highlight(&mut cells[start..start + view.columns], &colors);
                     }
                 }
             }
-            Some((result, cells))
+            Some((result, cells, rows))
         });
         self.snapshot_task = Some(cx.spawn(async move |view, cx| {
-            let Some((result, mut cells)) = snapshot.await else {
+            let Some((result, mut cells, rows)) = snapshot.await else {
                 return;
             };
             let _ = view.update(cx, |view, cx| {
                 view.snapshot_task = None;
                 let mut changed = false;
+                let mut spare_revision = buffer_revision;
                 match result {
                     Ok(viewport) if Some(viewport.revision) != revision => {
                         let mut frame = view.frame.borrow_mut();
@@ -979,6 +1035,7 @@ impl TerminalView {
                             .reanchor_inline_on_resize(&frame, viewport, &cells);
                         frame.viewport = Some(viewport);
                         std::mem::swap(&mut frame.cells, &mut cells);
+                        spare_revision = revision;
                         view.commands.refresh_inline(&mut frame, cx);
                         frame.resolve_command_time();
                         if let Some(url) =
@@ -995,7 +1052,9 @@ impl TerminalView {
                 let visible_cells = view.frame.borrow().cells.len();
                 if cells.capacity() <= visible_cells.saturating_mul(4) {
                     view.spare_cells = cells;
+                    view.spare_revision = spare_revision;
                 }
+                view.spare_rows = rows;
                 if changed || view.snapshot_dirty {
                     cx.notify();
                 }
@@ -1105,7 +1164,7 @@ impl TerminalView {
 
     fn terminal_request(&self, request: TerminalRequest) {
         if let Some(queue) = &self.terminal_queue {
-            let _ = queue.requests.try_send(request);
+            queue.submit(request);
         }
     }
 
@@ -1357,7 +1416,7 @@ impl TerminalView {
             let directory = self
                 .session
                 .as_ref()
-                .and_then(|session| session.try_shell_directory());
+                .and_then(|session| session.try_shell_directory(None));
             self.sftp = Some(cx.new(|cx| SftpBrowser::new(connection, directory, window, cx)));
         }
         if self.sftp_visible {

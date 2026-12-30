@@ -50,10 +50,6 @@ impl AuthChallenge {
         }
     }
 
-    pub fn respond(self, answers: Vec<String>) {
-        self.respond_with_remember(answers, false);
-    }
-
     pub fn respond_with_remember(self, answers: Vec<String>, remember: bool) {
         let _ = self.reply.send(AuthReply {
             host_decision: None,
@@ -145,6 +141,17 @@ async fn interactive_login(
         .context("Keyboard-interactive SSH timed out")?
 }
 
+fn credentials_accepted(status: &AuthResult) -> bool {
+    status.success()
+        || matches!(
+            status,
+            AuthResult::Failure {
+                partial_success: true,
+                ..
+            }
+        )
+}
+
 async fn password_login(
     peer: &mut Handle<Handler>,
     options: &SshOptions,
@@ -165,13 +172,7 @@ async fn password_login(
         if status.success() {
             return Ok(notice);
         }
-        if matches!(
-            status,
-            AuthResult::Failure {
-                partial_success: true,
-                ..
-            }
-        ) {
+        if credentials_accepted(&status) {
             ensure!(
                 options.keyboard_interactive,
                 "The server requires another authentication factor"
@@ -214,14 +215,7 @@ async fn password_login(
         peer.authenticate_password(&options.user, password.as_str()),
     )
     .await??;
-    let accepted = status.success()
-        || matches!(
-            status,
-            AuthResult::Failure {
-                partial_success: true,
-                ..
-            }
-        );
+    let accepted = credentials_accepted(&status);
     if !status.success() {
         ensure!(
             options.keyboard_interactive,
@@ -329,14 +323,7 @@ async fn key_login(
         ),
     )
     .await??;
-    let accepted = status.success()
-        || matches!(
-            status,
-            AuthResult::Failure {
-                partial_success: true,
-                ..
-            }
-        );
+    let accepted = credentials_accepted(&status);
     if !status.success() {
         ensure!(
             options.keyboard_interactive,
