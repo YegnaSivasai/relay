@@ -210,6 +210,18 @@ Paired Windows debug test-process private memory measurements (2026-12-30, neith
 
 Individual SSH transports at 50 sessions also dropped from 120.47 MiB to 19.67 MiB. All sessions returned their expected markers and exited cleanly. Working sets changed little because the previous eager allocation was largely untouched. These are private committed bytes of the test process, not the resident RAM of the full desktop app or its subprocesses. Sequential batches can retain some allocations from earlier batches.
 
+The next ConPTY change replaces dedicated process-exit wait threads with one-shot Windows thread-pool waits. The callback retains the child handle until the wait is disarmed, then closes the pseudoconsole outside the master lock so the existing reader can drain final output. A dedicated waiter remains as a fallback if native registration is unavailable; the blocking read and write paths are unchanged.
+
+Paired Windows debug benchmarks (2026-12-30, with the VTE patch in both builds):
+
+| Sessions | Total threads before | Total threads after | Added threads before → after | Private memory before → after |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 8 | 7 | 3 → 2 | 3.58 → 3.52 MiB |
+| 10 | 35 | 27 | 30 → 20 | 6.23 → 5.76 MiB |
+| 50 | 155 | 108 | 150 → 100 | 17.22 → 15.03 MiB |
+
+Every shell completed the input/output round trip and exited. The Windows pool can retain a few shared threads from preceding batches, which explains why the total process thread count has a different baseline. The remaining two dedicated threads per active local terminal handle blocking ConPTY input and output. These figures exclude the shell and pseudoconsole subprocesses.
+
 ```powershell
 cargo test --locked -p vte --lib
 cargo test --locked -p relay session_scaling_benchmark -- --ignored --nocapture --test-threads=1

@@ -20,6 +20,7 @@ use anyhow::{Result, anyhow};
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
 mod output;
+mod process_wait;
 mod shell_directory;
 pub mod ssh;
 mod telnet;
@@ -242,7 +243,7 @@ impl Session {
         }
         let reader = pair.master.try_clone_reader().map_err(native_error)?;
         let writer = pair.master.take_writer().map_err(native_error)?;
-        let mut child = pair.slave.spawn_command(command).map_err(native_error)?;
+        let child = pair.slave.spawn_command(command).map_err(native_error)?;
         drop(pair.slave);
         let killer = child.clone_killer();
         let terminal = Self::start(
@@ -258,15 +259,7 @@ impl Session {
             },
             transcript,
         )?;
-        let master = Arc::clone(&terminal.master);
-        thread::Builder::new()
-            .name("relay-pty-wait".into())
-            .spawn(move || {
-                let _ = child.wait();
-                let closed = master.lock().unwrap().take();
-                drop(closed);
-            })
-            .map_err(native_error)?;
+        process_wait::wait_for_exit(child, Arc::clone(&terminal.master)).map_err(native_error)?;
         Ok(terminal)
     }
 
@@ -903,8 +896,7 @@ impl Session {
             let master = Arc::clone(&self.master);
             thread::spawn(move || {
                 let _ = killer.kill();
-                let closed = master.lock().unwrap().take();
-                drop(closed);
+                process_wait::close_master(&master);
             });
         }
     }
