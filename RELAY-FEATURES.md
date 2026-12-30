@@ -194,6 +194,23 @@ The follow-up Windows debug benchmark (2026-12-30), run without a concurrent rel
 | All shells opened | 245.6 ms | 97.7 ms |
 | All echo markers received | 789.0 ms | 16.1 ms |
 
-The earlier timing run competed with release compilation, so the timing figures are observations, not a controlled speedup measurement. The thread count confirms removal of the two dedicated SSH I/O threads per session. Memory remains largely dominated by session state: the pinned `vte 0.15.0` parser eagerly allocates a 2 MiB synchronized-update buffer per processor, a candidate for separate allocation profiling and an upstream fix. No parser dependency was modified.
+The earlier timing run competed with release compilation, so the timing figures are observations, not a controlled speedup measurement. The thread count confirms removal of the two dedicated SSH I/O threads per session. That revision's session memory was largely dominated by the pinned `vte 0.15.0` parser's eager 2 MiB synchronized-update buffer per processor. No parser dependency was modified in that round.
 
 The follow-up ConPTY benchmark also verified and closed all 1, 10 and 50 shells. Its 50-session batch reported 155 total test-process threads and 117.42 MiB private committed memory; reducing local terminal thread and allocation overhead remains separate work.
+
+The [local VTE patch](vendor/vte/PATCHES.md) subsequently made synchronized-update allocations demand-driven, retaining at most 64 KiB of reusable capacity after completion and releasing larger buffers. The existing 2 MiB update-size limit and synchronized rendering behavior remain unchanged.
+
+Paired Windows debug test-process private memory measurements (2026-12-30, neither run competing with a release compilation):
+
+| Sessions | Local before | Local after | Shared SSH before | Shared SSH after |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 5.58 MiB | 3.59 MiB | 7.13 MiB | 5.04 MiB |
+| 10 | 26.27 MiB | 6.23 MiB | 26.72 MiB | 6.53 MiB |
+| 50 | 117.45 MiB | 17.18 MiB | 112.80 MiB | 11.96 MiB |
+
+Individual SSH transports at 50 sessions also dropped from 120.47 MiB to 19.67 MiB. All sessions returned their expected markers and exited cleanly. Working sets changed little because the previous eager allocation was largely untouched. These are private committed bytes of the test process, not the resident RAM of the full desktop app or its subprocesses. Sequential batches can retain some allocations from earlier batches.
+
+```powershell
+cargo test --locked -p vte --lib
+cargo test --locked -p relay session_scaling_benchmark -- --ignored --nocapture --test-threads=1
+```

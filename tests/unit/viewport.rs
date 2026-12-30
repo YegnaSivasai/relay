@@ -136,6 +136,30 @@ fn session_from_output_sized(output: &str, history: u32, size: Size) -> Session 
 }
 
 #[test]
+fn synchronized_updates_render_atomically_and_flush_on_session_close() {
+    let (session, _input) = Session::new(Size::checked(16, 2).unwrap(), 0);
+    let mut parser = Processor::<StdSyncHandler>::new();
+    {
+        let mut state = session.state.lock().unwrap();
+        parser.advance(&mut state.term, b"old\x1b[?2026h\rnew");
+    }
+    assert!(session.find_latest("old").is_some());
+    assert!(session.find_latest("new").is_none());
+    {
+        let mut state = session.state.lock().unwrap();
+        parser.advance(&mut state.term, b"\x1b[?2026l");
+    }
+    assert!(session.find_latest("old").is_none());
+    assert!(session.find_latest("new").is_some());
+
+    // EOF must publish pending synchronized output even without an ESU.
+    let ended = session_from_output("old\x1b[?2026h\rnew", 0);
+    assert!(ended.snapshot(None, &mut Vec::new()).unwrap().ended);
+    assert!(ended.find_latest("new").is_some());
+    assert!(ended.find_latest("old").is_none());
+}
+
+#[test]
 fn viewport_reports_cursor_mode_set_by_terminal_output() {
     for (output, expected) in [("\x1b[?1h", true), ("\x1b[?1h\x1b[?1l", false)] {
         let session = session_from_output(output, 0);
