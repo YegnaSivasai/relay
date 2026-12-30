@@ -272,6 +272,7 @@ pub(crate) async fn verify_search(
     for (query, category, label) in [
         ("jump host", Category::Connections, "Saved connections"),
         ("version", Category::About, "Version"),
+        ("midnight ink", Category::Appearance, "Theme"),
         ("wave speed", Category::Appearance, "Active tab animation"),
     ] {
         cx.update(|window, cx| {

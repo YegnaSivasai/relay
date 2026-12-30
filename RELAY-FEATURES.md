@@ -50,7 +50,7 @@ Double-click a word or filename to select it, or drag to select a range. Scroll 
 
 ## Themes, fonts, and colors
 
-- **Settings > Appearance > Theme** offers Dracula Default, GitHub Dark, Gruvbox Light, Miasma Default, and Tomorrow Default. The chosen theme updates the window bars and panes that use the default palette.
+- **Settings > Appearance > Theme** previews the terminal background, text, cursor, and ANSI colors for nine themes. Choose a preview to apply and save the theme for Relay and panes using the default palette. The options include Midnight Ink, Evergreen, Graphite High Contrast, and Paper White.
 - **Settings > Terminal > Font** offers Cascadia Mono, JetBrains Mono, Hack, and Iosevka Fixed. **Font size** changes text size across open panes. The reset size is 14 px. See [bundled font licenses](LICENSE-FONTS).
 - A profile’s `color_scheme` overrides that pane’s palette. Terminal programs supply ANSI color codes. For example, GNU `ls -l --color=auto` shows file-type colors and permission strings.
 

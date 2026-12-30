@@ -1736,6 +1736,39 @@ fn workspace_smoke_test(
     for theme in appearance::TerminalTheme::ALL {
         appearance::apply_theme(theme, cx);
         let colors = &cx.theme().colors;
+        let tokens = &cx.theme().tokens;
+        for button in [
+            tokens.button_primary,
+            tokens.button_primary_hover,
+            tokens.button_primary_active,
+        ] {
+            let ratio =
+                appearance::contrast_ratio(tokens.button_primary_foreground.color, button.color);
+            anyhow::ensure!(
+                ratio >= 4.5,
+                "{} primary button contrast is {ratio}",
+                theme.label()
+            );
+        }
+        for surface in [
+            colors.background,
+            colors.title_bar,
+            colors.popover,
+            colors.secondary_hover,
+        ] {
+            let focus_ratio = appearance::contrast_ratio(colors.ring, surface);
+            let link_ratio = appearance::contrast_ratio(colors.link, surface);
+            anyhow::ensure!(
+                focus_ratio >= 3.,
+                "{} focus ring contrast is {focus_ratio}",
+                theme.label()
+            );
+            anyhow::ensure!(
+                link_ratio >= 4.5,
+                "{} link contrast is {link_ratio}",
+                theme.label()
+            );
+        }
         for status in [colors.danger, colors.warning, colors.success] {
             for surface in [
                 colors.background,

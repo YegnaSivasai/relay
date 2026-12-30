@@ -290,7 +290,7 @@ pub(super) fn run() {
             let terminal_theme = if smoke || workspace_smoke {
                 appearance::TerminalTheme::default()
             } else {
-                preference_path("terminal-theme.json")
+                preference_path(preferences::TERMINAL_THEME_PREFERENCE)
                     .and_then(|path| read_json(&path))
                     .unwrap_or_else(|error| {
                         eprintln!("Could not load terminal theme: {error}");
