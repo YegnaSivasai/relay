@@ -2,9 +2,9 @@
 
 Relay is a native Windows terminal built with Rust, GPUI, and ConPTY. It supports local shells, split panes, saved SSH and EC2 connections, an integrated SFTP browser, and a Kubernetes tab for running read-only `kubectl` commands across selected contexts.
 
-- [Public source](https://github.com/yagnasivasai/relay)
-- [Commit history](https://github.com/yagnasivasai/relay/commits/main/)
-- [Windows releases](https://github.com/yagnasivasai/relay/releases)
+- [Public source](https://github.com/YegnaSivasai/relay)
+- [Commit history](https://github.com/YegnaSivasai/relay/commits/main/)
+- [Windows releases](https://github.com/YegnaSivasai/relay/releases)
 - [Build and run from source](README.md#download-and-run-from-source-on-windows)
 - [Find debug and release executables](README.md#find-and-open-the-built-executable)
 - [Relay features and usage](RELAY-FEATURES.md)
@@ -56,7 +56,7 @@ Token totals sum observed usage increments, deduplicated within each turn. They 
 - Earlier local Windows smoke runs exercised the ConPTY-to-GPUI paint path, pane closure, keyboard focus, tab overflow, and layouts around 620 and 1190 logical pixels at 125% scaling. The current smoke scenario adjusts its requested wide layout to the available display.
 - The loopback SFTP fixtures cover the embedded panel and verify file contents, including files in nested folders. Both EC2 checks are opt-in. The Windows build workflow builds and smoke-tests x64 and ARM64 on their respective runners.
 - An optimized scrollback run on a 25,000-line ASCII history measured a median search time of 127.28 ms before and 115.21 ms after the change, over nine scans per build. This was a local comparison and does not establish a PTY throughput or FPS improvement.
-- Published versions, release notes, and Windows downloads are listed in [GitHub Releases](https://github.com/yagnasivasai/relay/releases).
+- Published versions, release notes, and Windows downloads are listed in [GitHub Releases](https://github.com/YegnaSivasai/relay/releases).
 - A filename and recognizable-token scan of tracked files and local commit history found no matching private key files or common credential markers. This scan cannot establish that the project contains no confidential material. The evidence pack uses fixtures and omits live host details, private keys, and screenshots containing connection data.
 - The optimized `checking` build passed both Windows smoke checks on the first run at 125% scaling, including the 620 px workspace and confirmation that switching themes updates both chrome bars. Formatting and all 99 active workspace tests passed. The earlier keyboard and contrast revision also passed at 100% and 150% on its first runs. Native 200% remains unverified.
 - The accessibility pass added F6 and Shift+F6 focus navigation, a read-only terminal snapshot, keyboard resizing, and clearer control names. Windows UI Automation exposed the focused terminal as a named document. Spoken Narrator output across every panel remains unverified.

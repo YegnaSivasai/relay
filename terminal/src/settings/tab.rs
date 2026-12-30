@@ -349,7 +349,7 @@ fn about_panel(tab: &Entity<SettingsTab>, cx: &App) -> Div {
                                     div()
                                         .body_text(cx)
                                         .text_color(muted)
-                                        .child("Copyright © 2026 yagnasivasai"),
+                                        .child("Copyright © 2026 YegnaSivasai"),
                                 )
                                 .child(
                                     div()
@@ -376,7 +376,7 @@ fn about_panel(tab: &Entity<SettingsTab>, cx: &App) -> Div {
                                                 .label("License")
                                                 .on_click(|_, _, cx| {
                                                     cx.open_url(concat!(
-                                                        "https://github.com/yagnasivasai/relay",
+                                                        "https://github.com/YegnaSivasai/relay",
                                                         "/blob/main/LICENSE"
                                                     ))
                                                 }),

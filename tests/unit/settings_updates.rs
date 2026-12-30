@@ -18,7 +18,7 @@ fn newer_release_links_to_the_matching_windows_download() {
         assert_eq!(
             update.url,
             format!(
-                "https://github.com/yagnasivasai/relay/releases/download/v0.20.0/relay-windows-{arch}-v0.20.0.exe"
+                "https://github.com/YegnaSivasai/relay/releases/download/v0.20.0/relay-windows-{arch}-v0.20.0.exe"
             )
         );
     }
