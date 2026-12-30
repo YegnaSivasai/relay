@@ -13,6 +13,8 @@ use crate::*;
 #[path = "../../../tests/smoke/settings.rs"]
 pub(crate) mod smoke;
 
+pub(crate) const ABOUT_ICON_SIZE: Pixels = px(64.);
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Category {
     #[default]
@@ -303,51 +305,92 @@ fn preference(
 
 fn about_panel(tab: &Entity<SettingsTab>, cx: &App) -> Div {
     let version = updates::installed_version();
+    let channel = updates::release_channel();
     let architecture = updates::architecture();
-    let details = format!("Relay {version}\nWindows {architecture}\nMIT License");
+    let commit = option_env!("RELAY_GIT_COMMIT").unwrap_or("commit unavailable");
+    let build = format!("Version {version} · {channel} · {commit} · Windows {architecture}");
 
-    ui::preference_stack()
-        .child(
-            div()
-                .body_text(cx)
-                .child("A native Windows terminal for local shells, SSH, and SFTP."),
-        )
-        .child(
-            tab.read(cx).option(
-                "Version",
-                ui::setting_row(
-                    cx,
-                    format!("Version {version} · Windows {architecture}"),
-                    "",
-                    ui::button("about-copy-details")
-                        .outline()
-                        .label("Copy details")
-                        .on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(details.clone()));
-                        }),
-                ),
-                cx,
+    let state = tab.read(cx);
+    let muted = cx.theme().muted_foreground;
+    ui::preference_stack().child(
+        div()
+            .flex()
+            .items_start()
+            .gap(ui::space::LG)
+            .py(ui::space::SM)
+            .child(img("relay.png").size(ABOUT_ICON_SIZE).flex_none())
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(ui::space::XS)
+                    .child(div().page_heading(cx).child("Relay"))
+                    .child(
+                        div()
+                            .body_text(cx)
+                            .child("A native Windows terminal for local shells, SSH, and SFTP."),
+                    )
+                    .child(state.option(
+                        "Version",
+                        div().body_text(cx).text_color(muted).child(build),
+                        cx,
+                    ))
+                    .child(
+                        state.option(
+                            "License",
+                            div()
+                                .pt(ui::space::XS)
+                                .flex()
+                                .flex_col()
+                                .gap(ui::space::XS)
+                                .child(
+                                    div()
+                                        .body_text(cx)
+                                        .text_color(muted)
+                                        .child("Copyright © 2026 yagnasivasai"),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_x(ui::space::SM)
+                                        .child(
+                                            div().body_text(cx).text_color(muted).child(
+                                                "Free and open source under the MIT License.",
+                                            ),
+                                        )
+                                        .child(
+                                            ui::button("about-source")
+                                                .link()
+                                                .label("Source code")
+                                                .on_click(|_, _, cx| {
+                                                    cx.open_url(updates::REPOSITORY)
+                                                }),
+                                        )
+                                        .child(
+                                            ui::button("about-license")
+                                                .link()
+                                                .label("License")
+                                                .on_click(|_, _, cx| {
+                                                    cx.open_url(concat!(
+                                                        "https://github.com/yagnasivasai/relay",
+                                                        "/blob/main/LICENSE"
+                                                    ))
+                                                }),
+                                        ),
+                                ),
+                            cx,
+                        ),
+                    )
+                    .child(about_actions(tab, cx)),
             ),
-        )
-        .child(
-            tab.read(cx).option(
-                "License",
-                ui::setting_row(
-                    cx,
-                    "MIT License",
-                    "",
-                    ui::button("about-source")
-                        .outline()
-                        .label("Source code")
-                        .on_click(|_, _, cx| cx.open_url(updates::REPOSITORY)),
-                ),
-                cx,
-            ),
-        )
-        .child(update_row(tab, cx))
+    )
 }
 
-fn update_row(tab: &Entity<SettingsTab>, cx: &App) -> Div {
+fn about_actions(tab: &Entity<SettingsTab>, cx: &App) -> Div {
     let state = tab.read(cx);
     let (status, download) = match &state.updates {
         UpdateStatus::Idle => (None, None),
@@ -382,25 +425,33 @@ fn update_row(tab: &Entity<SettingsTab>, cx: &App) -> Div {
         });
     state.option(
         "Updates",
-        ui::setting_row(
-            cx,
-            div().child("Updates").when_some(status, |row, status| {
-                row.child(
+        div()
+            .flex()
+            .flex_col()
+            .gap(ui::space::XS)
+            .pt(ui::space::XS)
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(ui::space::XS)
+                    .child(
+                        ui::button("about-star")
+                            .outline()
+                            .label("Star Relay on GitHub")
+                            .on_click(|_, _, cx| cx.open_url(updates::REPOSITORY)),
+                    )
+                    .child(check_button)
+                    .children(download),
+            )
+            .when_some(status, |actions, status| {
+                actions.child(
                     div()
                         .caption_text()
                         .text_color(cx.theme().muted_foreground)
                         .child(status),
                 )
             }),
-            "",
-            div()
-                .flex()
-                .flex_wrap()
-                .justify_end()
-                .gap(ui::space::XS)
-                .child(check_button)
-                .children(download),
-        ),
         cx,
     )
 }
@@ -926,7 +977,7 @@ impl Workspace {
             Category::About => about_panel(tab, cx),
         };
         let panel = match category {
-            Category::Appearance | Category::Terminal | Category::SessionLogs | Category::About => {
+            Category::Appearance | Category::Terminal | Category::SessionLogs => {
                 panel_layout::track(panel, Part::SettingsStack(category.label()), cx)
             }
             Category::Connections if jump.is_none() => {
@@ -1013,7 +1064,13 @@ impl Workspace {
                                 .gap(ui::space::SM)
                                 .when(fill_height, |content| content.flex_1().min_h_0())
                                 .when(!fill_height, |content| content.flex_none())
-                                .child(div().page_heading(cx).child(category.label()))
+                                .child(div().page_heading(cx).child(
+                                    if category == Category::About {
+                                        "About and updates"
+                                    } else {
+                                        category.label()
+                                    },
+                                ))
                                 .child(panel)
                                 .map(|page| {
                                     panel_layout::track(
