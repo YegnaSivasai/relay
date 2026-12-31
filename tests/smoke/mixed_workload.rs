@@ -150,9 +150,7 @@ while ([IO.Directory]::Exists($root)) {
         })
         .await?;
         until(cx, "initial SFTP listing settled", |_, cx| {
-            browser
-                .update(cx, |view, cx| load_benchmark_directory(view, cx))
-                .then_some(())
+            browser.update(cx, load_benchmark_directory).then_some(())
         })
         .await?;
         until(cx, "SFTP fixture directory loaded", |_, cx| {
