@@ -26,8 +26,6 @@ const STATE: &[&str] = &[
     "command-tabs.json",
     "command-library-layout.json",
     "kubernetes-view.json",
-    "connection-folder-visibility.json",
-    "hide-empty-connection-folders.json",
 ];
 
 fn document(path: &Path) -> Option<PathBuf> {
@@ -41,7 +39,7 @@ fn document(path: &Path) -> Option<PathBuf> {
     }
 }
 
-fn load_document(path: &Path) -> gpui_kit::Result<Map<String, Value>> {
+pub(crate) fn load_document(path: &Path) -> gpui_kit::Result<Map<String, Value>> {
     match fs::read(path) {
         Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Map::new()),
@@ -74,7 +72,117 @@ fn save_document(path: &Path, values: &Map<String, Value>) -> gpui_kit::Result<(
     atomic_write(path, values)
 }
 
+static MIGRATION: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+pub(crate) fn take_migration_notes() -> Vec<String> {
+    std::mem::take(&mut *MIGRATION.lock().unwrap())
+}
+
 pub(crate) fn migrate_preferences(directory: &Path) -> gpui_kit::Result<()> {
+    let mut notes = MIGRATION.lock().unwrap();
+    if let Err(error) = migrate(directory, &mut notes) {
+        notes.push(format!("Migration incomplete: {error}"));
+        return Err(error);
+    }
+    Ok(())
+}
+
+const VISIBILITY: &str = "hide-empty-default-folder";
+const OLD_FLAGS: &str = "connection-folder-visibility";
+const OLD_HIDE: &str = "hide-empty-connection-folders";
+
+fn convert_visibility(dir: &Path, notes: &mut Vec<String>) -> gpui_kit::Result<()> {
+    let settings = dir.join("settings.json");
+    let state = dir.join("state.json");
+    let mut workspace = load_document(&state)?;
+    let mut prefs = load_document(&settings)?;
+    let archive = dir.join("legacy-preferences");
+    for key in [OLD_FLAGS, OLD_HIDE] {
+        let name = format!("{key}.json");
+        let source = dir.join(&name);
+        let mut candidates = Vec::new();
+        if let Some(value) = workspace.get(key) {
+            candidates.push((false, value.clone()));
+        }
+        if source.is_file() {
+            match serde_json::from_slice(&fs::read(&source)?) {
+                Ok(value) => candidates.push((true, value)),
+                Err(_) => notes.push(format!("{name}: invalid JSON, left in place.")),
+            }
+        }
+        for (standalone, value) in candidates {
+            let hidden = if key == OLD_FLAGS && value.is_object() {
+                let flag = |field: &str| value.get(field).map_or(Some(false), Value::as_bool);
+                flag("hide_empty_ssh")
+                    .zip(flag("hide_empty_ec2"))
+                    .map(|(ssh, ec2)| ssh && ec2)
+            } else if key == OLD_HIDE {
+                value.as_bool()
+            } else {
+                None
+            };
+            let Some(hidden) = hidden else {
+                notes.push(format!("{name}: invalid visibility value, kept original."));
+                continue;
+            };
+            match prefs.get(VISIBILITY) {
+                None if !dir.join("hide-empty-default-folder.json").exists() => {
+                    prefs.insert(VISIBILITY.into(), Value::Bool(hidden));
+                    save_document(&settings, &prefs)?;
+                    notes.push(format!(
+                        "Converted {name} to {VISIBILITY} in settings.json."
+                    ));
+                }
+                Some(Value::Bool(current)) => {
+                    if *current != hidden {
+                        notes.push(format!("{name}: settings.json takes precedence. Original preserved in legacy-preferences."));
+                    }
+                }
+                _ => continue,
+            }
+            fs::create_dir_all(&archive)?;
+            let dest = archive.join(&name);
+            if standalone {
+                if !dest.try_exists()? {
+                    fs::rename(&source, dest)?;
+                }
+            } else {
+                if !dest.try_exists()? {
+                    atomic_write(&dest, &value)?;
+                }
+                if serde_json::from_slice::<Value>(&fs::read(dest)?)? == value {
+                    workspace.remove(key);
+                    save_document(&state, &workspace)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn restore(directory: &Path, name: &str) -> gpui_kit::Result<()> {
+    let _lock = lock_profile(directory)?;
+    let path = directory.join(name);
+    let damaged = fs::read(&path)?;
+    if serde_json::from_slice::<Map<String, Value>>(&damaged).is_ok() {
+        return Err(io::Error::other("File is readable again. Reopen Settings.").into());
+    }
+    let backup: Map<String, Value> =
+        serde_json::from_slice(&fs::read(path.with_extension("json.bak"))?)?;
+    let mut copy = tempfile::NamedTempFile::new_in(directory)?;
+    use io::Write;
+    copy.write_all(&damaged)?;
+    copy.as_file().sync_all()?;
+    copy.persist_noclobber(directory.join(format!(
+            "{name}.damaged-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        )))?;
+    atomic_write(&path, &backup)
+}
+
+fn migrate(directory: &Path, notes: &mut Vec<String>) -> gpui_kit::Result<()> {
     if !directory.try_exists()? {
         return Ok(());
     }
@@ -84,7 +192,10 @@ pub(crate) fn migrate_preferences(directory: &Path) -> gpui_kit::Result<()> {
         let mut values = match load_document(&path) {
             Ok(values) => values,
             Err(error) => {
-                eprintln!("Could not migrate {}: {error}", path.display());
+                notes.push(format!(
+                    "{} could not be read: {error}",
+                    path.file_name().unwrap().to_string_lossy()
+                ));
                 continue;
             }
         };
@@ -97,10 +208,14 @@ pub(crate) fn migrate_preferences(directory: &Path) -> gpui_kit::Result<()> {
             let key = source.file_stem().unwrap().to_str().unwrap();
             let bytes = fs::read(&source)?;
             let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+                notes.push(format!("{name}: invalid JSON, left in place."));
                 continue;
             };
             if let Some(existing) = values.get(key) {
                 if existing != &value {
+                    notes.push(format!(
+                        "{name}: kept the consolidated value and left the original in place."
+                    ));
                     continue;
                 }
             } else {
@@ -110,6 +225,11 @@ pub(crate) fn migrate_preferences(directory: &Path) -> gpui_kit::Result<()> {
         }
         if !imported.is_empty() {
             save_document(&path, &values)?;
+            notes.push(format!(
+                "Imported {} into {}.",
+                imported.len(),
+                path.file_name().unwrap().to_string_lossy()
+            ));
             let archive = directory.join("legacy-preferences");
             fs::create_dir_all(&archive)?;
             for source in imported {
@@ -120,7 +240,7 @@ pub(crate) fn migrate_preferences(directory: &Path) -> gpui_kit::Result<()> {
             }
         }
     }
-    Ok(())
+    convert_visibility(directory, notes)
 }
 
 pub(crate) const COMPACT_MODE_PREFERENCE: &str = "compact-mode.json";

@@ -71,7 +71,40 @@ impl Category {
     }
 }
 
+struct ProfileStatus {
+    notes: Vec<String>,
+    damaged: Vec<(&'static str, bool)>,
+    recording: Result<bool, String>,
+}
+
+impl ProfileStatus {
+    fn load() -> Self {
+        let mut damaged = Vec::new();
+        if let Ok(dir) = storage::directory() {
+            for name in ["settings.json", "state.json"] {
+                if preferences::load_document(&dir.join(name)).is_err() {
+                    let valid = std::fs::read(dir.join(format!("{name}.bak")))
+                        .ok()
+                        .is_some_and(|bytes| {
+                            serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(
+                                &bytes,
+                            )
+                            .is_ok()
+                        });
+                    damaged.push((name, valid));
+                }
+            }
+        }
+        Self {
+            notes: preferences::take_migration_notes(),
+            damaged,
+            recording: session_log::enabled().map_err(|e| e.to_string()),
+        }
+    }
+}
+
 pub(crate) struct SettingsTab {
+    profile: ProfileStatus,
     category: Category,
     updates: UpdateStatus,
     pub(crate) focus: FocusHandle,
@@ -290,6 +323,76 @@ fn save_preference(file: &str, value: &impl serde::Serialize) -> gpui_kit::Resul
     write_json(&directory.join(file), value)
 }
 
+fn profile_notice(tab: &Entity<SettingsTab>, cx: &App) -> Div {
+    let profile = &tab.read(cx).profile;
+    let mut panel = div()
+        .flex()
+        .flex_col()
+        .gap(ui::space::SM)
+        .children(profile.notes.iter().cloned().map(|note| div().child(note)));
+    for &(name, available) in &profile.damaged {
+        if !available {
+            panel=panel.child(div().child(format!("Cannot read {name}. No readable backup found. Repair the file in the profile folder.")));
+            continue;
+        }
+        let target = tab.clone();
+        panel = panel
+            .child(div().child(format!(
+                "Cannot read {name}. Restore the previous copy and keep the damaged original."
+            )))
+            .child(
+                ui::button(name)
+                    .outline()
+                    .label(format!("Restore {name}"))
+                    .on_click(move |_, window, cx| {
+                        let result = storage::directory()
+                            .map_err(Into::into)
+                            .and_then(|dir| preferences::restore(&dir, name));
+                        if result.is_ok() {
+                            target.update(cx, |state, _| {
+                                state.profile.damaged.retain(|(item, _)| *item != name);
+                                state.profile.recording =
+                                    session_log::enabled().map_err(|e| e.to_string());
+                                state.profile.notes.push(format!(
+                                    "Restored {name}. Restart Relay to reload all preferences."
+                                ));
+                            });
+                        }
+                        report(result, window, cx);
+                    }),
+            );
+    }
+    let target = tab.clone();
+    panel
+        .child(
+            ui::button("preferences-folder")
+                .outline()
+                .label("Open folder")
+                .on_click(|_, window, cx| {
+                    report(
+                        storage::directory()
+                            .and_then(|dir| {
+                                std::process::Command::new("explorer.exe")
+                                    .arg(dir)
+                                    .spawn()
+                                    .map(|_| ())
+                            })
+                            .map_err(Into::into),
+                        window,
+                        cx,
+                    );
+                }),
+        )
+        .when(!profile.notes.is_empty(), |panel| {
+            panel.child(ui::button("dismiss-migration").label("Dismiss").on_click(
+                move |_, _, cx| {
+                    target.update(cx, |state, _| state.profile.notes.clear());
+                    cx.refresh_windows();
+                },
+            ))
+        })
+}
+
 fn report(result: gpui_kit::Result<()>, window: &mut Window, cx: &mut App) {
     if let Err(error) = result {
         crate::ui::toast(
@@ -412,7 +515,9 @@ fn about_panel(tab: &Entity<SettingsTab>, cx: &App) -> Div {
     let channel = updates::release_channel();
     let architecture = updates::architecture();
     let commit = option_env!("RELAY_GIT_COMMIT").unwrap_or("commit unavailable");
-    let build = format!("Version {version} Â· {channel} Â· {commit} Â· Windows {architecture}");
+    let build = format!(
+        "Version {version} ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â· {channel} ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â· {commit} ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â· Windows {architecture}"
+    );
 
     let state = tab.read(cx);
     let muted = cx.theme().muted_foreground;
@@ -453,7 +558,7 @@ fn about_panel(tab: &Entity<SettingsTab>, cx: &App) -> Div {
                                     div()
                                         .body_text(cx)
                                         .text_color(muted)
-                                        .child("Copyright Â© 2026 YegnaSivasai"),
+                                        .child("Copyright ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â© 2026 YegnaSivasai"),
                                 )
                                 .child(
                                     div()
@@ -498,7 +603,10 @@ fn about_actions(tab: &Entity<SettingsTab>, cx: &App) -> Div {
     let state = tab.read(cx);
     let (status, download) = match &state.updates {
         UpdateStatus::Idle => (None, None),
-        UpdateStatus::Checking => (Some("Checking GitHubâ€¦".into()), None),
+        UpdateStatus::Checking => (
+            Some("Checking GitHubÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â¦".into()),
+            None,
+        ),
         UpdateStatus::Current => (Some("Relay is up to date.".into()), None),
         UpdateStatus::Failed => (Some("Could not check GitHub. Try again.".into()), None),
         UpdateStatus::Available(update) => {
@@ -759,6 +867,9 @@ impl Workspace {
                         .toolbox
                         .update(cx, |toolbox, cx| toolbox.select(tool, cx));
                 }
+                if category == Category::SessionLogs {
+                    state.profile.recording = session_log::enabled().map_err(|e| e.to_string());
+                }
                 state.navigate(category, jump);
             }),
         }
@@ -808,6 +919,7 @@ impl Workspace {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search settings"));
         let workspace = cx.entity().downgrade();
         let tab = cx.new(|cx| SettingsTab {
+            profile: ProfileStatus::load(),
             search: search.clone(),
             toolbox: cx.new(|cx| Toolbox::new(window, cx)),
             command_library: cx.new(|cx| CommandLibrary::new(workspace, window, cx)),
@@ -837,6 +949,39 @@ impl Workspace {
             cx.notify();
         })
         .detach();
+        let target = tab.downgrade();
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |workspace, cx| {
+            let mut previous = None;
+            loop {
+                executor.timer(std::time::Duration::from_secs(1)).await;
+                let Some(tab) = target.upgrade() else {break};
+                let Ok(watch) = workspace.read_with(cx, |view,cx| {
+                    let state=tab.read(cx);
+                    matches!(view.tabs.get(view.active),Some(WorkspaceTab::Settings(active)) if active==&tab)
+                        && (state.category==Category::SessionLogs || !state.profile.damaged.is_empty())
+                        && state.search.read(cx).value().trim().is_empty()
+                }) else {break};
+                if !watch {previous=None;continue;}
+                let (stamp,update)=executor.spawn(async move {
+                    let stamp=["settings.json","state.json","settings.json.bak","state.json.bak"].map(|name| {
+                        storage::directory().ok().and_then(|dir|std::fs::metadata(dir.join(name)).ok()).map(|m|(m.modified().ok(),m.len()))
+                    });
+                    let update=(previous!=Some(stamp)).then(ProfileStatus::load);
+                    (stamp,update)
+                }).await;
+                previous=Some(stamp);
+                if let Some(update)=update {
+                    let _=workspace.update(cx,|_,cx| {
+                        tab.update(cx,|state,_| {
+                            state.profile.recording=update.recording;
+                            state.profile.damaged=update.damaged;
+                        });
+                        cx.notify();
+                    });
+                }
+            }
+        }).detach();
         self.open_tool_tab(WorkspaceTab::Settings(tab), window, cx);
     }
 
@@ -847,6 +992,8 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let state = tab.read(cx);
+        let recording = state.profile.recording.clone();
+        let show_notice = !state.profile.notes.is_empty() || !state.profile.damaged.is_empty();
         let category = state.category;
         let focus = state.focus.clone();
         let jump = state.jump;
@@ -1088,11 +1235,16 @@ impl Workspace {
                                 tab,
                                 "Record new sessions",
                                 "Recording starts with each new session.",
-                                preference_toggle(
-                                    "Record new sessions",
-                                    session_log::enabled(),
-                                    |enabled, _| session_log::set_enabled(enabled),
-                                ),
+                                preference_toggle("Record new sessions", recording, {
+                                    let tab = tab.clone();
+                                    move |enabled, cx| {
+                                        session_log::set_enabled(enabled)?;
+                                        tab.update(cx, |state, _| {
+                                            state.profile.recording = Ok(enabled)
+                                        });
+                                        Ok(())
+                                    }
+                                }),
                                 cx,
                             ))
                             .child(preference(
@@ -1164,6 +1316,7 @@ impl Workspace {
                                 .gap(ui::space::SM)
                                 .when(fill_height, |content| content.flex_1().min_h_0())
                                 .when(!fill_height, |content| content.flex_none())
+                                .when(show_notice, |page| page.child(profile_notice(tab, cx)))
                                 .child(div().page_heading(cx).child(
                                     if category == Category::About {
                                         "About and updates"

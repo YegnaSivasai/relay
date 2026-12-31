@@ -69,21 +69,7 @@ pub(crate) struct ConnectionFolderEditor {
 }
 
 pub(crate) fn load_default_folder_visibility(path: &std::path::Path) -> bool {
-    #[derive(Default, serde::Deserialize)]
-    struct LegacyVisibility {
-        hide_empty_ssh: bool,
-        hide_empty_ec2: bool,
-    }
-
-    if let Ok(Some(hidden)) = read_json::<Option<bool>>(path) {
-        return hidden;
-    }
-    if let Ok(Some(legacy)) = read_json::<Option<LegacyVisibility>>(
-        &path.with_file_name("connection-folder-visibility.json"),
-    ) {
-        return legacy.hide_empty_ssh && legacy.hide_empty_ec2;
-    }
-    read_json(&path.with_file_name("hide-empty-connection-folders.json")).unwrap_or_default()
+    read_json(path).unwrap_or_default()
 }
 
 mod dialog;

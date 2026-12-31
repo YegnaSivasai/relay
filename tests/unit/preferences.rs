@@ -56,3 +56,50 @@ fn concurrent_updates_preserve_siblings_and_back_up_previous_document() -> gpui_
     assert_eq!(fs::read_to_string(dir.join("settings.json"))?, "broken");
     Ok(())
 }
+
+#[test]
+fn visibility_moves_out_of_state_and_survives_reset() -> gpui_kit::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    fs::write(
+        dir.join("state.json"),
+        r#"{"connection-folder-visibility":{"hide_empty_ssh":true,"hide_empty_ec2":true},"extra":3}"#,
+    )?;
+    fs::write(dir.join("hide-empty-connection-folders.json"), "false")?;
+    let mut notes = Vec::new();
+    super::migrate(dir, &mut notes)?;
+    assert!(notes.iter().any(|note| note.contains("takes precedence")));
+    assert_eq!(load_document(&dir.join("state.json"))?["extra"], 3);
+    assert_eq!(load_document(&dir.join("state.json"))?.len(), 1);
+    fs::remove_file(dir.join("state.json"))?;
+    assert!(read_json::<bool>(
+        &dir.join("hide-empty-default-folder.json")
+    )?);
+    Ok(())
+}
+
+#[test]
+fn recovery_preserves_damage_and_rejects_invalid_or_stale_backups() -> gpui_kit::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    for name in ["settings.json", "state.json"] {
+        let path = dir.join(name);
+        let backup = path.with_extension("json.bak");
+        fs::write(&path, "broken")?;
+        fs::write(&backup, "[]")?;
+        assert!(super::restore(dir, name).is_err());
+        assert_eq!(fs::read(&path)?, b"broken");
+        fs::write(&backup, r#"{"custom":true}"#)?;
+        super::restore(dir, name)?;
+        assert_eq!(load_document(&path)?["custom"], true);
+        assert!(super::restore(dir, name).is_err());
+        assert!(fs::read_dir(dir)?.flatten().any(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(&format!("{name}.damaged-"))
+                && fs::read(entry.path()).unwrap() == b"broken"
+        }));
+    }
+    Ok(())
+}
