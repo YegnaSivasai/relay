@@ -1,5 +1,6 @@
 use crate::terminal_core::{CellFlags, CursorShape, DisplayCell, SearchPattern, Session, Viewport};
 use crate::terminal_font::TerminalTypography;
+use crate::terminal_view::TerminalView;
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::*;
 use std::{cell::RefCell, rc::Rc, sync::Arc};
@@ -395,10 +396,13 @@ impl Frame {
 }
 
 pub struct TerminalOverlay {
+    pub terminal: WeakEntity<TerminalView>,
     pub session: Arc<Session>,
     pub frame: Rc<RefCell<Frame>>,
     pub cursor_visible: bool,
     pub suggestion: Option<SharedString>,
+    #[cfg(all(test, windows))]
+    pub grid: EntityId,
 }
 
 impl Element for TerminalOverlay {
@@ -452,21 +456,37 @@ impl Element for TerminalOverlay {
             frame.requested_size = Some(desired);
             let frame = self.frame.clone();
             let session = Arc::downgrade(&self.session);
-            let pane = window.current_view();
+            let terminal = self.terminal.clone();
+            #[cfg(all(test, windows))]
+            let timing =
+                crate::mixed_workload::trace_resize(self.grid, bounds.size.width, size, cx);
             let resize = cx.background_executor().spawn(async move {
-                if let Some(session) = session.upgrade() {
+                #[cfg(all(test, windows))]
+                let started = std::time::Instant::now();
+                let result = if let Some(session) = session.upgrade() {
                     session.resize(desired.0, desired.1)
                 } else {
                     Ok(())
+                };
+                #[cfg(all(test, windows))]
+                if let Some(timing) = timing {
+                    timing.resize_finished(started);
                 }
+                result
             });
             window
                 .spawn(cx, async move |cx| {
-                    if let Err(error) = resize.await {
-                        eprintln!("Terminal resize: {error}");
-                    }
+                    let resized = match resize.await {
+                        Ok(()) => true,
+                        Err(error) => {
+                            eprintln!("Terminal resize: {error}");
+                            false
+                        }
+                    };
                     frame.borrow_mut().resizing = false;
-                    let _ = cx.update(|_, cx| cx.notify(pane));
+                    let _ = terminal.update(cx, |terminal, cx| {
+                        terminal.finish_resize(&frame, resized, cx);
+                    });
                 })
                 .detach();
         }

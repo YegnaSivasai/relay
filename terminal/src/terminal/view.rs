@@ -1069,6 +1069,24 @@ impl TerminalView {
         self.cursor_timer = None;
     }
 
+    pub(super) fn finish_resize(
+        &mut self,
+        frame: &Rc<RefCell<Frame>>,
+        resized: bool,
+        cx: &mut Context<Self>,
+    ) {
+        // A reconnect can replace the frame while the old PTY is resizing.
+        if !Rc::ptr_eq(&self.frame, frame) {
+            return;
+        }
+        if resized {
+            // Start projecting the resized grid before the next render.
+            self.snapshot_dirty = true;
+            self.request_snapshot(cx);
+        }
+        cx.notify();
+    }
+
     fn request_snapshot(&mut self, cx: &mut Context<Self>) {
         if !self.snapshot_dirty || self.snapshot_task.is_some() {
             return;
@@ -1093,6 +1111,8 @@ impl TerminalView {
         let buffer_revision = self.spare_revision.take();
         let mut rows = std::mem::take(&mut self.spare_rows);
         let highlight = self.profile.color_scheme.is_none();
+        #[cfg(all(test, windows))]
+        let timing = crate::mixed_workload::trace_snapshot(self.grid.entity_id(), cx);
         let snapshot = cx.background_executor().spawn(async move {
             let session = session.upgrade()?;
             if let Some(palette) = palette {
@@ -1111,6 +1131,12 @@ impl TerminalView {
                         commands::highlight(&mut cells[start..start + view.columns], &colors);
                     }
                 }
+            }
+            #[cfg(all(test, windows))]
+            if let (Some((timing, queued)), Ok(view)) = (timing, &result)
+                && Some(view.revision) != revision
+            {
+                timing.snapshot_finished(queued, view);
             }
             Some((result, cells, rows))
         });
@@ -2163,9 +2189,12 @@ impl Render for TerminalView {
                             .cached(StyleRefinement::default().size_full()),
                     )
                     .child(div().absolute().inset_0().child(TerminalOverlay {
+                        terminal: cx.entity().downgrade(),
                         session,
                         frame: self.frame.clone(),
                         cursor_visible: self.cursor_visible,
+                        #[cfg(all(test, windows))]
+                        grid: self.grid.entity_id(),
                         suggestion: if self.focus.is_focused(window)
                             && !self.has_selection()
                             && self.ssh_prompt.is_none()

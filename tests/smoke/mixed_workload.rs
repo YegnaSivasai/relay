@@ -1,3 +1,4 @@
+use crate::terminal_core::{Size, Viewport};
 use crate::{
     Profile, Profiles, Transport, Workspace, app, sftp_browser,
     terminal_element::Frame,
@@ -18,6 +19,7 @@ use std::{
     cell::RefCell,
     collections::HashMap,
     rc::Rc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -266,6 +268,8 @@ while ([IO.Directory]::Exists($root)) {
             report("key echo", &mut keys);
             report("tab switch", &mut switches);
             report("split resize", &mut resizes);
+            let timings = cx.update(|_, cx| cx.global::<PaintProbe>().resizes.take())?;
+            report_resize_stages(&timings);
             cx.background_executor()
                 .timer(Duration::from_millis(250))
                 .await;
@@ -286,6 +290,7 @@ struct PaintedGrid {
 struct PaintProbe {
     grids: RefCell<HashMap<EntityId, PaintedGrid>>,
     pending: RefCell<Option<Sample>>,
+    resizes: RefCell<Vec<[Duration; 6]>>,
 }
 
 impl Global for PaintProbe {}
@@ -301,6 +306,7 @@ struct Sample {
     expected: Expected,
     started: Instant,
     done: async_channel::Sender<Duration>,
+    resize: Option<ResizeTrace>,
 }
 
 enum Expected {
@@ -315,6 +321,84 @@ enum Expected {
         from: Pixels,
         delta: Pixels,
     },
+}
+
+#[derive(Clone)]
+pub(crate) struct ResizeTrace {
+    size: Size,
+    layout: Instant,
+    times: Arc<Mutex<ResizeTimes>>,
+}
+
+#[derive(Default)]
+struct ResizeTimes {
+    worker: Option<(Instant, Instant)>,
+    snapshot: Option<(Instant, Instant)>,
+}
+
+impl ResizeTrace {
+    pub(crate) fn resize_finished(&self, started: Instant) {
+        self.times.lock().unwrap().worker = Some((started, Instant::now()));
+    }
+
+    pub(crate) fn snapshot_finished(&self, queued: Instant, view: &Viewport) {
+        if (view.columns, view.rows)
+            == (usize::from(self.size.columns), usize::from(self.size.rows))
+        {
+            self.times
+                .lock()
+                .unwrap()
+                .snapshot
+                .get_or_insert((queued, Instant::now()));
+        }
+    }
+
+    fn stages(&self, dispatch: Instant, paint: Instant) -> Option<[Duration; 6]> {
+        let times = self.times.lock().unwrap();
+        let (worker, resized) = times.worker?;
+        let (queued, ready) = times.snapshot?;
+        Some([
+            self.layout - dispatch,
+            worker - self.layout,
+            resized - worker,
+            queued.saturating_duration_since(resized),
+            ready - queued,
+            paint - ready,
+        ])
+    }
+}
+
+pub(crate) fn trace_resize(
+    id: EntityId,
+    width: Pixels,
+    size: Size,
+    cx: &App,
+) -> Option<ResizeTrace> {
+    let probe = cx.try_global::<PaintProbe>()?;
+    let mut pending = probe.pending.borrow_mut();
+    let sample = pending.as_mut().filter(|sample| sample.grid == id)?;
+    if let Expected::Resize { from, delta } = sample.expected
+        && (width - from - delta).abs() <= px(6.)
+    {
+        return Some(
+            sample
+                .resize
+                .insert(ResizeTrace {
+                    size,
+                    layout: Instant::now(),
+                    times: Arc::default(),
+                })
+                .clone(),
+        );
+    }
+    None
+}
+
+pub(crate) fn trace_snapshot(id: EntityId, cx: &App) -> Option<(ResizeTrace, Instant)> {
+    let probe = cx.try_global::<PaintProbe>()?;
+    let pending = probe.pending.borrow();
+    let sample = pending.as_ref().filter(|sample| sample.grid == id)?;
+    Some((sample.resize.clone()?, Instant::now()))
 }
 
 pub(crate) fn observe_paint(id: EntityId, frame: &Frame, cx: &App) {
@@ -362,7 +446,15 @@ pub(crate) fn observe_paint(id: EntityId, frame: &Frame, cx: &App) {
         }
     };
     if reached {
-        let _ = sample.done.try_send(sample.started.elapsed());
+        let painted = Instant::now();
+        if let Some(stages) = sample
+            .resize
+            .as_ref()
+            .and_then(|trace| trace.stages(sample.started, painted))
+        {
+            probe.resizes.borrow_mut().push(stages);
+        }
+        let _ = sample.done.try_send(painted - sample.started);
         pending.take();
     }
 }
@@ -405,6 +497,7 @@ where
             expected,
             started: Instant::now(),
             done,
+            resize: None,
         }));
         dispatch(window, cx);
         Ok::<_, anyhow::Error>(())
@@ -513,4 +606,24 @@ fn report(name: &str, samples: &mut [Duration]) {
         percentile(95),
         percentile(100)
     );
+}
+
+fn report_resize_stages(timings: &[[Duration; 6]]) {
+    if timings.is_empty() {
+        return;
+    }
+    for (index, name) in [
+        "drag to layout",
+        "resize worker queue",
+        "PTY and grid resize",
+        "resize to snapshot queue",
+        "snapshot queue and work",
+        "snapshot ready to paint",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut samples: Vec<_> = timings.iter().map(|sample| sample[index]).collect();
+        report(name, &mut samples);
+    }
 }

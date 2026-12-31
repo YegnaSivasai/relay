@@ -183,6 +183,21 @@ Two Windows x64 release runs on Intel UHD Graphics 620 at 60 Hz and 125% scaling
 
 Split resize was the slowest interaction in every phase. The first mixed run showed a longer key-echo tail that the second run did not reproduce. About 3.1 MiB of each upload transferred during the timed samples, and both runs verified the full files afterward. An earlier attempt recorded roughly 250 ms between Windows compositor frames and could not keep the upload active across the sample window. The table uses the two completed runs at the normal display cadence.
 
+#### Split resize profile
+
+The benchmark also reports resize stage timings. In the instrumented idle baseline, the median drag-to-layout time was 15.86 ms, the PTY and grid resize took 0.04 ms, and the completed resize waited 16.45 ms for the next render to queue a snapshot. The snapshot took 0.05 ms from queueing to completion, then waited 17.41 ms for paint.
+
+Relay now queues the snapshot when the resize worker completes. In the follow-up profile, the idle median wait from resize completion to snapshot queueing fell to 2.19 ms. Both optimized runs used the same desktop, workload, and paint endpoint.
+
+| Workload | Before p95 (ms) | After p95 across two runs (ms) |
+| --- | ---: | ---: |
+| Idle | 51.55 | 33.88–35.52 |
+| Output only | 49.40 | 32.19–35.25 |
+| SFTP only | 50.50 | 33.33–34.25 |
+| Output and SFTP | 49.72 | 32.13–33.17 |
+
+One idle resize in the follow-up run took 116.97 ms.
+
 ### Session scaling
 
 The opt-in session scaling benchmarks open 1, 10 and 50 live terminals at 80 by 24 cells with a configured 5,000-line history. The SSH fixture compares independently authenticated transports with channels on a single shared transport, verifies the transport count, and checks input/output on every channel.
