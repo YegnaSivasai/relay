@@ -152,7 +152,7 @@ impl Workspace {
             })
     }
 
-    pub(super) fn connection_groups(&self) -> ProfileGroups<&Profile> {
+    pub(crate) fn connection_groups(&self) -> ProfileGroups<&Profile> {
         let connections = self
             .profiles
             .profiles

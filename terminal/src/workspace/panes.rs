@@ -23,7 +23,11 @@ impl WorkspaceTab {
 
     pub(crate) fn title(&self) -> &str {
         match self {
-            Self::Terminal(tab) => &tab.profile.name,
+            Self::Terminal(tab) => tab
+                .organization
+                .title
+                .as_deref()
+                .unwrap_or(&tab.profile.name),
             Self::Kubernetes(_) => "Kubernetes",
             Self::Broadcast(_) => "SSH broadcast",
             Self::Forwards(_, kube) => forwards::title(*kube),
@@ -36,6 +40,10 @@ impl WorkspaceTab {
             Self::Terminal(tab) => Some(tab),
             _ => None,
         }
+    }
+
+    pub(crate) fn is_pinned(&self) -> bool {
+        self.terminal().is_some_and(|tab| tab.organization.pinned)
     }
 
     /// Tool tabs hold live state in the workspace and are not saved in a layout.
@@ -51,6 +59,26 @@ pub(crate) struct TerminalTab {
     pub(crate) dock: Entity<DockArea>,
     pub(crate) profile: Profile,
     pub(crate) last_focus: Option<FocusHandle>,
+    pub(super) organization: TabOrganization,
+}
+
+impl TerminalTab {
+    pub(super) fn ssh_state(&self, cx: &App) -> Option<terminal_view::SshTabState> {
+        let dock = self.dock.read(cx);
+        dock.layout(DockPlacement::Center)?
+            .panels()
+            .filter_map(|id| dock.panel(id)?.view().downcast::<TerminalView>().ok())
+            .filter_map(|pane| pane.read(cx).ssh_tab_state())
+            .max()
+    }
+}
+
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+pub(super) struct TabOrganization {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) title: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pinned: bool,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -64,6 +92,8 @@ pub(crate) struct SavedTab {
     pub(crate) profile: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) dock: Option<DockAreaState>,
+    #[serde(flatten)]
+    organization: TabOrganization,
 }
 
 const KUBERNETES_TAB_PROFILE: &str = "builtin-kubernetes-dashboard";
@@ -92,7 +122,7 @@ pub(crate) fn terminal_target(
                 && let Some(panel) = dock.panel(id)
             {
                 let handle = panel.focus_handle(cx);
-                if handle.contains_focused(window, cx) {
+                if panel_contains_focus(panel.as_ref(), &handle, window, cx) {
                     focused = Some((node.id(), id, handle));
                 } else if remembered == Some(&handle) {
                     previous = Some((node.id(), id, handle));
@@ -102,6 +132,19 @@ pub(crate) fn terminal_target(
             }
         });
     focused.or(previous).or(first)
+}
+
+fn panel_contains_focus(
+    panel: &dyn gpui_kit::component::dock::BasePanelView,
+    terminal_focus: &FocusHandle,
+    window: &Window,
+    cx: &App,
+) -> bool {
+    terminal_focus.contains_focused(window, cx)
+        || panel
+            .view()
+            .downcast::<TerminalView>()
+            .is_ok_and(|view| view.read(cx).contains_pane_focus(window, cx))
 }
 
 pub(crate) fn legacy_workspace(mut dock: DockAreaState, default: &str) -> SavedWorkspace {
@@ -135,6 +178,7 @@ pub(crate) fn legacy_workspace(mut dock: DockAreaState, default: &str) -> SavedW
                 SavedTab {
                     profile,
                     dock: Some(layout),
+                    organization: TabOrganization::default(),
                 }
             })
             .collect();
@@ -150,6 +194,7 @@ pub(crate) fn legacy_workspace(mut dock: DockAreaState, default: &str) -> SavedW
             tabs: vec![SavedTab {
                 profile: key,
                 dock: Some(dock),
+                organization: TabOrganization::default(),
             }],
         }
     }
@@ -204,10 +249,12 @@ impl Workspace {
                 WorkspaceTab::Terminal(tab) => SavedTab {
                     profile: tab.profile.id.clone(),
                     dock: Some(tab.dock.read(cx).dump(cx)),
+                    organization: tab.organization.clone(),
                 },
                 WorkspaceTab::Kubernetes(_) => SavedTab {
                     profile: KUBERNETES_TAB_PROFILE.into(),
                     dock: None,
+                    organization: TabOrganization::default(),
                 },
                 WorkspaceTab::Broadcast(_)
                 | WorkspaceTab::Forwards(..)
@@ -265,11 +312,21 @@ impl Workspace {
                 dock,
                 profile,
                 last_focus: None,
+                organization: TabOrganization {
+                    title: tab.organization.title.as_deref().and_then(clean_tab_title),
+                    ..tab.organization
+                },
             })));
         }
+        let active = tabs
+            .get(saved.active.min(tabs.len().saturating_sub(1)))
+            .map(WorkspaceTab::id);
+        tabs.sort_by_key(|tab| !tab.is_pinned());
+        self.active = active
+            .and_then(|id| tabs.iter().position(|tab| tab.id() == id))
+            .unwrap_or(0);
         self.tabs = tabs;
         self.tool_returns.clear();
-        self.active = saved.active.min(self.tabs.len().saturating_sub(1));
         self.reveal_active_tab();
         self.focus_active(window, cx);
         if has_kubernetes {
@@ -281,8 +338,10 @@ impl Workspace {
 
     pub(crate) fn remember_focus(&mut self, window: &Window, cx: &App) {
         if let Some(WorkspaceTab::Terminal(tab)) = self.tabs.get_mut(self.active)
-            && let Some((_, _, focus)) = terminal_target(tab.dock.read(cx), window, cx, None)
-            && focus.contains_focused(window, cx)
+            && let dock = tab.dock.read(cx)
+            && let Some((_, id, focus)) = terminal_target(dock, window, cx, None)
+            && let Some(panel) = dock.panel(id)
+            && panel_contains_focus(panel.as_ref(), &focus, window, cx)
         {
             tab.last_focus = Some(focus);
         }
@@ -301,7 +360,7 @@ impl Workspace {
             Some(WorkspaceTab::Terminal(tab)) => tab.last_focus.clone().or_else(|| {
                 terminal_target(tab.dock.read(cx), window, cx, None).map(|(_, _, focus)| focus)
             }),
-            None => None,
+            None => Some(self.launcher_focus.clone()),
         };
         if let Some(focus) = focus {
             focus.focus(window, cx);
@@ -310,9 +369,24 @@ impl Workspace {
 
     pub(crate) fn reveal_active_tab(&self) {
         if self.tabs.get(self.active).is_some() {
-            self.tab_scroll.scroll_to_item(self.active);
+            let (scroll, index) = self.tab_scroll_slot(self.active);
+            scroll.scroll_to_item(index);
         } else {
             self.tab_scroll.set_offset(point(px(0.), px(0.)));
+            self.pinned_tab_scroll.set_offset(point(px(0.), px(0.)));
+        }
+    }
+
+    pub(super) fn pinned_tab_count(&self) -> usize {
+        self.tabs.iter().take_while(|tab| tab.is_pinned()).count()
+    }
+
+    pub(super) fn tab_scroll_slot(&self, index: usize) -> (&ScrollHandle, usize) {
+        let pinned = self.pinned_tab_count();
+        if index < pinned {
+            (&self.pinned_tab_scroll, index)
+        } else {
+            (&self.tab_scroll, index - pinned)
         }
     }
 
@@ -390,15 +464,50 @@ impl Workspace {
         let Some(source) = self.tabs.iter().position(|tab| tab.id() == source) else {
             return;
         };
-        if source == destination || destination >= self.tabs.len() {
+        if source == destination
+            || self
+                .tabs
+                .get(destination)
+                .is_none_or(|tab| tab.is_pinned() != self.tabs[source].is_pinned())
+        {
             return;
         }
         self.animate_tab_reorder(source, destination, cx);
+        self.relocate_tab(source, destination);
+        self.reveal_active_tab();
+        cx.notify();
+    }
+
+    fn relocate_tab(&mut self, source: usize, destination: usize) {
         let tab = self.tabs.remove(source);
         self.tabs.insert(destination, tab);
         self.active = active_after_move(self.active, source, destination);
+    }
+
+    pub(crate) fn toggle_tab_pin(&mut self, id: EntityId, cx: &mut Context<Self>) {
+        let boundary = self.pinned_tab_count();
+        let Some(index) = self.tabs.iter().position(|tab| tab.id() == id) else {
+            return;
+        };
+        let WorkspaceTab::Terminal(tab) = &mut self.tabs[index] else {
+            return;
+        };
+        let destination = boundary - usize::from(tab.organization.pinned);
+        tab.organization.pinned = !tab.organization.pinned;
+        self.tab_reorder = None;
+        self.relocate_tab(index, destination);
         self.reveal_active_tab();
+        if !self.tabs[self.active].is_pinned() && self.tabs[destination].is_pinned() {
+            self.pinned_tab_scroll.scroll_to_item(destination);
+        }
         cx.notify();
+    }
+
+    pub(crate) fn set_tab_title(&mut self, id: EntityId, title: &str, cx: &mut Context<Self>) {
+        if let Some(WorkspaceTab::Terminal(tab)) = self.tabs.iter_mut().find(|tab| tab.id() == id) {
+            tab.organization.title = clean_tab_title(title);
+            cx.notify();
+        }
     }
 
     pub(crate) fn close_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -635,12 +744,18 @@ impl Workspace {
             dock,
             profile,
             last_focus: Some(focus.clone()),
+            organization: TabOrganization::default(),
         })));
         self.new_tab_ripple = appearance::TabAnimation::motion_allowed(cx).then(Instant::now);
         self.reveal_active_tab();
         focus.focus(window, cx);
         cx.notify();
     }
+}
+
+fn clean_tab_title(title: &str) -> Option<String> {
+    let title = title.trim();
+    (!title.is_empty() && !title.chars().any(char::is_control)).then(|| title.to_owned())
 }
 
 #[cfg(test)]

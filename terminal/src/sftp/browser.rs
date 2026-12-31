@@ -10,10 +10,13 @@ use gpui_kit::component::{
 };
 use gpui_kit::{prelude::*, *};
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, Instant},
 };
+
+#[path = "transfers.rs"]
+mod transfers;
+use transfers::{Request, Tray};
 
 fn icon_button(id: impl Into<ElementId>, asset: &'static str, label: &'static str) -> Button {
     ui::button(id)
@@ -134,6 +137,7 @@ pub struct SftpBrowser {
     pending_directory: Option<String>,
     status: Option<SharedString>,
     transfer_result: Option<SharedString>,
+    transfers: Tray,
     task: Option<Task<()>>,
     _input_events: Subscription,
 }
@@ -189,6 +193,7 @@ impl SftpBrowser {
             pending_directory: None,
             status: None,
             transfer_result: None,
+            transfers: Tray::default(),
             task: None,
             _input_events: events,
         };
@@ -271,96 +276,6 @@ impl SftpBrowser {
         }));
     }
 
-    fn transfer<T: Send + 'static>(
-        &mut self,
-        choice: impl Future<Output = gpui_kit::Result<Option<T>>> + 'static,
-        operation: impl FnOnce(SshConnection, T, &TransferProgress) -> gpui_kit::Result<u64>
-        + Send
-        + 'static,
-        refresh: bool,
-        cx: &mut Context<Self>,
-    ) {
-        if self.busy {
-            return;
-        }
-        self.busy = true;
-        self.status = None;
-        self.transfer_result = None;
-        cx.notify();
-        let connection = self.connection.clone();
-        let executor = cx.background_executor().clone();
-        self.task = Some(cx.spawn(async move |browser, cx| {
-            let result = match choice.await {
-                Ok(Some(path)) => {
-                    let progress = TransferProgress::default();
-                    let updates = progress.clone();
-                    let started = Instant::now();
-                    let timer = executor.clone();
-                    let refresh_view = browser.update(cx, |_, cx| cx.spawn(async move |view, cx| {
-                        loop {
-                            let state = updates.snapshot();
-                            let speed = (state.transferred as f64 / started.elapsed().as_secs_f64().max(0.001)) as u64;
-                            let message = if state.file.is_empty() {
-                                "Preparing transfer…".into()
-                            } else {
-                                let progress = match state.file_size {
-                                    Some(size) => format!("{} / {size} bytes", state.file_bytes),
-                                    None => format!("{} bytes", state.file_bytes),
-                                };
-                                format!("{}\n{progress} · {speed} B/s · {} files completed · {} bytes total",
-                                    state.file, state.files_completed, state.transferred)
-                            };
-                            if view.update(cx, |browser, cx| {
-                                browser.transfer_result = Some(message.into());
-                                cx.notify();
-                            }).is_err() { break; }
-                            timer.timer(Duration::from_millis(100)).await;
-                        }
-                    }));
-                    let Ok(refresh_view) = refresh_view else { return };
-                    let result = executor
-                        .spawn(async move { operation(connection, path, &progress)
-                            .map(|bytes| (bytes, progress.snapshot().files_completed)) })
-                        .await
-                        .map(Some);
-                    drop(refresh_view);
-                    result
-                }
-                Ok(None) => Ok(None),
-                Err(error) => Err(error),
-            };
-            let _ = browser.update(cx, |browser, cx| {
-                browser.busy = false;
-                let transferred = matches!(result, Ok(Some(_)));
-                browser.transfer_result = match result {
-                    Ok(Some((bytes, files))) => Some(format!("Transferred {files} files ({bytes} bytes)").into()),
-                    Ok(None) => None,
-                    Err(error) => Some(format!("{error:#}").into()),
-                };
-                #[cfg(windows)]
-                if let Some(pending) = browser.pending_download.take()
-                    && transferred
-                    && let Some(prepared) = &mut browser.prepared_downloads
-                {
-                    prepared.files.push(pending.local.clone());
-                    prepared.sources.insert(pending.remote, pending.local.clone());
-                    if let Some(drag) = pending.drag {
-                        let directory = prepared.directory.clone();
-                        browser.begin_native_drag(drag, directory, vec![pending.local], cx);
-                    }
-                }
-                if !browser.apply_pending_directory(cx)
-                    && refresh
-                    && transferred
-                    && let Some(directory) = &browser.directory
-                {
-                    browser.load(directory.path.clone(), cx);
-                }
-                cx.notify();
-            });
-        }));
-    }
-
     #[cfg(windows)]
     fn prepare_download_for(
         &mut self,
@@ -399,32 +314,17 @@ impl SftpBrowser {
                 return;
             }
         };
-        self.pending_download = Some(PendingDownload {
-            local: destination.clone(),
-            remote: entry.path.clone(),
-            drag,
-        });
-        self.transfer(
-            async { Ok(Some(())) },
-            move |connection, (), progress| {
-                let work = tempfile::tempdir_in(directory.path())?;
-                let local = work.path().join(&entry.name);
-                let bytes = if entry.is_directory {
-                    connection.download_directory_with_progress(
-                        &entry.directory,
-                        &entry.name,
-                        work.path(),
-                        progress,
-                    )?
-                } else {
-                    connection.download_with_progress(entry.path, local.clone(), progress)?
-                };
-                std::fs::rename(local, destination)?;
-                Ok(bytes)
+        self.start_transfer(
+            Request::Prepare {
+                entry,
+                directory,
+                destination,
             },
-            false,
             cx,
         );
+        if let Some(pending) = &mut self.pending_download {
+            pending.drag = drag;
+        }
     }
 
     #[cfg(windows)]
@@ -511,12 +411,15 @@ impl SftpBrowser {
             && !name.chars().any(char::is_control))
         .then_some(name);
         let choice = cx.prompt_for_new_path(&directory, safe_name);
-        self.transfer(
-            async move { choice.await? },
-            move |connection, path, progress| {
-                connection.download_with_progress(remote, path, progress)
+        let name = name.to_owned();
+        self.choose_transfer(
+            async move {
+                Ok(choice.await??.map(|destination| Request::Download {
+                    remote,
+                    name,
+                    destination,
+                }))
             },
-            false,
             cx,
         );
     }
@@ -537,12 +440,17 @@ impl SftpBrowser {
             multiple: false,
             prompt: Some("Choose where to save the folder".into()),
         });
-        self.transfer(
-            async move { Ok(choice.await??.and_then(|paths| paths.into_iter().next())) },
-            move |connection, path, progress| {
-                connection.download_directory_with_progress(&parent, &name, &path, progress)
+        self.choose_transfer(
+            async move {
+                Ok(choice
+                    .await??
+                    .and_then(|paths| paths.into_iter().next())
+                    .map(|destination| Request::DownloadFolder {
+                        parent,
+                        name,
+                        destination,
+                    }))
             },
-            false,
             cx,
         );
     }
@@ -732,10 +640,11 @@ impl SftpBrowser {
             cx.notify();
             return;
         }
-        self.transfer(
-            async move { Ok(Some(paths)) },
-            move |connection, paths, progress| upload_paths(&connection, paths, &remote, progress),
-            true,
+        self.start_transfer(
+            Request::Upload {
+                sources: paths.into(),
+                remote,
+            },
             cx,
         );
     }
@@ -754,44 +663,45 @@ impl SftpBrowser {
                 .into(),
             ),
         });
-        self.transfer(
-            async move { Ok(choice.await??.filter(|paths| !paths.is_empty())) },
-            move |connection, sources, progress| {
-                upload_paths(&connection, sources, &remote, progress)
+        self.choose_transfer(
+            async move {
+                Ok(choice
+                    .await??
+                    .filter(|paths| !paths.is_empty())
+                    .map(|paths| Request::Upload {
+                        sources: paths.into(),
+                        remote,
+                    }))
             },
-            true,
             cx,
         );
     }
 }
 
-fn upload_paths(
+fn upload_path(
     connection: &SshConnection,
-    paths: Vec<PathBuf>,
+    source: &Path,
     remote: &str,
     progress: &TransferProgress,
 ) -> gpui_kit::Result<u64> {
-    paths.into_iter().try_fold(0, |bytes, source| {
-        let metadata = std::fs::symlink_metadata(&source)?;
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::MetadataExt;
-            anyhow::ensure!(
-                metadata.file_attributes() & 0x400 == 0,
-                "Cannot upload a Windows reparse point"
-            );
-        }
-        let copied = if metadata.is_dir() {
-            connection.upload_directory_with_progress(&source, remote, progress)
-        } else {
-            anyhow::ensure!(
-                metadata.is_file(),
-                "Select a regular file or folder to upload"
-            );
-            connection.upload_with_progress(&source, remote, progress)
-        }?;
-        Ok(bytes + copied)
-    })
+    let metadata = std::fs::symlink_metadata(source)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        anyhow::ensure!(
+            metadata.file_attributes() & 0x400 == 0,
+            "Cannot upload a Windows reparse point"
+        );
+    }
+    if metadata.is_dir() {
+        connection.upload_directory_with_progress(source, remote, progress)
+    } else {
+        anyhow::ensure!(
+            metadata.is_file(),
+            "Select a regular file or folder to upload"
+        );
+        connection.upload_with_progress(source, remote, progress)
+    }
 }
 
 fn permission_label(mode: u32) -> String {
@@ -935,14 +845,30 @@ impl SftpBrowser {
                 true,
             ),
         ];
+        // The button centers its inner label. Fill that space with a left-aligned row.
+        let content = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(ui::space::XS)
+            .child(
+                Icon::default()
+                    .path(icon)
+                    .size(px(12.))
+                    .flex_none()
+                    .text_color(kind_color),
+            )
+            .child(div().min_w_0().truncate().child(name.clone()));
+        #[cfg(all(test, windows))]
+        let content = gui_test::track_name(content, index, cx);
         let mut entry_name = ui::button(("sftp-entry", index))
             .ghost()
             .xsmall()
             .w_full()
             .min_w_0()
-            .justify_start()
-            .icon(Icon::default().path(icon).text_color(kind_color))
-            .label(name.clone())
+            .accessibility_label(name.clone())
+            .child(content)
             .tooltip(details)
             .disabled(!available || !(entry.directory || entry.file))
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -1181,6 +1107,7 @@ impl Render for SftpBrowser {
                             .disabled(self.busy || self.dragging_downloads)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.prepared_downloads = None;
+                                this.transfers.clear_prepared();
                                 this.transfer_result = None;
                                 cx.notify();
                             })),
@@ -1269,7 +1196,8 @@ impl Render for SftpBrowser {
                         .min_w(px(92.))
                         .flex_1()
                         .child(ui::search(&self.filter, "Filter files")),
-                ),
+                )
+                .child(self.transfer_tray_toggle(cx)),
         );
         let follow = ui::button("sftp-follow-shell")
             .ghost()
@@ -1365,12 +1293,13 @@ impl Render for SftpBrowser {
             let mut breadcrumbs = div()
                 .id("sftp-breadcrumbs")
                 .flex()
+                .items_center()
                 .overflow_x_scroll()
-                .gap(ui::space::XS)
                 .child(
                     ui::button("sftp-root")
                         .ghost()
                         .xsmall()
+                        .flex_none()
                         .label("/")
                         .disabled(self.busy)
                         .on_click(cx.listener(|this, _, _, cx| this.load("/".into(), cx))),
@@ -1385,10 +1314,19 @@ impl Render for SftpBrowser {
                 path.push('/');
                 path.push_str(part);
                 let target = path.clone();
+                if index > 0 {
+                    breadcrumbs = breadcrumbs.child(
+                        div()
+                            .flex_none()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("/"),
+                    );
+                }
                 breadcrumbs = breadcrumbs.child(
                     ui::button(("sftp-ancestor", index))
                         .ghost()
                         .xsmall()
+                        .flex_none()
                         .label(part.to_owned())
                         .disabled(self.busy)
                         .on_click(cx.listener(move |this, _, _, cx| this.load(target.clone(), cx))),
@@ -1468,7 +1406,7 @@ impl Render for SftpBrowser {
                 );
             }
         }
-        panel
+        panel.children(self.transfer_tray(cx))
     }
 }
 

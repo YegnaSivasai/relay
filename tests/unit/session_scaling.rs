@@ -186,13 +186,30 @@ fn local_session_scaling_benchmark() -> Result<()> {
             "ConPTY response marker timed out",
         )?;
         baseline.report("ConPTY", count, startup, start.elapsed())?;
+        // The first sample can include writer workers with a two-second idle lifetime.
+        thread::sleep(Duration::from_secs(2));
+        let idle = Resources::sample()?;
+        println!(
+            "ConPTY: {count} sessions, threads after 3 s idle={} (delta {:+})",
+            idle.threads,
+            idle.threads as isize - baseline.threads as isize,
+        );
         for session in &sessions {
-            ensure!(session.input("exit\r".into())?, "ConPTY exit queue full");
+            ensure!(
+                session.input("echo RELAY^_FINAL & exit\r".into())?,
+                "ConPTY exit queue full"
+            );
         }
         wait_until(
             || sessions.iter().all(|s| s.notifications().is_closed()),
             "ConPTY sessions did not exit",
         )?;
+        ensure!(
+            sessions
+                .iter()
+                .all(|s| s.find_latest("RELAY_FINAL").is_some()),
+            "ConPTY final output was lost on exit"
+        );
         drop(sessions);
         thread::sleep(Duration::from_millis(250));
     }

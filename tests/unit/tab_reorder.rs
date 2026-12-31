@@ -1,4 +1,4 @@
-use super::active_after_move;
+use super::{SavedTab, active_after_move, clean_tab_title};
 
 #[test]
 fn tab_reorder_preserves_active_identity_in_both_directions() {
@@ -19,4 +19,28 @@ fn tab_reorder_preserves_active_identity_in_both_directions() {
             }
         }
     }
+}
+
+#[test]
+fn old_layout_tabs_default_to_unpinned_profile_names() {
+    let old = r#"{"profile":"cmd","dock":null}"#;
+    let tab: SavedTab = serde_json::from_str(old).unwrap();
+    assert!(!tab.organization.pinned);
+    assert!(tab.organization.title.is_none());
+    assert_eq!(serde_json::to_string(&tab).unwrap(), r#"{"profile":"cmd"}"#);
+
+    let edited = r#"{"profile":"cmd","pinned":true,"title":"Daily shell"}"#;
+    let tab: SavedTab = serde_json::from_str(edited).unwrap();
+    assert!(tab.organization.pinned);
+    assert_eq!(tab.organization.title.as_deref(), Some("Daily shell"));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(edited).unwrap(),
+        serde_json::to_value(&tab).unwrap()
+    );
+    assert_eq!(
+        clean_tab_title("  Build shell  ").as_deref(),
+        Some("Build shell")
+    );
+    assert_eq!(clean_tab_title("  "), None);
+    assert_eq!(clean_tab_title("Build\nShell"), None);
 }

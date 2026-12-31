@@ -6,7 +6,7 @@ Relay uses ConPTY on Windows x64 and supports local shells, SSH connections, and
 
 ## Run the Windows release
 
-Download the Windows executable for your processor (x64 or ARM64) from the [Relay releases page](https://github.com/yagnasivasai/relay/releases) and open it. Use **Settings > Connections** to add an SSH login.
+Download the Windows executable for your processor (x64 or ARM64) from the [Relay releases page](https://github.com/YegnaSivasai/relay/releases) and open it. Use **Settings > Connections** to add an SSH login.
 
 ### Open a folder from File Explorer
 
@@ -21,7 +21,7 @@ Install Git for Windows, the Rust MSVC toolchain, Visual Studio C++ Build Tools,
 ### 1. Clone the repository and fetch dependencies
 
 ```bash
-git clone https://github.com/yagnasivasai/relay.git
+git clone https://github.com/YegnaSivasai/relay.git
 cd relay
 cargo fetch --locked
 ```

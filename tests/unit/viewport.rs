@@ -169,6 +169,35 @@ fn viewport_reports_cursor_mode_set_by_terminal_output() {
 }
 
 #[test]
+fn scrollback_navigation_counts_each_occurrence_and_wraps_in_both_directions() {
+    let session = session_from_output("hit hit\r\nother\r\nHIT\r\nhit", 20);
+    let mut results = session
+        .search_scrollback(
+            &crate::terminal_core::SearchPattern::new("Hit", Default::default()).unwrap(),
+            || false,
+            false,
+        )
+        .unwrap();
+    assert_eq!(results.total, 4);
+    for expected in [(1, 0), (0, 0), (-2, 1), (-2, 0), (1, 0)] {
+        assert_eq!(results.current(), Some(expected));
+        results.step(true);
+    }
+    results.step(false);
+    results.step(false);
+    assert_eq!(results.current(), Some((-2, 0)));
+    let mut empty = session
+        .search_scrollback(
+            &crate::terminal_core::SearchPattern::new("missing", Default::default()).unwrap(),
+            || false,
+            false,
+        )
+        .unwrap();
+    empty.step(true);
+    assert_eq!(empty.current(), None);
+}
+
+#[test]
 fn history_search_preserves_combining_marks_and_space_queries() {
     let session = session_from_output("Needle\r\nCafe\u{301}\r\nfoo\r\nbar", 10);
     assert_eq!(session.find_latest("NEEDLE"), Some(2));
@@ -507,5 +536,72 @@ fn terminal_projection_benchmark() {
     assert!(
         projected < FRAMES * 2 + 96,
         "Sparse updates must reuse unchanged rows"
+    );
+}
+
+#[test]
+fn search_options_combine_and_ignore_empty_matches() {
+    use crate::terminal_core::{SearchOptions, SearchPattern};
+    let session = session_from_output_sized(
+        "cat Cat cats cat_1 cat.\r\nCat42 cat3",
+        10,
+        Size::checked(40, 2).unwrap(),
+    );
+    let count = |query, options| {
+        let pattern = SearchPattern::new(query, options).unwrap();
+        session
+            .search_scrollback(&pattern, || false, false)
+            .unwrap()
+            .total
+    };
+    let word = SearchOptions {
+        whole_word: true,
+        ..Default::default()
+    };
+    assert_eq!(count("cat", word), 3);
+    assert_eq!(
+        count(
+            "cat",
+            SearchOptions {
+                match_case: true,
+                ..word
+            }
+        ),
+        2
+    );
+    assert_eq!(count("cat.", Default::default()), 1);
+    let regex = SearchOptions {
+        regex: true,
+        ..word
+    };
+    assert_eq!(count(r"cat\d+", regex), 2);
+    assert_eq!(
+        count(
+            r"cat\d+",
+            SearchOptions {
+                match_case: true,
+                ..regex
+            }
+        ),
+        1
+    );
+    assert_eq!(count("^", regex), 0);
+    assert!(SearchPattern::new("[", regex).is_err());
+}
+
+#[test]
+fn pasted_commands_copy_individually_without_stripping_shell_variables() {
+    let session = session_from_output_sized(
+        "$ echo a\r\necho $HOME\r\na\r\n/home/test\r\n$ ",
+        0,
+        Size::checked(40, 6).unwrap(),
+    );
+    assert_eq!(
+        session.command_result(0, Some(1), false).as_deref(),
+        Some("echo a")
+    );
+    assert_eq!(
+        session.command_result(1, None, true).as_deref(),
+        Some("echo $HOME\na\n/home/test")
     );
 }

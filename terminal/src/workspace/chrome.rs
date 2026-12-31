@@ -2,10 +2,13 @@
 
 use crate::ui::RelayStyle as _;
 use crate::*;
+use gpui_kit::component::{menu::ContextMenuExt as _, tooltip::Tooltip};
+use terminal_view::SshTabState;
 
 #[derive(Clone)]
 struct DraggedTab {
     id: EntityId,
+    pinned: bool,
     title: SharedString,
     scroll: ScrollHandle,
     last_scroll: Option<Instant>,
@@ -16,6 +19,7 @@ pub(crate) struct TabHover {
     target: Option<EntityId>,
     transition: Option<((Pixels, Pixels), Instant)>,
     pub(crate) painted: Rc<Cell<Option<(Pixels, Pixels)>>>,
+    painted_pinned: Rc<Cell<bool>>,
 }
 
 pub(crate) struct TabReorder {
@@ -107,9 +111,11 @@ impl Workspace {
             self.tab_reorder = None;
             return;
         }
+        let (scroll, from_index) = self.tab_scroll_slot(source);
+        let (_, to_index) = self.tab_scroll_slot(destination);
         let (Some(from), Some(to)) = (
-            self.tab_scroll.bounds_for_item(source),
-            self.tab_scroll.bounds_for_item(destination),
+            scroll.bounds_for_item(from_index),
+            scroll.bounds_for_item(to_index),
         ) else {
             return;
         };
@@ -205,24 +211,47 @@ impl Workspace {
         let radius = TAB_RADIUS;
         // Keep the strip line continuous right up to both sides of the active tab.
         let strip_width = (window.viewport_size().width - px(330.)).max(px(0.));
-        let tab_width = px(180.);
-        let overflow = self.tabs.len() > 1 && tab_width * self.tabs.len() as f32 > strip_width;
-        let mut tabs = div()
-            .id("shared-tabs")
-            .role(Role::TabList)
-            .aria_label("Workspace tabs")
-            .flex()
-            .h_full()
-            .min_w_0()
-            .flex_shrink(1.)
-            .max_w(strip_width)
-            .overflow_x_scroll()
-            .track_scroll(&self.tab_scroll);
+        let pinned_count = self.pinned_tab_count();
+        let regular_count = self.tabs.len() - pinned_count;
+        let pinned_limit = if regular_count == 0 {
+            strip_width
+        } else {
+            strip_width * 0.45
+        };
+        let pinned_width = px(132.).min(pinned_limit);
+        let wanted_pinned = pinned_width * pinned_count as f32;
+        let pinned_extent = wanted_pinned.min(pinned_limit);
+        let regular_extent = strip_width - pinned_extent;
+        let regular_width = px(180.);
+        let overflow = self.tabs.len() > 1
+            && (wanted_pinned > pinned_extent
+                || regular_width * regular_count as f32 > regular_extent);
+        let strip = |id, width, scroll: &ScrollHandle| {
+            div()
+                .id(id)
+                .flex()
+                .h_full()
+                .min_w_0()
+                .flex_shrink(0.)
+                .max_w(width)
+                .overflow_x_scroll()
+                .track_scroll(scroll)
+        };
+        let mut pinned_tabs = strip("pinned-tabs", pinned_extent, &self.pinned_tab_scroll);
+        let mut tabs = strip("regular-tabs", regular_extent, &self.tab_scroll);
+        let workspace = cx.weak_entity();
         let hover_target = self.tab_hover.target.filter(|_| reordering.is_none());
         let mut needs_frame = reordering.is_some() || ripple.is_some();
         let mut hover_index = None;
         for (index, tab) in self.tabs.iter().enumerate() {
             let id = tab.id();
+            let pinned = index < pinned_count;
+            let tab_width = if pinned { pinned_width } else { regular_width };
+            let scroll_lane = if pinned {
+                &self.pinned_tab_scroll
+            } else {
+                &self.tab_scroll
+            };
             let label = SharedString::from(tab.title().to_owned());
             if hover_target == Some(id) {
                 hover_index = Some(index);
@@ -264,7 +293,19 @@ impl Workspace {
                 })
                 .and_then(|panel| panel.view().downcast::<TerminalView>().ok());
             let terminal = terminal.as_ref().map(|terminal| terminal.read(cx));
-            let disconnected = terminal.is_some_and(TerminalView::is_disconnected);
+            let ssh_state = tab.terminal().and_then(|tab| tab.ssh_state(cx));
+            let disconnected = terminal.is_some_and(TerminalView::is_disconnected)
+                || ssh_state == Some(SshTabState::Disconnected);
+            let description = match (pinned, ssh_state) {
+                (true, Some(state)) => Some(format!("Pinned · {}", state.label())),
+                (true, None) => Some("Pinned".into()),
+                (false, Some(state)) => Some(state.label().into()),
+                (false, None) if disconnected => Some("Disconnected".into()),
+                _ => None,
+            };
+            let tooltip = description
+                .as_ref()
+                .map(|detail| format!("{label} · {detail}"));
             let reconnect = terminal
                 .filter(|_| animate_tab && !disconnected)
                 .and_then(TerminalView::ssh_reconnected_at)
@@ -282,7 +323,7 @@ impl Workspace {
             } else {
                 cx.theme().ring
             };
-            tabs = tabs.child(
+            let item =
                 // Keep the layout slot still while the tab slides into it.
                 div().flex().h_full().pt(ui::space::XS).flex_none().child(
                     connected_tab(active, surface, if disconnected { accent } else { outline })
@@ -290,7 +331,10 @@ impl Workspace {
                         .role(Role::Tab)
                         .aria_label(label.clone())
                         .aria_selected(active)
-                        .when(disconnected, |tab| tab.aria_description("Disconnected"))
+                        .when_some(description, |tab, description| tab.aria_description(description))
+                        .when_some(tooltip, |tab, tooltip| {
+                            tab.tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+                        })
                         .group("workspace-tab")
                         .relative()
                         .left(offset)
@@ -312,8 +356,10 @@ impl Workspace {
                             let hover = &mut workspace.tab_hover;
                             if update_hover(&mut hover.target, id, *hovered) {
                                 if *hovered {
-                                    hover.transition =
-                                        hover.painted.get().map(|from| (from, Instant::now()));
+                                    hover.transition = (hover.painted_pinned.get() == pinned)
+                                        .then(|| hover.painted.get())
+                                        .flatten()
+                                        .map(|from| (from, Instant::now()));
                                 }
                                 cx.notify();
                             }
@@ -370,14 +416,19 @@ impl Workspace {
                         .on_drag(
                             DraggedTab {
                                 id,
+                                pinned,
                                 title: label,
-                                scroll: self.tab_scroll.clone(),
+                                scroll: scroll_lane.clone(),
                                 last_scroll: None,
                             },
                             |drag, _, _, cx| cx.new(|_| drag.clone()),
                         )
-                        .drag_over::<DraggedTab>(|style, _, _, cx| {
-                            style.bg(cx.theme().tab_active.blend(cx.theme().ring.opacity(0.25)))
+                        .drag_over::<DraggedTab>(move |style, drag, _, cx| {
+                            if drag.pinned == pinned {
+                                style.bg(cx.theme().tab_active.blend(cx.theme().ring.opacity(0.25)))
+                            } else {
+                                style
+                            }
                         })
                         .on_drop(cx.listener(move |workspace, drag: &DraggedTab, _, cx| {
                             workspace.move_tab(drag.id, index, cx);
@@ -391,7 +442,7 @@ impl Workspace {
                                 workspace.close_tab(index, window, cx)
                             }),
                         )
-                        .when(disconnected, |tab| {
+                        .when(disconnected && ssh_state.is_none(), |tab| {
                             tab.child(div().size(spacing.xs).flex_none().rounded_full().bg(accent))
                         })
                         .children(tab.terminal().map(|tab| {
@@ -411,9 +462,14 @@ impl Workspace {
                                 .items_center()
                                 .justify_center()
                                 .child(
-                                    appearance::profile_icon(&tab.profile.transport).size(px(14.)),
+                                    if pinned {
+                                        Icon::default().path("icons/pin.svg")
+                                    } else {
+                                        appearance::profile_icon(&tab.profile.transport)
+                                    }.size(px(14.)),
                                 )
                         }))
+                        .when_some(ssh_state, |tab, state| tab.child(ssh_tab_badge(state, cx)))
                         .child(
                             div()
                                 .id(("title-clip", id))
@@ -424,7 +480,7 @@ impl Workspace {
                                 .track_scroll(&scroll)
                                 .child(title),
                         )
-                        .child(
+                        .when(!pinned || tab_width >= px(104.), |tab| tab.child(
                             div()
                                 .flex_none()
                                 .opacity(if active { 1. } else { 0. })
@@ -446,67 +502,88 @@ impl Workspace {
                                             workspace.close_tab(index, window, cx);
                                         })),
                                 ),
-                        ),
-                ),
-            );
+                        ))
+                        .map(|element| {
+                            if tab.terminal().is_some() {
+                                let workspace = workspace.clone();
+                                element.context_menu(move |menu, _, cx| {
+                                    Self::session_tab_menu(menu, id, &workspace, cx)
+                                }).into_any_element()
+                            } else {
+                                element.into_any_element()
+                            }
+                        }),
+                );
+            if pinned {
+                pinned_tabs = pinned_tabs.child(item);
+            } else {
+                tabs = tabs.child(item);
+            }
         }
         if needs_frame {
             window.request_animation_frame();
         }
         if let Some(index) = hover_index {
-            let scroll = self.tab_scroll.clone();
+            let pinned = index < pinned_count;
+            let (scroll, slot) = self.tab_scroll_slot(index);
+            let scroll = scroll.clone();
             let transition = self.tab_hover.transition.filter(|_| animate_tab);
             let painted = self.tab_hover.painted.clone();
+            let painted_pinned = self.tab_hover.painted_pinned.clone();
             let color = cx.theme().ring.opacity(0.65);
             let active_index = self.active;
-            tabs = tabs.child(
-                canvas(
-                    |_, _, _| (),
-                    move |_, (), window, _| {
-                        let Some(tab) = scroll.bounds_for_item(index) else {
-                            return;
-                        };
-                        let strip = scroll.bounds();
-                        let target = (tab.left() - strip.left(), tab.size.width);
-                        let (left, width) = if let Some(((left, width), started)) = transition {
-                            let progress = (started.elapsed().as_secs_f32() / 0.11).min(1.);
-                            if progress < 1. {
-                                window.request_animation_frame();
-                            }
-                            let eased = 1. - (1. - progress).powi(3);
-                            (
-                                left + (target.0 - left) * eased,
-                                width + (target.1 - width) * eased,
-                            )
-                        } else {
-                            target
-                        };
-                        painted.set(Some((left, width)));
-                        let left = strip.left() + scroll.offset().x + left;
-                        let right = (left + width).min(strip.right());
-                        let left = left.max(strip.left());
-                        // Keep the hover stroke clear of the curved shoulders.
-                        let inset = if index == active_index {
-                            radius
-                        } else {
-                            px(0.)
-                        };
-                        let left = left + inset;
-                        let right = right - inset;
-                        if right > left {
-                            window.paint_quad(fill(
-                                Bounds::new(
-                                    point(left, appearance::tab_effect_y(&strip, px(2.))),
-                                    size(right - left, px(2.)),
-                                ),
-                                color,
-                            ));
+            let underline = canvas(
+                |_, _, _| (),
+                move |_, (), window, _| {
+                    let Some(tab) = scroll.bounds_for_item(slot) else {
+                        return;
+                    };
+                    let strip = scroll.bounds();
+                    let target = (tab.left() - strip.left(), tab.size.width);
+                    let (left, width) = if let Some(((left, width), started)) = transition {
+                        let progress = (started.elapsed().as_secs_f32() / 0.11).min(1.);
+                        if progress < 1. {
+                            window.request_animation_frame();
                         }
-                    },
-                )
-                .absolute()
-                .inset_0(),
-            );
+                        let eased = 1. - (1. - progress).powi(3);
+                        (
+                            left + (target.0 - left) * eased,
+                            width + (target.1 - width) * eased,
+                        )
+                    } else {
+                        target
+                    };
+                    painted.set(Some((left, width)));
+                    painted_pinned.set(pinned);
+                    let left = strip.left() + scroll.offset().x + left;
+                    let right = (left + width).min(strip.right());
+                    let left = left.max(strip.left());
+                    // Keep the hover stroke clear of the curved shoulders.
+                    let inset = if index == active_index {
+                        radius
+                    } else {
+                        px(0.)
+                    };
+                    let left = left + inset;
+                    let right = right - inset;
+                    if right > left {
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                point(left, appearance::tab_effect_y(&strip, px(2.))),
+                                size(right - left, px(2.)),
+                            ),
+                            color,
+                        ));
+                    }
+                },
+            )
+            .absolute()
+            .inset_0();
+            if pinned {
+                pinned_tabs = pinned_tabs.child(underline);
+            } else {
+                tabs = tabs.child(underline);
+            }
         } else {
             self.tab_hover.painted.set(None);
         }
@@ -533,7 +610,18 @@ impl Workspace {
                         .h(px(1.))
                         .bg(outline),
                 )
-                .child(tabs)
+                .child(
+                    div()
+                        .id("shared-tabs")
+                        .role(Role::TabList)
+                        .aria_label("Workspace tabs")
+                        .flex()
+                        .h_full()
+                        .min_w_0()
+                        .flex_none()
+                        .when(pinned_count > 0, |strip| strip.child(pinned_tabs))
+                        .child(tabs),
+                )
                 .child(
                     connections_smoke::track(div(), "launcher", 1, cx)
                         .id("workspace-controls")
@@ -647,6 +735,23 @@ impl Workspace {
                         .gap(ui::space::XS)
                         .px(ui::space::XS)
                         .child(
+                            button(
+                                "quick-switcher",
+                                "Quick switcher",
+                                Icon::new(IconName::Search),
+                            )
+                            .tooltip_with_action(
+                                "Quick switcher",
+                                &OpenQuickSwitcher,
+                                Some("Workspace"),
+                            )
+                            .on_click(cx.listener(
+                                |workspace, _, window, cx| {
+                                    workspace.open_quick_switcher(window, cx);
+                                },
+                            )),
+                        )
+                        .child(
                             button("profiles", "Settings", Icon::new(IconName::Settings)).on_click(
                                 cx.listener(|workspace, _, window, cx| {
                                     workspace.open_settings(window, cx)
@@ -684,6 +789,17 @@ impl Workspace {
                 ),
         )
     }
+}
+
+fn ssh_tab_badge(state: SshTabState, cx: &App) -> Icon {
+    let (icon, color) = match state {
+        SshTabState::Connected => (IconName::CircleCheck, cx.theme().success),
+        SshTabState::Connecting => (IconName::LoaderCircle, cx.theme().muted_foreground),
+        SshTabState::Reconnecting => (IconName::RefreshCw, cx.theme().warning),
+        SshTabState::Disconnected => (IconName::CircleX, cx.theme().danger),
+        SshTabState::AwaitingAction => (IconName::CircleAlert, cx.theme().warning),
+    };
+    Icon::new(icon).size(px(14.)).flex_none().text_color(color)
 }
 
 #[cfg(test)]

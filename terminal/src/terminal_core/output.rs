@@ -10,7 +10,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-const CHUNK_BYTES: usize = 8192;
+pub(super) const CHUNK_BYTES: usize = 8192;
 const BATCH_BYTES: usize = 64 * 1024;
 const BATCH_PACKETS: usize = 32;
 
@@ -60,6 +60,7 @@ impl Output {
         #[cfg(feature = "terminal-diagnostics")]
         let start = Instant::now();
         self.parser.advance(&mut state.term, bytes);
+        state.content_revision += 1;
         #[cfg(feature = "terminal-diagnostics")]
         {
             state.diagnostics.parse_time += start.elapsed();
@@ -87,7 +88,7 @@ impl Drop for Output {
     }
 }
 
-/// Keep the network runtime free of terminal grid locks and synchronous log
+/// Keep the I/O runtime free of terminal grid locks and synchronous log
 /// writes. Idle sessions hold no worker, and bounded batches leave other
 /// sessions an opportunity to parse their output between bursts.
 pub(super) async fn run_async(output: Output, inbound: async_channel::Receiver<bytes::Bytes>) {

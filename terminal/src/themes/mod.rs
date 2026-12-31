@@ -1,13 +1,14 @@
 use crate::profiles::Transport;
-use crate::terminal_core::Palette;
-use gpui_kit::component::{Icon, Theme, ThemeMode};
+use gpui_kit::component::{Icon, Theme, ThemeColor, ThemeMode};
 use gpui_kit::{
     Animation, AnyElement, App, AssetSource, Bounds, Empty, Global, Hsla, IntoElement, Result,
     Rgba, SharedString, Styled, canvas, fill, point, px, rgb, size,
 };
 use std::borrow::Cow;
 
+mod palettes;
 mod tab_effects;
+pub use palettes::TerminalTheme;
 use tab_effects::{tab_flames, tab_lightning};
 
 pub const NEW_TAB: &str = "icons/plus.svg";
@@ -228,6 +229,7 @@ gpui_kit::assets::icon_assets!(
         Link,
         MonitorCloud,
         Pencil,
+        Pin,
         SquareTerminal,
         Terminal,
         Trash,
@@ -332,16 +334,17 @@ fn readable_chrome_text(
     }
 }
 
-fn readable_status(
+fn readable_accent(
     color: gpui_kit::Hsla,
     foreground: gpui_kit::Hsla,
     surfaces: &[gpui_kit::Hsla],
+    minimum: f32,
 ) -> gpui_kit::Hsla {
     for step in 0..=16 {
         let candidate = color.blend(foreground.opacity(step as f32 / 16.));
         if surfaces
             .iter()
-            .all(|surface| contrast_ratio(candidate, *surface) >= 4.5)
+            .all(|surface| contrast_ratio(candidate, *surface) >= minimum)
         {
             return candidate;
         }
@@ -350,22 +353,29 @@ fn readable_status(
 }
 
 pub fn apply_theme(choice: TerminalTheme, cx: &mut App) {
-    let palette = choice.palette();
-    let background = gpui_kit::Hsla::from(rgb(palette.background.unwrap_or(0x282a36)));
-    let foreground = gpui_kit::Hsla::from(rgb(palette.foreground.unwrap_or(0xf8f8f2)));
-    let accent = gpui_kit::Hsla::from(rgb(palette.ansi[4].unwrap_or(0xbd93f9)));
+    let preset = choice.preset();
+    let background = Hsla::from(rgb(preset.background));
+    let foreground = Hsla::from(rgb(preset.foreground));
+    let accent = Hsla::from(rgb(preset.ansi[4]));
     let bar = background.blend(foreground.opacity(CHROME_BAR_TINT));
     let surface = background.blend(foreground.opacity(CHROME_SURFACE_TINT));
     let hover = background.blend(foreground.opacity(CHROME_HOVER_TINT));
     let border = background.blend(foreground.opacity(CHROME_BORDER_TINT));
     let muted = foreground.blend(background.opacity(CHROME_MUTED_TEXT_TINT));
-    let selected_tab = background;
-    let mode = if background.l >= 0.5 {
-        ThemeMode::Light
+    let surfaces = [background, bar, surface, hover, border];
+    let ring = readable_accent(accent, foreground, &surfaces, 3.);
+    let link = readable_accent(accent, foreground, &surfaces, 4.5);
+    let primary_text = primary_foreground(accent);
+    // Tint away from the label so hover and press keep its contrast.
+    let primary_tint = primary_foreground(primary_text);
+    let (mode, base) = if background.l >= 0.5 {
+        (ThemeMode::Light, ThemeColor::light())
     } else {
-        ThemeMode::Dark
+        (ThemeMode::Dark, ThemeColor::dark())
     };
-    Theme::change(mode, None, cx);
+    if !cx.has_global::<Theme>() || Theme::global(cx).mode != mode {
+        Theme::change(mode, None, cx);
+    }
     Theme::update(cx, |theme| {
         theme.radius = crate::ui::tokens::CONTROL_RADIUS;
         theme.radius_lg = crate::ui::tokens::PANEL_RADIUS;
@@ -378,6 +388,8 @@ pub fn apply_theme(choice: TerminalTheme, cx: &mut App) {
         colors.status_bar_border = border;
         colors.border = border;
         colors.input = border;
+        colors.caret = link;
+        colors.selection = background.blend(ring.opacity(0.22));
         colors.muted = surface;
         colors.muted_foreground =
             readable_chrome_text(muted, foreground, &[background, surface, bar]);
@@ -393,118 +405,39 @@ pub fn apply_theme(choice: TerminalTheme, cx: &mut App) {
         colors.secondary_active = border;
         colors.secondary_foreground =
             readable_chrome_text(foreground, foreground, &[surface, hover, border]);
+        colors.button = colors.secondary;
+        colors.button_hover = colors.secondary_hover;
+        colors.button_active = colors.secondary_active;
+        colors.button_foreground = colors.secondary_foreground;
+        colors.button_secondary = colors.secondary;
+        colors.button_secondary_hover = colors.secondary_hover;
+        colors.button_secondary_active = colors.secondary_active;
+        colors.button_secondary_foreground = colors.secondary_foreground;
         colors.primary = accent;
-        colors.primary_foreground = primary_foreground(accent);
-        colors.ring = accent;
+        colors.primary_hover = accent.blend(primary_tint.opacity(0.12));
+        colors.primary_active = accent.blend(primary_tint.opacity(0.22));
+        colors.primary_foreground = primary_text;
+        colors.button_primary = colors.primary;
+        colors.button_primary_hover = colors.primary_hover;
+        colors.button_primary_active = colors.primary_active;
+        colors.button_primary_foreground = primary_text;
+        colors.link = link;
+        colors.link_hover = link.blend(foreground.opacity(0.18));
+        colors.link_active = link.blend(foreground.opacity(0.32));
+        colors.ring = ring;
         colors.tab = bar;
         colors.tab_bar = bar;
         colors.tab_bar_segmented = bar;
-        colors.tab_active = selected_tab;
+        colors.tab_active = background;
         colors.tab_active_foreground =
-            readable_chrome_text(foreground, foreground, &[selected_tab, border]);
+            readable_chrome_text(foreground, foreground, &[background, border]);
         colors.tab_foreground = readable_chrome_text(muted, foreground, &[bar, hover, border]);
-        let status_surfaces = [background, surface, hover, border, selected_tab];
-        colors.danger = readable_status(colors.danger, foreground, &status_surfaces);
-        colors.warning = readable_status(colors.warning, foreground, &status_surfaces);
-        colors.success = readable_status(colors.success, foreground, &status_surfaces);
+        colors.danger = readable_accent(base.danger, foreground, &surfaces, 4.5);
+        colors.warning = readable_accent(base.warning, foreground, &surfaces, 4.5);
+        colors.success = readable_accent(base.success, foreground, &surfaces, 4.5);
         colors.danger_foreground = primary_foreground(colors.danger);
     });
     cx.set_global(choice);
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TerminalTheme {
-    #[default]
-    DraculaDefault,
-    GitHubDark,
-    GruvboxLight,
-    MiasmaDefault,
-    TomorrowDefault,
-}
-
-impl Global for TerminalTheme {}
-
-impl TerminalTheme {
-    pub const ALL: [Self; 5] = [
-        Self::DraculaDefault,
-        Self::GitHubDark,
-        Self::GruvboxLight,
-        Self::MiasmaDefault,
-        Self::TomorrowDefault,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::DraculaDefault => "Dracula Default",
-            Self::GitHubDark => "GitHub Dark",
-            Self::GruvboxLight => "Gruvbox Light",
-            Self::MiasmaDefault => "Miasma Default",
-            Self::TomorrowDefault => "Tomorrow Default",
-        }
-    }
-
-    pub fn palette(self) -> Palette {
-        let (background, foreground, cursor, selection, ansi) = match self {
-            Self::DraculaDefault => (
-                0x282a36,
-                0xf8f8f2,
-                0xff79c6,
-                Some(0x44475a),
-                [
-                    0x21222c, 0xff5555, 0x50fa7b, 0xf1fa8c, 0xbd93f9, 0xff79c6, 0x8be9fd, 0xf8f8f2,
-                    0x6272a4, 0xff6e6e, 0x69ff94, 0xffffa5, 0xd6acff, 0xff92df, 0xa4ffff, 0xffffff,
-                ],
-            ),
-            Self::GitHubDark => (
-                0x010409,
-                0xe6edf3,
-                0xf78166,
-                Some(0x264f78),
-                [
-                    0x484f58, 0xff7b72, 0x3fb950, 0xd29922, 0x58a6ff, 0xbc8cff, 0x39c5cf, 0xb1bac4,
-                    0x6e7681, 0xffa198, 0x56d364, 0xe3b341, 0x79c0ff, 0xd2a8ff, 0x56d4dd, 0xffffff,
-                ],
-            ),
-            Self::GruvboxLight => (
-                0xfbf1c7,
-                0x3c3836,
-                0xd65d0e,
-                Some(0x3c3836),
-                [
-                    0xfbf1c7, 0xcc241d, 0x98971a, 0xd79921, 0x458588, 0xb16286, 0x689d6a, 0x7c6f64,
-                    0x928374, 0x9d0006, 0x79740e, 0xb57614, 0x076678, 0x8f3f71, 0x427b58, 0x3c3836,
-                ],
-            ),
-            Self::MiasmaDefault => (
-                0x222222,
-                0xc2c2b0,
-                0xb36d43,
-                Some(0xe5c47b),
-                [
-                    0x000000, 0x685742, 0x5f875f, 0xb36d43, 0x78824b, 0xbb7744, 0xc9a554, 0xd7c483,
-                    0x666666, 0x685742, 0x5f875f, 0xb36d43, 0x78824b, 0xbb7744, 0xc9a554, 0xd7c483,
-                ],
-            ),
-            Self::TomorrowDefault => (
-                0xffffff,
-                0x4d4d4c,
-                0xeab700,
-                Some(0xd6d6d6),
-                [
-                    0x000000, 0xc82829, 0x718c00, 0xeab700, 0x4271ae, 0x8959a8, 0x3e999f, 0xffffff,
-                    0x000000, 0xc82829, 0x718c00, 0xeab700, 0x4271ae, 0x8959a8, 0x3e999f, 0xffffff,
-                ],
-            ),
-        };
-        Palette {
-            foreground: Some(foreground),
-            background: Some(background),
-            cursor: Some(cursor),
-            selection,
-            ansi: ansi.map(Some),
-        }
-    }
 }
 
 fn ssh_icon_path(ec2: bool) -> &'static str {

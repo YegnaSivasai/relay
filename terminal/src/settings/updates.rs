@@ -3,7 +3,7 @@ use anyhow::{Context as _, Result, ensure};
 use semver::Version;
 use serde::Deserialize;
 
-pub(super) const REPOSITORY: &str = "https://github.com/yagnasivasai/relay";
+pub(super) const REPOSITORY: &str = "https://github.com/YegnaSivasai/relay";
 
 fn tagged_version() -> Option<&'static str> {
     option_env!("RELAY_RELEASE_TAG")
@@ -65,7 +65,7 @@ pub(super) fn check() -> Result<Option<Update>> {
         "Relay",
         "--header",
         "Accept: application/vnd.github+json",
-        "https://api.github.com/repos/yagnasivasai/relay/releases/latest",
+        "https://api.github.com/repos/YegnaSivasai/relay/releases/latest",
     ]);
     let response = capture(command, None)?;
     compare(&response, installed_version(), architecture())

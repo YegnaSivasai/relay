@@ -7,9 +7,13 @@ Relay is a native Windows terminal for local shells, remote connections, and Kub
 Use **Search settings** in the Settings tab to find an option by name or keyword. Click a result or press **Enter** to jump to the first match. **Connections** shows saved logins and their editor in the workspace. Drag the divider to resize the saved list or the Connections panel opened beside the terminal. On a narrow panel, the editor takes the place of the list until you save or cancel.
 
 - Click **+** to open the default profile. Use **▼** to browse **Local shells**, your **Default** and custom connection folders, and **Kubernetes**. **Open tabs** lets you switch between tabs, and you can drag tabs to reorder them.
+- Press **Ctrl+Shift+K** or click the title-bar search icon to open the **Quick switcher**. Search open tabs, saved connections by name, host, or folder, and actions such as **New tab**, **Split right**, and **Settings**. Use **↑** and **↓** to choose a result, **Enter** to open it, or **Esc** to return to where you were.
+- Right-click a terminal tab and choose **Pin tab** to keep it in the left strip while the other tabs scroll. Use **Rename tab** to give a session a custom name and **Reset tab name** to return to its profile name. Saved workspace layouts remember pins and custom names.
+- SSH tab icons show whether a session is connecting, connected, retrying, disconnected, or waiting for your input. Hover over the tab for its status. In a split tab, the icon shows the SSH pane that needs the most attention.
 - Click the pane you want to split, then use **Split right** or **Split down** beside the gear. Use the corresponding submenu under **▼** to choose the new pane’s profile.
 - For a 2×2 grid, split right once. Click the left pane and split down, then click the right pane and split down.
-- Click **×** in the pane’s status bar to close it. Closing the last pane closes its tab. If the session exits or fails to start, use **Reconnect** to open a fresh session with the same profile.
+- A theme-colored outline and status-bar accent mark the pane with keyboard focus. The status-bar accent also marks a focused pane that shows a warning border.
+- Open **Pane actions** (**…**) in a pane’s status bar to split that pane, find or read its output, open the command library, toggle production warnings, or close it. SSH panes also offer SFTP and live health when available. Closing the last pane closes its tab. Choose **Reconnect** from the menu after a session ends or fails to start.
 - Under **Settings > Terminal > Default profile**, choose the shell or saved connection for new tabs and splits. **Use configured default** switches back to Command Prompt. A saved workspace takes precedence at startup.
 - Open **Settings > Appearance > Active tab animation** to preview **Fast line**, **Wave**, **Fire**, or **Lightning** and adjust their shared **Size** and **Speed**. **Apply** saves the effect and both slider values together. **Cancel** discards the preview.
 - When tab animations are enabled, opening a tab ripples around **+**, a successful SSH reconnect pulses the tab border, and reordered tabs slide into place. **Off** and **Reduce motion** make tab interactions instant.
@@ -26,7 +30,7 @@ Use **Ctrl+Shift+S** or **Settings > SSH & Cloud > Save workspace layout** to sa
 
 ### Selection, search, and shortcuts
 
-Double-click a word or filename to select it, or drag to select a range. Scroll with the mouse wheel. In search, press **Enter** to jump to the newest matching row and **Esc** to return to the terminal.
+Double-click a word or filename to select it, or drag to select a range. Scroll with the mouse wheel. Use **Aa** for match case, **ab** for whole words, and `.*` for regular expressions. You can combine the three options. Search starts at the newest match and shows its position and the total count. Use **↑** or **Enter** for older matches and **↓** or **Shift+Enter** for newer ones. Navigation wraps at either end. Press **Esc** to clear highlights and return to the terminal.
 
 | Action | Shortcut |
 | --- | --- |
@@ -34,6 +38,7 @@ Double-click a word or filename to select it, or drag to select a range. Scroll 
 | Split right or down | Ctrl+Shift+D / Ctrl+Alt+Shift+D |
 | Close the selected pane | Ctrl+Alt+Shift+W |
 | Open Connections | Ctrl+Shift+P |
+| Open Quick switcher | Ctrl+Shift+K |
 | Save workspace | Ctrl+Shift+S |
 | Copy or paste | Ctrl+Shift+C / Ctrl+Shift+V |
 | Find in scrollback | Ctrl+F or Ctrl+Shift+F |
@@ -43,14 +48,14 @@ Double-click a word or filename to select it, or drag to select a range. Scroll 
 ## Terminal commands and production warnings
 
 - Start typing at a shell prompt to see a dim completion from recent commands and saved snippets. For example, run `kubectl get pods` normally, then type `kub` in the same pane. **Tab** inserts the visible suffix and **Enter** runs the command. **Esc** dismisses the suggestion. With no suggestion, Tab goes to the shell. Templates complete up to `{{value}}`. Inline completion requires an echoed ASCII prefix at the end of a recognized prompt and enough room on the current line.
-- Click the terminal icon in the pane status bar or press **Ctrl+Shift+Space**. Type a prefix and press **Tab** to complete the first match, or click a suggestion. **Insert** sends one line without pressing Enter. Review it in the shell before running it. **Esc** closes the box.
+- Choose **Pane actions > Command library** or press **Ctrl+Shift+Space**. Type a prefix and press **Tab** to complete the first match, or click a suggestion. **Insert** sends one line without pressing Enter. Review it in the shell before running it. **Esc** closes the box.
 - Use **Save** for reusable snippets such as `kubectl get pods -n {{value}}`. Fill in **Value** before inserting. Substitution is literal, so quote arguments for your shell. Select a saved snippet to **Remove** it. Saved templates are plain text in `%LOCALAPPDATA%\Relay\snippets.json`. Keep secrets out of snippets. Autocomplete remembers up to 30 recent commands per connection across restarts. Open panes for the same connection share suggestions. Local shells are separated by profile and launch command. SSH and EC2 logins are separated by saved ID, host, port, username and jump hosts. An SSH command typed inside a local shell stays in that local shell's history. Choose **Clear history** in the command box to clear the current connection without removing snippets. Learned history is stored under `%LOCALAPPDATA%\Relay\CommandHistory` using Windows user-scoped DPAPI. Snippet inserts alone are not written to history. It learns from single-line commands echoed at a recognized prompt when you press Enter, regardless of exit status. Start a command with a space to exclude it. Likely credentials and destructive commands are filtered on a best-effort basis. Session recording is separate.
 - **Guard** toggles production warnings per pane. Names and hostnames containing a separate `prod` or `production` segment enable **PROD** and a red border automatically. Enable it manually for IP addresses. Guard checks visible commands on Enter and warns on risky or multiline pastes. It can miss aliases, delayed shell echoes, and commands inside full-screen programs. Keep server permissions and approval controls in place.
 - Standard Relay themes highlight log levels, IPv4 addresses, clock times and HTTP response codes on output rows. The cursor row and alternate-screen applications are skipped.
 
 ## Themes, fonts, and colors
 
-- **Settings > Appearance > Theme** offers Dracula Default, GitHub Dark, Gruvbox Light, Miasma Default, and Tomorrow Default. The chosen theme updates the window bars and panes that use the default palette.
+- **Settings > Appearance > Theme** previews the terminal background, text, cursor, and ANSI colors for nine themes. Choose a preview to apply and save the theme for Relay and panes using the default palette. The options include Midnight Ink, Evergreen, Graphite High Contrast, and Paper White.
 - **Settings > Terminal > Font** offers Cascadia Mono, JetBrains Mono, Hack, and Iosevka Fixed. **Font size** changes text size across open panes. The reset size is 14 px. See [bundled font licenses](LICENSE-FONTS).
 - A profile’s `color_scheme` overrides that pane’s palette. Terminal programs supply ANSI color codes. For example, GNU `ls -l --color=auto` shows file-type colors and permission strings.
 
@@ -60,7 +65,7 @@ In **Settings → SSH & Cloud**, set **SSH auto-reconnect** and **Reconnect atte
 
 **Keep-alive** sets the idle interval for new SSH connections, including jump hosts. Choose **Off** to disable probes. **Missed probes** controls how many unanswered probes Relay allows before dropping the connection. Defaults are 30 seconds and three missed probes. Reconnect an existing shell to apply new keep-alive settings.
 
-Use **Cancel retry** during the countdown or **Reconnect** to start manually. Closing the pane or exiting the shell stops automatic retries.
+Use **Cancel retry** during the countdown or **Reconnect** to start manually from **Pane actions**. Closing the pane or exiting the shell stops automatic retries.
 
 An automatic reconnect skips login scripts and never resends terminal input. To keep a remote process running across network interruptions, start it in a server-side session such as `tmux` and reattach after reconnecting.
 
@@ -90,7 +95,7 @@ Relay runs each command in a separate, non-interactive SSH channel using the rem
 
 ### Check Linux host health
 
-Click **Health** in a connected Linux SSH pane. The status bar shows health metrics beside the SSH login. Hover over the metrics to read the full line in a narrow pane. Relay shows CPU utilization, one-minute load average, memory, root disk usage, download and upload rates across the remote host’s non-loopback interfaces, and uptime. CPU and network rates appear after two samples. Relay samples every three seconds while the panel is open. **Hide Health**, leaving the terminal tab, or disconnecting stops refreshes. The host needs `/proc`, `awk`, and `df`.
+Choose **Pane actions > Show live health** in a connected Linux SSH pane. The status bar shows health metrics beside the SSH login. Hover over the metrics to read the full line in a narrow pane. Relay shows CPU utilization, one-minute load average, memory, root disk usage, download and upload rates across the remote host’s non-loopback interfaces, and uptime. CPU and network rates appear after two samples. Relay samples every three seconds while the panel is open. **Hide live health**, leaving the terminal tab, or disconnecting stops refreshes. The host needs `/proc`, `awk`, and `df`.
 
 ## Port forwarding
 
@@ -100,10 +105,12 @@ SSH forwards use the selected connection and stop when that connection ends. Kub
 
 ## Browse and transfer files with SFTP
 
-1. In a connected SSH pane, click the folder icon to open the drawer. Use the breadcrumbs or remote path field to navigate, and drag the drawer’s left edge to resize it.
+1. In a connected SSH pane, choose **Pane actions > Show SFTP files** to open the drawer. Use the breadcrumbs or remote path field to navigate, and drag the drawer’s left edge to resize it.
 2. Click **Upload files** or **Upload folders**, drop items from Explorer, or use **Upload copied files** after copying them in Explorer.
 3. Right-click a remote entry to download, rename, delete, or copy its remote path. Use **Prepare for Explorer drag** to stage items for dragging or copying to Explorer. A direct drag starts after Relay downloads the item to a temporary location.
 4. Turn on **Follow CWD** to track the shell directory when the remote shell reports it through OSC 7.
+
+**Transfers** opens the tray for this SFTP pane. It opens automatically when an upload or download starts and shows current-file progress and recent results. Use **Cancel** to stop a transfer or **Retry** to try a failed or cancelled transfer again. A retry skips items already saved by that transfer. Choose **Open remote folder** for uploads or **Open in Explorer** for downloads to go to their destinations.
 
 Folders, symbolic links, and executables use distinct colors. Symbolic permissions appear when the server supplies them. Transfers preserve existing destination files. Folder downloads skip symbolic links and special files.
 
@@ -220,9 +227,40 @@ Paired Windows debug benchmarks (2026-12-30, with the VTE patch in both builds):
 | 10 | 35 | 27 | 30 → 20 | 6.23 → 5.76 MiB |
 | 50 | 155 | 108 | 150 → 100 | 17.22 → 15.03 MiB |
 
-Every shell completed the input/output round trip and exited. The Windows pool can retain a few shared threads from preceding batches, which explains why the total process thread count has a different baseline. The remaining two dedicated threads per active local terminal handle blocking ConPTY input and output. These figures exclude the shell and pseudoconsole subprocesses.
+Every shell completed the input/output round trip and exited. The Windows pool can retain a few shared threads from preceding batches, which explains why the total process thread count has a different baseline. At that stage, each active local terminal still used dedicated reader and writer threads. These figures exclude the shell and pseudoconsole subprocesses.
 
 ```powershell
 cargo test --locked -p vte --lib
 cargo test --locked -p relay session_scaling_benchmark -- --ignored --nocapture --test-threads=1
 ```
+
+Local ConPTY input now uses a shared blocking writer pool. Each session awaits completion of its current write before dequeuing the next input. A stalled pipe occupies one worker, and the pool can start more workers up to Tokio's limit of 512. The blocked-write test verifies that a second session completes its writes while the first is stalled, and that the first session's bytes arrive in order once it resumes.
+
+The local Windows debug rerun on 2026-12-30 passed every input/output marker and confirmed every shell exited. The benchmark samples threads again at three seconds, after idle writer workers have had time to retire.
+
+| Sessions | Ready | Batch round trip | Private memory at 1 s | Process threads at 1 s | Process threads at 3 s |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 89.3 ms | 16.2 ms | 3.56 MiB | 8 | 7 |
+| 10 | 212.3 ms | 16.7 ms | 5.66 MiB | 25 | 18 |
+| 50 | 1,063.9 ms | 37.1 ms | 12.79 MiB | 67 | 63 |
+
+The 50-shell batch recorded a 23.19 MiB working set and 0.00% process CPU over the one-second idle sample. The earlier dedicated-writer run above recorded 108 process threads at one second. These figures come from separate runs.
+
+```powershell
+cargo test --locked -p relay local_session_scaling_benchmark -- --ignored --nocapture --test-threads=1
+```
+
+Windows ConPTY output now comes through a local named pipe. ConPTY writes to its synchronous end, and one shared Tokio runtime handles overlapped reads on Relay's end. Each session feeds the existing parser through a bounded queue in byte order. Process exit closes the pseudoconsole separately, so Relay can keep reading until pipe EOF and finish parsing the queued bytes before marking the terminal ended. [Microsoft's ConPTY shutdown documentation](https://learn.microsoft.com/en-us/windows/console/closepseudoconsole)
+
+The Windows debug benchmark on 2026-12-30 passed all 1, 10, and 50 session batches. The updated fixture checks a final marker after each shell exits, and a separate test verifies a 1,500-line burst reaches the transcript in order. The 50-session measurements use the same sampling intervals in both runs. The new marker is sent after the timed samples.
+
+| 50-shell measurement | Dedicated readers | Shared async reads |
+| --- | ---: | ---: |
+| Relay test-process threads at 1 s idle | 71 | 25 |
+| Relay test-process threads at 3 s idle | 63 | 14 |
+| Private committed memory at 1 s idle | 13.22 MiB | 10.93 MiB |
+| Working set at 1 s idle | 23.51 MiB | 22.98 MiB |
+| Time until all shells were ready | 1,471.5 ms | 1,287.6 ms |
+| Batch input/output round trip | 33.4 ms | 40.6 ms |
+
+Both runs recorded 0.00% test-process CPU during the one-second idle sample. The timings are single-run observations. The thread totals include shared workers, which can retire between samples.

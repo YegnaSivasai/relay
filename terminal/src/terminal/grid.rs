@@ -1,4 +1,4 @@
-use crate::terminal_core::{CellFlags, CursorShape, DisplayCell, Session, Viewport};
+use crate::terminal_core::{CellFlags, CursorShape, DisplayCell, SearchPattern, Session, Viewport};
 use crate::terminal_font::TerminalTypography;
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::*;
@@ -40,18 +40,43 @@ pub struct Frame {
     pub typography: TerminalTypography,
     pub viewport: Option<Viewport>,
     pub cells: Vec<DisplayCell>,
+    pub(super) search_hits: Vec<u8>,
     pub bounds: Option<Bounds<Pixels>>,
     pub(super) copied_command: Option<(usize, std::time::Instant)>,
     copy_targets: Vec<(Bounds<Pixels>, usize)>,
     paint_text: String,
     command_times: std::collections::VecDeque<CommandTime>,
     pending_command: Option<CommandSubmission>,
+    paste: Option<(usize, Vec<u64>)>,
     resizing: bool,
     requested_size: Option<(u16, u16)>,
     smoke_reported: bool,
 }
 
 impl Frame {
+    pub(super) fn highlight_search(
+        &mut self,
+        pattern: Option<&SearchPattern>,
+        current: Option<(usize, usize)>,
+    ) {
+        self.search_hits.clear();
+        let Some(view) = self.viewport else { return };
+        let Some(pattern) = pattern else { return };
+        self.search_hits.resize(self.cells.len(), 0);
+        let mut line = String::with_capacity(view.columns);
+        for (row, (cells, hits)) in self
+            .cells
+            .chunks_exact(view.columns)
+            .zip(self.search_hits.chunks_exact_mut(view.columns))
+            .enumerate()
+        {
+            let active = current
+                .filter(|&(line, _)| line == row)
+                .map(|(_, index)| index);
+            highlight_matches(cells, pattern, &mut line, hits, active);
+        }
+    }
+
     pub fn new(typography: TerminalTypography) -> Self {
         Self {
             typography,
@@ -69,17 +94,79 @@ impl Frame {
     }
 }
 
+// Map search UTF-8 byte ranges back
+// to grid columns, including combining marks and both halves of a wide glyph.
+const MATCH: u8 = 1;
+const CURRENT_MATCH: u8 = 2;
+
+fn highlight_matches(
+    cells: &[DisplayCell],
+    pattern: &SearchPattern,
+    line: &mut String,
+    hits: &mut [u8],
+    current: Option<usize>,
+) {
+    let marker = |index| {
+        if current == Some(index) {
+            CURRENT_MATCH
+        } else {
+            MATCH
+        }
+    };
+    line.clear();
+    for cell in cells {
+        cell.append_text(line);
+    }
+    let text = if pattern.search_padding {
+        line.as_str()
+    } else {
+        line.trim_end_matches(' ')
+    };
+    if line.is_ascii() && line.len() == cells.len() {
+        for (index, range) in pattern.matches(text).enumerate() {
+            hits[range].fill(marker(index));
+        }
+        return;
+    }
+    let mut spans = pattern.matches(text).enumerate().peekable();
+    let mut offset = 0;
+    for (column, cell) in cells.iter().enumerate() {
+        if cell.is_spacer() {
+            continue;
+        }
+        while spans.peek().is_some_and(|(_, span)| span.end <= offset) {
+            spans.next();
+        }
+        let Some((index, span)) = spans.peek() else {
+            break;
+        };
+        offset += std::iter::once(cell.character)
+            .chain(cell.combining.into_iter().take_while(|mark| *mark != '\0'))
+            .map(char::len_utf8)
+            .sum::<usize>();
+        if span.start < offset {
+            hits[column] = marker(*index);
+            if cell.flags.contains(CellFlags::WIDE_CHAR) && column + 1 < hits.len() {
+                hits[column + 1] = marker(*index);
+            }
+        }
+    }
+}
+
 struct CommandSubmission {
     line: usize,
     columns: usize,
     prompt_end: usize,
     prompt_hash: u64,
+    remaining: usize,
+    pasted_lines: Vec<u64>,
     submitted: std::time::Instant,
     time: String,
 }
 
 struct CommandTime {
     line: usize,
+    continuation: bool,
     fingerprint: u64,
     label: SharedString,
 }
@@ -95,10 +182,14 @@ fn visible_command_times(
 }
 
 fn line_fingerprint(cells: &[DisplayCell]) -> u64 {
+    text_fingerprint(cells.iter().map(|cell| cell.character))
+}
+
+fn text_fingerprint(chars: impl Iterator<Item = char>) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hash = std::collections::hash_map::DefaultHasher::new();
-    for cell in cells {
-        cell.character.hash(&mut hash);
+    for ch in chars {
+        ch.hash(&mut hash);
     }
     hash.finish()
 }
@@ -113,17 +204,49 @@ fn command_fingerprint(cells: &[DisplayCell]) -> u64 {
 }
 
 impl Frame {
-    pub(super) fn output_at(&self, position: Point<Pixels>) -> Option<(usize, Option<usize>)> {
+    pub(super) fn output_at(
+        &self,
+        position: Point<Pixels>,
+    ) -> Option<(usize, Option<usize>, bool)> {
         let (_, line) = self
             .copy_targets
             .iter()
             .find(|(bounds, _)| bounds.contains(&position))?;
         let next = self.command_times.iter().find(|stamp| stamp.line > *line);
-        Some((*line, next.map(|stamp| stamp.line)))
+        let stamp = self
+            .command_times
+            .iter()
+            .find(|stamp| stamp.line == *line)?;
+        Some((*line, next.map(|stamp| stamp.line), stamp.continuation))
     }
 
-    pub(super) fn command_enter(&mut self) {
-        self.pending_command = None;
+    // Bracketed paste can echo several input rows under a single shell prompt.
+    // Keep only fingerprints until Enter so unrelated output never becomes a copy target.
+    pub(super) fn track_input(&mut self, text: &str) {
+        if let Some(paste) = text
+            .strip_prefix("\x1b[200~")
+            .and_then(|s| s.strip_suffix("\x1b[201~"))
+        {
+            let Some(view) = self.viewport else { return };
+            let Some((row, _, _)) = view.cursor else {
+                return;
+            };
+            let lines = paste
+                .split('\r')
+                .skip(1)
+                .take(511)
+                .map(|line| text_fingerprint(line.trim_end_matches(' ').chars()))
+                .collect();
+            self.paste = Some((view.history_size + row, lines));
+        } else if text.contains('\r') {
+            self.command_enter(text.matches('\r').count());
+        } else if text == "\x03" || text == "\x15" {
+            self.paste = None;
+        }
+    }
+
+    fn command_enter(&mut self, submissions: usize) {
+        let paste = self.paste.take();
         let Some(view) = self.viewport else { return };
         if view.display_offset != 0
             || view
@@ -135,8 +258,20 @@ impl Frame {
         let Some((row, col, _)) = view.cursor else {
             return;
         };
+        let (line, pasted_lines) = paste.unwrap_or_else(|| (view.history_size + row, Vec::new()));
+        let Some(row) = line.checked_sub(view.history_size) else {
+            return;
+        };
         let start = row * view.columns;
-        let cells = &self.cells[start..start + col];
+        if row >= view.rows {
+            return;
+        }
+        let width = if pasted_lines.is_empty() {
+            col
+        } else {
+            view.columns
+        };
+        let cells = &self.cells[start..start + width];
         let Some(prompt) = cells
             .iter()
             .position(|cell| matches!(cell.character, '$' | '#' | '>' | '%' | '❯'))
@@ -144,18 +279,30 @@ impl Frame {
             return;
         };
         let prompt_end = prompt + 1;
+        let prompt_hash = line_fingerprint(&cells[..prompt_end]);
+        if let Some(pending) = &mut self.pending_command
+            && pending.prompt_hash == prompt_hash
+            && pending.columns == view.columns
+            && pending.line <= view.history_size + row
+            && pending.submitted.elapsed() < std::time::Duration::from_secs(30)
+        {
+            pending.remaining = pending.remaining.saturating_add(submissions);
+            return;
+        }
         self.pending_command = Some(CommandSubmission {
             line: view.history_size + row,
             columns: view.columns,
             prompt_end,
-            prompt_hash: line_fingerprint(&cells[..prompt_end]),
+            prompt_hash,
+            remaining: submissions,
+            pasted_lines,
             submitted: std::time::Instant::now(),
             time: crate::command_history::local_timestamp(),
         });
     }
 
     pub(super) fn resolve_command_time(&mut self) {
-        let Some(pending) = self.pending_command.take() else {
+        let Some(mut pending) = self.pending_command.take() else {
             return;
         };
         let Some(view) = self.viewport else { return };
@@ -168,35 +315,62 @@ impl Frame {
         {
             return;
         }
-        let Some(row) = pending.line.checked_sub(view.history_size) else {
+        let Some((cursor, _, _)) = view.cursor else {
+            self.pending_command = Some(pending);
             return;
         };
-        if row >= view.rows {
+        let first = pending.line.saturating_sub(view.history_size);
+        if cursor < first {
             return;
         }
-        if view.cursor.is_none_or(|(r, _, _)| r == row) {
+        // The cursor may still be editing the last line of a bracketed paste.
+        if cursor <= first + pending.pasted_lines.len() {
             self.pending_command = Some(pending);
             return;
         }
-        let start = row * view.columns;
-        let cells = &self.cells[start..start + view.columns];
-        if line_fingerprint(&cells[..pending.prompt_end]) == pending.prompt_hash
-            && cells[pending.prompt_end..]
+        for row in first..cursor {
+            let start = row * view.columns;
+            let cells = &self.cells[start..start + view.columns];
+            if line_fingerprint(&cells[..pending.prompt_end]) != pending.prompt_hash {
+                continue;
+            }
+            if cells[pending.prompt_end..]
                 .iter()
                 .any(|cell| cell.character != ' ')
-        {
-            self.mark_command_at(row, pending.time);
+            {
+                self.mark_command_at(row, pending.time.clone(), false);
+                for index in 0..pending.pasted_lines.len() {
+                    let continuation = row + index + 1;
+                    if continuation >= cursor {
+                        break;
+                    }
+                    let start = continuation * view.columns;
+                    let cells = &self.cells[start..start + view.columns];
+                    if command_fingerprint(cells) != pending.pasted_lines[index] {
+                        break;
+                    }
+                    if cells.iter().any(|cell| cell.character != ' ') {
+                        self.mark_command_at(continuation, pending.time.clone(), true);
+                    }
+                }
+            }
+            pending.remaining -= 1;
+            if pending.remaining == 0 {
+                return;
+            }
         }
+        pending.line = view.history_size + cursor;
+        self.pending_command = Some(pending);
     }
 
     pub(super) fn mark_command(&mut self, row: usize) {
         // A pending echo already carries the time captured on Enter.
         if self.pending_command.is_none() {
-            self.mark_command_at(row, crate::command_history::local_timestamp());
+            self.mark_command_at(row, crate::command_history::local_timestamp(), false);
         }
     }
 
-    fn mark_command_at(&mut self, row: usize, timestamp: String) {
+    fn mark_command_at(&mut self, row: usize, timestamp: String, continuation: bool) {
         let Some(view) = self.viewport else { return };
         let line = view.history_size + row;
         let cells = &self.cells[row * view.columns..(row + 1) * view.columns];
@@ -213,6 +387,7 @@ impl Frame {
         }
         self.command_times.push_back(CommandTime {
             line,
+            continuation,
             fingerprint,
             label: timestamp[11..].to_owned().into(),
         });
@@ -529,6 +704,10 @@ fn paint_grid(
                 index,
                 selection,
                 selection_colors,
+                frame
+                    .search_hits
+                    .get(index..index + view.columns)
+                    .unwrap_or_default(),
             );
         }
     });
@@ -536,20 +715,22 @@ fn paint_grid(
 
 type RowContent<'a> = (&'a [DisplayCell], Option<std::ops::RangeInclusive<usize>>);
 
-fn row_content(
-    cells: &[DisplayCell],
+fn row_content<'a>(
+    cells: &'a [DisplayCell],
     default_background: u32,
     first: usize,
     selection: Option<(usize, usize)>,
-) -> Option<RowContent<'_>> {
+    search_hits: &[u8],
+) -> Option<RowContent<'a>> {
     // Keep selection visible on terminal content without coloring its empty padding.
     // The selection range itself still includes blank lines when copied.
     // The grid fill already covers trailing blank cells in the default color.
-    let last = cells.iter().rposition(|cell| {
+    let last = cells.iter().enumerate().rposition(|(column, cell)| {
         cell.character != ' '
             || cell.combining[0] != '\0'
             || cell.background != default_background
             || cell.flags.contains(CellFlags::UNDERLINE)
+            || search_hits.get(column).is_some_and(|hit| *hit != 0)
     })?;
     let cells = &cells[..=last];
     let selection = selection.and_then(|(start, end)| {
@@ -579,9 +760,12 @@ fn paint_row(
     first: usize,
     selection: Option<(usize, usize)>,
     selection_colors: Option<(u32, u32)>,
+    search_hits: &[u8],
 ) {
     let cell_size = typography.cell;
-    let Some((cells, selection)) = row_content(cells, default_background, first, selection) else {
+    let Some((cells, selection)) =
+        row_content(cells, default_background, first, selection, search_hits)
+    else {
         return;
     };
     let is_selected = |column: usize| {
@@ -592,15 +776,19 @@ fn paint_row(
     let background = |column: usize| {
         if is_selected(column) {
             selection_colors.map_or(0x294969, |(background, _)| background)
+        } else if search_hits.get(column) == Some(&CURRENT_MATCH) {
+            0xff9638
+        } else if search_hits.get(column) == Some(&MATCH) {
+            0xffd65a
         } else {
             cells[column].background
         }
     };
     let foreground = |column: usize| {
-        if let Some((_, foreground)) = selection_colors
-            && is_selected(column)
-        {
-            foreground
+        if is_selected(column) {
+            selection_colors.map_or(cells[column].foreground, |(_, foreground)| foreground)
+        } else if search_hits.get(column).is_some_and(|hit| *hit != 0) {
+            0x17130a
         } else {
             cells[column].foreground
         }

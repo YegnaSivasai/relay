@@ -6,9 +6,11 @@ use super::{
     toolbox::{Tool, Toolbox},
     updates::{self, Update},
 };
+use crate::appearance::TerminalTheme;
 use crate::panel_layout::{self, Part};
 use crate::ui::RelayStyle as _;
 use crate::*;
+use gpui_kit::base::Selectable as _;
 
 #[path = "../../../tests/smoke/settings.rs"]
 pub(crate) mod smoke;
@@ -200,8 +202,14 @@ fn matching_options(query: &str) -> impl Iterator<Item = (Category, &'static str
             OPTIONS
                 .iter()
                 .map(|&(category, label, keywords)| {
-                    let text = format!("{} {label} {keywords}", category.label()).to_lowercase();
-                    (category, label, text)
+                    let mut text = format!("{} {label} {keywords}", category.label());
+                    if category == Category::Appearance && label == "Theme" {
+                        for theme in TerminalTheme::ALL {
+                            text.push(' ');
+                            text.push_str(theme.label());
+                        }
+                    }
+                    (category, label, text.to_lowercase())
                 })
                 .collect()
         });
@@ -261,11 +269,13 @@ impl SettingsTab {
                     return;
                 }
                 if let Some(target) = children.first() {
-                    let delta = target.bottom() - scroll.bounds().bottom();
+                    let viewport = scroll.bounds();
+                    let delta = (target.bottom() - viewport.bottom() + ui::space::MD)
+                        .min(target.top() - viewport.top());
                     if delta > px(0.) {
                         let scroll = scroll.clone();
                         window.defer(cx, move |window, _| {
-                            scroll.set_offset(scroll.offset() - point(px(0.), delta + px(12.)));
+                            scroll.set_offset(scroll.offset() - point(px(0.), delta));
                             window.refresh();
                         });
                     }
@@ -301,6 +311,100 @@ fn preference(
 ) -> Div {
     let row = ui::setting_row(cx, label, description, control);
     tab.read(cx).option(label, row, cx)
+}
+
+fn theme_picker(tab: &Entity<SettingsTab>, width: Pixels, cx: &App) -> Div {
+    let selected = *cx.global::<TerminalTheme>();
+    let columns = if width >= px(610.) { 3 } else { 2 };
+    let cards = div()
+        .grid()
+        .grid_cols(columns)
+        .gap(ui::density(cx).control_gap())
+        .children(TerminalTheme::ALL.into_iter().map(|choice| {
+            let current = choice == selected;
+            let preset = choice.preset();
+            let preview = div()
+                .h(px(26.))
+                .px(ui::space::XS)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(ui::space::XS)
+                .rounded(ui::tokens::CONTROL_RADIUS)
+                .border_1()
+                .border_color(Hsla::from(rgb(preset.foreground)).opacity(0.25))
+                .bg(rgb(preset.background))
+                .text_color(rgb(preset.foreground))
+                .font_family(ui::tokens::CODE_FONT)
+                .caption_text()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(2.))
+                        .child("$ relay")
+                        .child(div().w(px(2.)).h(px(11.)).bg(rgb(preset.cursor))),
+                )
+                .child(
+                    div().flex().gap(px(2.)).children(
+                        preset.ansi[1..=6]
+                            .iter()
+                            .map(|&color| div().size(px(6.)).rounded(px(1.)).bg(rgb(color))),
+                    ),
+                );
+            ui::button(("theme-preset", choice as usize))
+                .outline()
+                .h(px(56.))
+                .px(ui::space::XS)
+                .selected(current)
+                .toggled(current)
+                .when(current, |button| button.border_color(cx.theme().ring))
+                .accessibility_label(preset.label)
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(ui::space::XS)
+                        .child(preview)
+                        .child(
+                            div()
+                                .px(px(2.))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(ui::space::XS)
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .text_ellipsis()
+                                        .field_label()
+                                        .child(preset.label),
+                                )
+                                .when(current, |label| {
+                                    label
+                                        .child(Icon::new(IconName::Check).size(px(12.)).flex_none())
+                                }),
+                        ),
+                )
+                .on_click(move |_, window, cx| {
+                    if choice == *cx.global::<TerminalTheme>() {
+                        return;
+                    }
+                    match save_preference(preferences::TERMINAL_THEME_PREFERENCE, &choice) {
+                        Ok(()) => appearance::apply_theme(choice, cx),
+                        Err(error) => report(Err(error), window, cx),
+                    }
+                })
+        }));
+    let card = panel_layout::track_option(ui::settings_card(cx), cx)
+        .flex()
+        .flex_col()
+        .gap(ui::space::SM)
+        .child(div().section_heading(cx).child("Theme"))
+        .child(cards);
+    tab.read(cx).option("Theme", card, cx)
 }
 
 fn about_panel(tab: &Entity<SettingsTab>, cx: &App) -> Div {
@@ -349,7 +453,7 @@ fn about_panel(tab: &Entity<SettingsTab>, cx: &App) -> Div {
                                     div()
                                         .body_text(cx)
                                         .text_color(muted)
-                                        .child("Copyright © 2026 yagnasivasai"),
+                                        .child("Copyright © 2026 YegnaSivasai"),
                                 )
                                 .child(
                                     div()
@@ -376,7 +480,7 @@ fn about_panel(tab: &Entity<SettingsTab>, cx: &App) -> Div {
                                                 .label("License")
                                                 .on_click(|_, _, cx| {
                                                     cx.open_url(concat!(
-                                                        "https://github.com/yagnasivasai/relay",
+                                                        "https://github.com/YegnaSivasai/relay",
                                                         "/blob/main/LICENSE"
                                                     ))
                                                 }),
@@ -827,58 +931,35 @@ impl Workspace {
                 .child(list)
         };
         let panel = match category {
-            Category::Appearance => {
-                use appearance::TerminalTheme;
-                let theme = *cx.global::<TerminalTheme>();
-                ui::preference_stack()
-                    .child(preference(
-                        tab,
-                        "Theme",
-                        "Applies to Relay and the terminal.",
-                        choices(
-                            "Theme",
-                            theme,
-                            theme.label(),
-                            TerminalTheme::ALL
-                                .into_iter()
-                                .map(|item| (item, item.label().into()))
-                                .collect(),
-                            |theme, window, cx| {
-                                let result = save_preference("terminal-theme.json", &theme)
-                                    .map(|()| appearance::apply_theme(theme, cx));
-                                report(result, window, cx);
-                            },
-                        ),
-                        cx,
-                    ))
-                    .child(preference(
-                        tab,
+            Category::Appearance => ui::preference_stack()
+                .child(theme_picker(tab, content_width, cx))
+                .child(preference(
+                    tab,
+                    "Compact mode",
+                    "Tighter rows with the same text size.",
+                    toggle(
                         "Compact mode",
-                        "Tighter rows with the same text size.",
-                        toggle(
-                            "Compact mode",
-                            ui::density(cx) == ui::Density::Compact,
-                            |enabled, cx| {
-                                save_preference(preferences::COMPACT_MODE_PREFERENCE, &enabled)?;
-                                cx.set_global(ui::Density::from_compact(enabled));
-                                Ok(())
-                            },
-                        ),
-                        cx,
-                    ))
-                    .child(preference(
-                        tab,
-                        "Reduce motion",
-                        "Make transitions instant and limit animations.",
-                        toggle("Reduce motion", cx.reduce_motion(), |enabled, cx| {
-                            save_preference(preferences::MOTION_PREFERENCE, &enabled)?;
-                            cx.set_reduce_motion(enabled);
+                        ui::density(cx) == ui::Density::Compact,
+                        |enabled, cx| {
+                            save_preference(preferences::COMPACT_MODE_PREFERENCE, &enabled)?;
+                            cx.set_global(ui::Density::from_compact(enabled));
                             Ok(())
-                        }),
-                        cx,
-                    ))
-                    .child(tab.read(cx).option("Active tab animation", motion, cx))
-            }
+                        },
+                    ),
+                    cx,
+                ))
+                .child(preference(
+                    tab,
+                    "Reduce motion",
+                    "Make transitions instant and limit animations.",
+                    toggle("Reduce motion", cx.reduce_motion(), |enabled, cx| {
+                        save_preference(preferences::MOTION_PREFERENCE, &enabled)?;
+                        cx.set_reduce_motion(enabled);
+                        Ok(())
+                    }),
+                    cx,
+                ))
+                .child(tab.read(cx).option("Active tab animation", motion, cx)),
             Category::Terminal => self.terminal_settings(tab, cx),
             Category::Connections => {
                 let highlighted = jump == Some("Saved connections");

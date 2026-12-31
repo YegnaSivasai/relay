@@ -32,6 +32,10 @@ const RENAMED: &str = "relay-renamed.txt";
 const FILE_BYTES: &[u8] = b"Windows native GPUI SFTP drop";
 const NESTED_BYTES: &[u8] = b"Nested file from Explorer";
 
+fn is_staging(path: &[u8]) -> bool {
+    path.starts_with(b"/files/.relay-transfer-")
+}
+
 struct Server {
     identity: PublicKey,
     channel: Option<Channel<server::Msg>>,
@@ -148,7 +152,10 @@ impl server::Handler for Server {
 struct Files(Received, bool, bool);
 
 fn fixture_attrs(path: &[u8]) -> FileAttributes {
-    let directory = matches!(path, b"/files/drop folder" | b"/files/relay-new-folder");
+    let directory = matches!(
+        path,
+        b"/files" | b"/files/drop folder" | b"/files/relay-new-folder"
+    ) || is_staging(path) && !path.ends_with(b".txt");
     FileAttributes {
         permissions: Some(if directory { 0o040755 } else { 0o100644 }),
         size: Some(match path {
@@ -261,11 +268,19 @@ impl Handler for Files {
         flags: OpenFlags,
         _: FileAttributes,
     ) -> Result<Handle, StatusCode> {
-        if !matches!(
-            path.as_bytes(),
-            b"/files/drop.txt" | b"/files/drop folder/nested.txt"
-        ) || !(flags.contains(OpenFlags::CREATE | OpenFlags::EXCLUDE)
-            || self.1 && flags.bits() == OpenFlags::READ.bits())
+        if is_staging(path.as_bytes()) && flags.contains(OpenFlags::CREATE | OpenFlags::EXCLUDE) {
+            let mut files = self.0.lock().unwrap();
+            let key = path.clone().into();
+            if files.contains_key(&key) {
+                return Err(StatusCode::Failure);
+            }
+            files.insert(key, Vec::new());
+        } else if !(self.1
+            && flags.bits() == OpenFlags::READ.bits()
+            && matches!(
+                path.as_bytes(),
+                b"/files/drop.txt" | b"/files/drop folder/nested.txt"
+            ))
         {
             return Err(StatusCode::PermissionDenied);
         }
@@ -282,7 +297,14 @@ impl Handler for Files {
         _: FileAttributes,
     ) -> Result<Status, StatusCode> {
         match path.as_bytes() {
-            b"/files/drop folder" => {}
+            path_bytes if is_staging(path_bytes) => {
+                let mut files = self.0.lock().unwrap();
+                let key = path.into();
+                if files.contains_key(&key) {
+                    return Err(StatusCode::Failure);
+                }
+                files.insert(key, Vec::new());
+            }
             b"/files/relay-new-folder" if self.1 => {
                 self.0.lock().unwrap().insert(path.into(), Vec::new());
             }
@@ -297,6 +319,35 @@ impl Handler for Files {
         old: SftpString,
         new: SftpString,
     ) -> Result<Status, StatusCode> {
+        if is_staging(old.as_bytes())
+            && matches!(new.as_bytes(), b"/files/drop.txt" | b"/files/drop folder")
+        {
+            let mut files = self.0.lock().unwrap();
+            let old = old.as_bytes();
+            let new = new.as_bytes();
+            let prefix = [old, b"/"].concat();
+            let moves: Vec<_> = files
+                .keys()
+                .filter_map(|entry| {
+                    let path = entry.as_bytes();
+                    let suffix = if path == old {
+                        &b""[..]
+                    } else {
+                        path.strip_prefix(prefix.as_slice())?;
+                        &path[old.len()..]
+                    };
+                    Some((entry.clone(), SftpHandle::from([new, suffix].concat())))
+                })
+                .collect();
+            if moves.is_empty() || moves.iter().any(|(_, target)| files.contains_key(target)) {
+                return Err(StatusCode::Failure);
+            }
+            for (old, new) in moves {
+                let bytes = files.remove(&old).expect("staged entry");
+                files.insert(new, bytes);
+            }
+            return Ok(ok(id));
+        }
         if !self.1
             || old.as_bytes() != b"/files/drop.txt"
             || new.as_bytes() != b"/files/relay-renamed.txt"
@@ -308,6 +359,14 @@ impl Handler for Files {
     }
 
     async fn remove(&mut self, id: u32, path: SftpString) -> Result<Status, StatusCode> {
+        if is_staging(path.as_bytes()) {
+            self.0
+                .lock()
+                .unwrap()
+                .remove(&path.into())
+                .ok_or(StatusCode::NoSuchFile)?;
+            return Ok(ok(id));
+        }
         if !self.1 || path.as_bytes() != b"/files/relay-renamed.txt" {
             return Err(StatusCode::PermissionDenied);
         }
@@ -319,6 +378,21 @@ impl Handler for Files {
         Ok(ok(id))
     }
 
+    async fn rmdir(&mut self, id: u32, path: SftpString) -> Result<Status, StatusCode> {
+        let prefix = [path.as_bytes(), b"/"].concat();
+        if !is_staging(path.as_bytes())
+            || self
+                .0
+                .lock()
+                .unwrap()
+                .keys()
+                .any(|key| key.as_bytes().starts_with(&prefix))
+        {
+            return Err(StatusCode::Failure);
+        }
+        self.remove(id, path).await
+    }
+
     async fn write(
         &mut self,
         id: u32,
@@ -326,6 +400,9 @@ impl Handler for Files {
         offset: u64,
         bytes: Vec<u8>,
     ) -> Result<Status, StatusCode> {
+        if handle.as_bytes().ends_with(b"/nested.txt") {
+            tokio::time::sleep(Duration::from_millis(850)).await;
+        }
         if std::env::var_os("RELAY_SFTP_EXPLORER_DROP").is_some() {
             println!(
                 "SFTP WRITE {} at {offset}: {} bytes",
@@ -380,6 +457,7 @@ struct Layout {
     split: std::cell::Cell<Option<[Bounds<Pixels>; 2]>>,
     entries: std::cell::RefCell<[Option<Bounds<Pixels>>; 2]>,
     fields_aligned: std::cell::RefCell<[bool; 2]>,
+    name_columns: std::cell::RefCell<[Option<(Pixels, Pixels)>; 2]>,
 }
 
 impl Global for Layout {}
@@ -423,6 +501,18 @@ pub(super) fn track_row(row: gpui_kit::AnyElement, index: usize, cx: &App) -> gp
             cx.global::<Layout>().entries.borrow_mut()[index] = bounds.first().copied();
         })
         .into_any_element()
+}
+
+pub(super) fn track_name(content: Div, index: usize, cx: &App) -> Div {
+    if !cx.has_global::<Layout>() || index >= 2 {
+        return content;
+    }
+    content.on_children_prepainted(move |bounds, _, cx| {
+        if let [icon, name] = bounds.as_slice() {
+            cx.global::<Layout>().name_columns.borrow_mut()[index] =
+                Some((icon.left(), name.left()));
+        }
+    })
 }
 
 pub(super) fn track_entry(row: Div, index: usize, cx: &App) -> Div {
@@ -472,6 +562,14 @@ async fn measure(cx: &mut AsyncWindowContext, width: Pixels) -> anyhow::Result<B
         let [Some(a), Some(b)] = *probe.entries.borrow() else {
             anyhow::bail!("Missing SFTP rows at {width:?}");
         };
+        let [Some((icon, name)), Some((other_icon, other_name))] = *probe.name_columns.borrow() else {
+            anyhow::bail!("Missing SFTP icons or names at {width:?}");
+        };
+        anyhow::ensure!(
+            (icon - other_icon).abs() <= px(1.) && (name - other_name).abs() <= px(1.)
+                && icon >= a.left() && icon <= a.left() + px(16.) && name > icon,
+            "SFTP icons and names must start in aligned left columns at {width:?}"
+        );
         anyhow::ensure!(
             probe.fields_aligned.borrow().iter().all(|aligned| *aligned)
                 && close(a.size.height, crate::ui::density(cx).row_height())
@@ -830,7 +928,11 @@ fn run_fixture(download: bool, embedded: bool) -> anyhow::Result<()> {
                 let mut reported_directory = false;
                 let mut stage_index = 0;
                 let mut ready_announced = false;
-                let deadline = Instant::now() + Duration::from_secs(if explorer { 600 } else { 8 });
+                let mut cancelled = false;
+                let mut retried = false;
+                let mut jump_stage = 0;
+                let deadline =
+                    Instant::now() + Duration::from_secs(if explorer { 600 } else { 12 });
                 while Instant::now() < deadline {
                     executor.timer(Duration::from_millis(50)).await;
                     let done = browser_window
@@ -942,18 +1044,80 @@ fn run_fixture(download: bool, embedded: bool) -> anyhow::Result<()> {
                                 }
                                 dispatched = true;
                             }
-                            let files = received.lock().unwrap();
-                            files
-                                .get(&SftpHandle::from("/files/drop.txt"))
-                                .is_some_and(|bytes| bytes == FILE_BYTES)
-                                && files
-                                    .get(&SftpHandle::from("/files/drop folder/nested.txt"))
-                                    .is_some_and(|bytes| bytes == NESTED_BYTES)
-                                && browser
-                                    .read(cx)
-                                    .transfer_result
-                                    .as_deref()
-                                    .is_some_and(|result| result.starts_with("Transferred"))
+                            let Some((id, state, file)) = browser.read(cx).fixture_transfer()
+                            else {
+                                return false;
+                            };
+                            if !explorer
+                                && !cancelled
+                                && state == "Transferring"
+                                && file.ends_with("/nested.txt")
+                            {
+                                browser.update(cx, |view, cx| view.fixture_cancel(id, cx));
+                                cancelled = true;
+                                return false;
+                            }
+                            if !explorer
+                                && cancelled
+                                && !retried
+                                && state == "Cancelled"
+                                && !browser.read(cx).busy
+                            {
+                                let files = received.lock().unwrap();
+                                if files
+                                    .get(&SftpHandle::from("/files/drop.txt"))
+                                    .is_none_or(|bytes| bytes != FILE_BYTES)
+                                    || files.contains_key(&SftpHandle::from(
+                                        "/files/drop folder/nested.txt",
+                                    ))
+                                    || files.keys().any(|path| is_staging(path.as_bytes()))
+                                {
+                                    return false;
+                                }
+                                drop(files);
+                                browser.update(cx, |view, cx| view.fixture_retry(id, cx));
+                                retried = true;
+                                return false;
+                            }
+                            if state != "Completed"
+                                || browser.read(cx).busy
+                                || !explorer && !retried
+                            {
+                                return false;
+                            }
+                            let uploaded = {
+                                let files = received.lock().unwrap();
+                                files
+                                    .get(&SftpHandle::from("/files/drop.txt"))
+                                    .is_some_and(|bytes| bytes == FILE_BYTES)
+                                    && files
+                                        .get(&SftpHandle::from("/files/drop folder/nested.txt"))
+                                        .is_some_and(|bytes| bytes == NESTED_BYTES)
+                                    && !files.keys().any(|path| is_staging(path.as_bytes()))
+                            };
+                            if !uploaded || explorer {
+                                return uploaded;
+                            }
+                            match jump_stage {
+                                0 => {
+                                    browser.update(cx, |view, cx| {
+                                        view.load("/home/fixture".into(), cx)
+                                    });
+                                    jump_stage = 1;
+                                    false
+                                }
+                                1 if directory.as_deref() == Some("/home/fixture") => {
+                                    browser
+                                        .update(cx, |view, cx| view.fixture_jump(id, window, cx));
+                                    jump_stage = 2;
+                                    false
+                                }
+                                2 => {
+                                    directory.as_deref() == Some("/files")
+                                        && !browser.read(cx).following_shell()
+                                }
+                                _ => false,
+                            }
                         })
                         .unwrap_or(false);
                     if done {
@@ -1034,7 +1198,7 @@ fn run_fixture(download: bool, embedded: bool) -> anyhow::Result<()> {
     }
     anyhow::ensure!(
         outcome.get(),
-        "SFTP drop did not upload both fixture payloads"
+        "SFTP drop, cancellation, retry, or destination navigation failed"
     );
     Ok(())
 }

@@ -352,7 +352,10 @@ pub(super) fn run(test_workspace: Entity<Workspace>, window: &mut Window) {
                 }
                 let result = async {
                     TerminalView::verify_commands(&terminal, cx).await?;
-                    verify_tab_hover(&test_workspace, cx).await
+                    verify_tab_hover(&test_workspace, cx).await?;
+                    crate::workspace::quick_switcher::smoke::verify(&test_workspace, cx).await?;
+                    crate::workspace::tab_actions::smoke::verify(&test_workspace, cx).await?;
+                    terminal_view::pane_smoke::verify(&test_workspace, cx).await
                 }
                 .await;
                 cx.update(|window, cx| match result {
@@ -1736,6 +1739,39 @@ fn workspace_smoke_test(
     for theme in appearance::TerminalTheme::ALL {
         appearance::apply_theme(theme, cx);
         let colors = &cx.theme().colors;
+        let tokens = &cx.theme().tokens;
+        for button in [
+            tokens.button_primary,
+            tokens.button_primary_hover,
+            tokens.button_primary_active,
+        ] {
+            let ratio =
+                appearance::contrast_ratio(tokens.button_primary_foreground.color, button.color);
+            anyhow::ensure!(
+                ratio >= 4.5,
+                "{} primary button contrast is {ratio}",
+                theme.label()
+            );
+        }
+        for surface in [
+            colors.background,
+            colors.title_bar,
+            colors.popover,
+            colors.secondary_hover,
+        ] {
+            let focus_ratio = appearance::contrast_ratio(colors.ring, surface);
+            let link_ratio = appearance::contrast_ratio(colors.link, surface);
+            anyhow::ensure!(
+                focus_ratio >= 3.,
+                "{} focus ring contrast is {focus_ratio}",
+                theme.label()
+            );
+            anyhow::ensure!(
+                link_ratio >= 4.5,
+                "{} link contrast is {link_ratio}",
+                theme.label()
+            );
+        }
         for status in [colors.danger, colors.warning, colors.success] {
             for surface in [
                 colors.background,
@@ -1976,6 +2012,21 @@ fn workspace_smoke_test(
         workspace.startup_profile_path = None;
         println!("GPUI default profile persistence, new tab, and fallback passed");
     }
+    let first = workspace.tabs[0].id();
+    let second = workspace.tabs[1].id();
+    workspace.toggle_tab_pin(second, cx);
+    anyhow::ensure!(
+        workspace.tabs[0].id() == second && workspace.tabs[workspace.active].id() == first
+    );
+    workspace.move_tab(second, 1, cx);
+    anyhow::ensure!(
+        workspace.tabs[0].id() == second,
+        "Dragging a pinned tab crossed into the regular tab strip"
+    );
+    workspace.toggle_tab_pin(first, cx);
+    workspace.move_tab(first, 0, cx);
+    workspace.toggle_tab_pin(second, cx);
+    workspace.set_tab_title(first, "  Daily shell  ", cx);
     write_json(&path, &workspace.snapshot(cx))?;
     workspace.restore(serde_json::from_slice(&std::fs::read(&path)?)?, window, cx)?;
     if workspace.active != 0 || shape(workspace, cx) != expected {
@@ -1983,6 +2034,17 @@ fn workspace_smoke_test(
             std::io::Error::other("Tab selection or split geometry failed to restore").into(),
         );
     }
+    anyhow::ensure!(
+        workspace.tabs[0].title() == "Daily shell"
+            && workspace.tabs[0].is_pinned()
+            && !workspace.tabs[1].is_pinned(),
+        "Saved workspace did not restore the tab name and pin"
+    );
+    let restored = workspace.tabs[0].id();
+    workspace.set_tab_title(restored, "", cx);
+    workspace.toggle_tab_pin(restored, cx);
+    anyhow::ensure!(workspace.tabs[0].title() == profile.name && !workspace.tabs[0].is_pinned());
+    println!("GPUI tab pinning, drag boundaries, and custom names survived a layout round-trip");
     workspace.select_tab(1, window, cx);
     for remaining in [2, 1] {
         workspace.close_pane(window, cx);

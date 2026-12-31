@@ -5,6 +5,8 @@ use crate::ui::RelayStyle as _;
 pub(crate) mod commands;
 #[path = "links.rs"]
 mod links;
+#[path = "pane_menu.rs"]
+mod pane_menu;
 use crate::appearance::{TabAnimation, TerminalTheme};
 use crate::profiles::{Profile, Transport};
 use crate::sftp_browser::SftpBrowser;
@@ -12,23 +14,25 @@ use crate::terminal_core::ssh::{
     AuthChallenge, HostKeyDecision, LinuxHealth, LinuxRates, SshConnection,
 };
 use crate::terminal_core::{CellFlags, DisplayCell, GridPoint, Session, TermMode};
+use crate::terminal_core::{SearchOptions, SearchPattern};
 use crate::terminal_element::{Frame, TerminalGrid, TerminalOverlay, grid_size};
 use crate::terminal_font::{DEFAULT_FONT_SIZE, TerminalTypography, set_font_size};
 use crate::{
-    ClosePane, CopySelection, DecreaseTerminalFontSize, DismissSearch, DismissSftp,
-    DismissTerminalOutput, Find, IncreaseTerminalFontSize, Paste, ReadTerminalOutput,
-    ResetTerminalFontSize, ToggleSftp,
+    CopySelection, DecreaseTerminalFontSize, DismissSearch, DismissSftp, DismissTerminalOutput,
+    Find, IncreaseTerminalFontSize, Paste, ReadTerminalOutput, ResetTerminalFontSize, ToggleSftp,
 };
+use gpui_kit::base::Selectable as _;
 use gpui_kit::component::{
-    ActiveTheme, Icon, Sizable,
+    ActiveTheme, Disableable, Icon, IconName, Sizable,
     button::ButtonVariants,
     dock::{BasePanel, Panel, PanelEvent, PanelInfo, PanelState},
-    input::{InputEvent, InputState, Textarea, TextareaState},
+    input::{InputEvent, InputState, MoveDown, MoveUp, Textarea, TextareaState},
     tooltip::Tooltip,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use links::{BrowserRequest, web_link_at};
+pub(crate) use pane_menu::pane_smoke;
 use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
@@ -171,7 +175,12 @@ enum TerminalRequest {
     Scroll(ScrollRequest, Option<GridPoint>),
     Select(Option<(GridPoint, Option<GridPoint>)>),
     Extend(GridPoint),
-    Output(usize, Option<usize>, async_channel::Sender<Option<String>>),
+    Output(
+        usize,
+        Option<usize>,
+        bool,
+        async_channel::Sender<Option<String>>,
+    ),
     Copy(bool, async_channel::Sender<Option<String>>),
 }
 
@@ -262,8 +271,9 @@ impl TerminalQueue {
                         }
                         TerminalRequest::Select(range) => session.select(range),
                         TerminalRequest::Extend(end) => session.extend_selection(end, false),
-                        TerminalRequest::Output(line, next, copied) => {
-                            let _ = copied.try_send(session.command_result(line, next));
+                        TerminalRequest::Output(line, next, continuation, copied) => {
+                            let _ =
+                                copied.try_send(session.command_result(line, next, continuation));
                         }
                         TerminalRequest::Copy(clear, copied) => {
                             let _ = copied.try_send(session.copy_selection(clear));
@@ -294,6 +304,9 @@ pub struct TerminalView {
     production: bool,
     profile: Profile,
     focus: FocusHandle,
+    pane_focus: FocusHandle,
+    pane_menu_open: bool,
+    _pane_focus_subscriptions: [Subscription; 2],
     frame: Rc<RefCell<Frame>>,
     grid: Entity<TerminalGrid>,
     snapshot_dirty: bool,
@@ -304,6 +317,7 @@ pub struct TerminalView {
     initial_size: async_channel::Sender<crate::terminal_core::Size>,
     session: Option<Arc<Session>>,
     ssh: Option<SshConnection>,
+    ssh_reconnecting: bool,
     ssh_reconnected_at: Option<Instant>,
     health_task: Option<Task<()>>,
     health: Option<Result<(LinuxHealth, LinuxRates), SharedString>>,
@@ -328,6 +342,11 @@ pub struct TerminalView {
     _font_subscription: Subscription,
     applied_theme: TerminalTheme,
     search_task: Option<Task<()>>,
+    search_results: crate::terminal_core::SearchResults,
+    search_query: String,
+    search_options: SearchOptions,
+    search_pattern: Option<SearchPattern>,
+    search_steps: i64,
     terminal_queue: Option<TerminalQueue>,
     browser_request: Option<BrowserRequest>,
     scroll_remainder: f32,
@@ -337,6 +356,28 @@ pub struct TerminalView {
 }
 
 const CONNECTING_LABEL: &str = "Connecting…";
+
+// For a split tab, the highest state is the one shown in the tab strip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum SshTabState {
+    Connected,
+    Connecting,
+    Reconnecting,
+    Disconnected,
+    AwaitingAction,
+}
+
+impl SshTabState {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Connected => "SSH connected",
+            Self::Connecting => "SSH connecting",
+            Self::Reconnecting => "SSH reconnecting",
+            Self::Disconnected => "SSH disconnected",
+            Self::AwaitingAction => "SSH needs your input",
+        }
+    }
+}
 
 fn ssh_status(user: &str, host: &str) -> String {
     format!("SSH • {user}@{host}")
@@ -354,16 +395,25 @@ fn terminal_canvas(production: bool, disconnected: bool, danger: Hsla) -> Div {
 
 impl TerminalView {
     pub fn new(profile: Profile, smoke: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let pane_focus = cx.focus_handle();
+        let pane_focus_subscriptions = [
+            cx.on_focus_in(&pane_focus, window, |_, _, cx| cx.notify()),
+            cx.on_focus_out(&pane_focus, window, |_, _, _, cx| cx.notify()),
+        ];
         let search = cx.new(|cx| InputState::new(window, cx));
-        let subscription = cx.subscribe(&search, |view, input, event, cx| {
-            if matches!(event, InputEvent::PressEnter { .. }) {
-                let query = input.read(cx).value().to_string();
-                view.find(query, cx);
+        let subscription = cx.subscribe(&search, |view, input, event, cx| match event {
+            InputEvent::Change if view.search_open => {
+                view.start_search(input.read(cx).value().to_string(), true, cx);
             }
+            InputEvent::PressEnter { shift, .. } if view.search_open => {
+                view.move_match(!shift, cx);
+            }
+            _ => {}
         });
         cx.observe_global::<SshPreferences>(|view, cx| {
             if !cx.global::<SshPreferences>().auto_reconnect && view.ssh_retry.take().is_some() {
                 view.status = Some("SSH auto-reconnect disabled".into());
+                cx.refresh_windows();
                 cx.notify();
             }
         })
@@ -404,6 +454,9 @@ impl TerminalView {
             production,
             profile,
             focus: cx.focus_handle(),
+            pane_focus,
+            pane_menu_open: false,
+            _pane_focus_subscriptions: pane_focus_subscriptions,
             frame,
             grid,
             snapshot_dirty: false,
@@ -414,6 +467,7 @@ impl TerminalView {
             initial_size,
             session: None,
             ssh: None,
+            ssh_reconnecting: false,
             ssh_reconnected_at: None,
             health_task: None,
             health: None,
@@ -438,6 +492,11 @@ impl TerminalView {
             _font_subscription: font_subscription,
             applied_theme: TerminalTheme::default(),
             search_task: None,
+            search_results: Default::default(),
+            search_query: String::new(),
+            search_options: Default::default(),
+            search_pattern: None,
+            search_steps: 0,
             terminal_queue: None,
             browser_request: None,
             scroll_remainder: 0.,
@@ -479,6 +538,7 @@ impl TerminalView {
                                 fields,
                                 remember: false,
                             });
+                            window.refresh();
                             cx.notify();
                         })
                     }),
@@ -605,7 +665,8 @@ impl TerminalView {
             match launch.await {
                 Ok((session, ssh, shell_ended, log_notice)) => {
                     let connected_at = Instant::now();
-                    let reconnected = reconnecting && ssh.is_some();
+                    let ssh_connected = ssh.is_some();
+                    let reconnected = reconnecting && ssh_connected;
                     let updates = session.notifications();
                     let Ok(scrolled) = view.update(cx, |view, cx| {
                         view.ssh_prompt = None;
@@ -620,6 +681,7 @@ impl TerminalView {
                             .or(log_notice)
                             .map(Into::into);
                         view.ssh = ssh;
+                        view.ssh_reconnecting = false;
                         if reconnected && TabAnimation::motion_allowed(cx) {
                             view.ssh_reconnected_at = Some(Instant::now());
                         }
@@ -628,7 +690,7 @@ impl TerminalView {
                     }) else {
                         return;
                     };
-                    if reconnected {
+                    if ssh_connected {
                         let _ = window_handle.update(cx, |_, window, _| window.refresh());
                     }
                     while updates.recv().await.is_ok() {
@@ -739,6 +801,25 @@ impl TerminalView {
         self.disconnected
     }
 
+    pub(crate) fn ssh_tab_state(&self) -> Option<SshTabState> {
+        if !matches!(self.profile.transport, Transport::Ssh(_)) {
+            return None;
+        }
+        Some(if self.ssh_prompt.is_some() {
+            SshTabState::AwaitingAction
+        } else if self.ssh_retry.is_some() {
+            SshTabState::Reconnecting
+        } else if self.disconnected {
+            SshTabState::Disconnected
+        } else if self.ssh.is_some() {
+            SshTabState::Connected
+        } else if self.ssh_reconnecting {
+            SshTabState::Reconnecting
+        } else {
+            SshTabState::Connecting
+        })
+    }
+
     pub(crate) fn ssh_reconnected_at(&self) -> Option<Instant> {
         self.ssh_reconnected_at
     }
@@ -774,6 +855,7 @@ impl TerminalView {
                     if SshPreferences::current(cx).retry_seconds(index).is_none() {
                         view.ssh_retry = None;
                         view.status = Some("SSH automatic retry stopped by settings".into());
+                        window.refresh();
                         cx.notify();
                         return;
                     }
@@ -823,8 +905,13 @@ impl TerminalView {
         self.stop_selection_drag();
         self.reset_cursor_blink();
         self.search_task = None;
+        self.search_results = Default::default();
+        self.search_query.clear();
+        self.search_pattern = None;
+        self.search_open = false;
         self.readout = None;
         self.disconnected = false;
+        self.ssh_reconnecting = true;
         self.ssh_reconnected_at = None;
         self.status = Some(CONNECTING_LABEL.into());
         self.ssh_prompt = None;
@@ -865,16 +952,23 @@ impl TerminalView {
             return;
         }
         if let Some(session) = &self.session {
-            let submitted = self.ssh_prompt.is_none() && text.ends_with('\r');
-            self.status = match session.input(text) {
+            let submitted = text.ends_with('\r');
+            let follow_input = submitted || text.chars().next().is_some_and(|ch| !ch.is_control());
+            self.status = match session.input(text.clone()) {
                 Ok(true) => None,
                 Ok(false) => Some("Terminal input queue is full".into()),
                 Err(error) => Some(error.to_string().into()),
             };
-            if submitted && self.status.is_none() {
+            if self.ssh_prompt.is_none() && self.status.is_none() {
+                if follow_input {
+                    // Keep the return to the live prompt ordered with any pending scrolls.
+                    self.terminal_request(TerminalRequest::Scroll(ScrollRequest::Offset(0), None));
+                }
                 let mut frame = self.frame.borrow_mut();
-                frame.command_enter();
-                self.browser_request = frame.viewport.and_then(BrowserRequest::after_enter);
+                frame.track_input(&text);
+                if submitted {
+                    self.browser_request = frame.viewport.and_then(BrowserRequest::after_enter);
+                }
             }
             self.reset_cursor_blink();
             cx.notify();
@@ -1037,6 +1131,12 @@ impl TerminalView {
                         std::mem::swap(&mut frame.cells, &mut cells);
                         spare_revision = revision;
                         view.commands.refresh_inline(&mut frame, cx);
+                        if view.search_open {
+                            frame.highlight_search(
+                                view.search_pattern.as_ref(),
+                                view.search_results.visible_match(viewport),
+                            );
+                        }
                         frame.resolve_command_time();
                         if let Some(url) =
                             BrowserRequest::poll(&mut view.browser_request, &frame.cells, viewport)
@@ -1056,6 +1156,17 @@ impl TerminalView {
                 }
                 view.spare_rows = rows;
                 if changed || view.snapshot_dirty {
+                    if view.search_open
+                        && view.search_pattern.is_some()
+                        && view.search_task.is_none()
+                        && view
+                            .frame
+                            .borrow()
+                            .viewport
+                            .is_some_and(|vp| vp.content_revision != view.search_results.revision)
+                    {
+                        view.scan_matches(false, cx);
+                    }
                     cx.notify();
                 }
             });
@@ -1342,36 +1453,103 @@ impl TerminalView {
         }
     }
 
-    fn find(&mut self, query: String, cx: &mut Context<Self>) {
+    fn update_search_highlight(&self, cx: &mut Context<Self>) {
+        let mut frame = self.frame.borrow_mut();
+        let current = frame
+            .viewport
+            .and_then(|vp| self.search_results.visible_match(vp));
+        frame.highlight_search(self.search_pattern.as_ref(), current);
+        App::notify(cx, self.grid.entity_id());
+    }
+
+    fn start_search(&mut self, query: String, jump: bool, cx: &mut Context<Self>) {
         self.search_task = None;
+        self.search_pattern = if query.is_empty() {
+            None
+        } else {
+            SearchPattern::new(&query, self.search_options).ok()
+        };
+        self.search_query = query;
+        self.search_steps = 0;
+        self.search_results = Default::default();
+        self.update_search_highlight(cx);
+        if self.search_pattern.is_some() {
+            self.scan_matches(jump, cx);
+        }
+        cx.notify();
+    }
+
+    fn scan_matches(&mut self, jump: bool, cx: &mut Context<Self>) {
         let Some(session) = self.session.clone() else {
             return;
         };
-        if query.is_empty() {
+        let Some(pattern) = self.search_pattern.clone() else {
             return;
-        }
+        };
         let (result, search) = async_channel::bounded(1);
-        cx.background_executor()
-            .spawn(async move {
-                let matched = session.find_latest_until(&query, || result.is_closed());
-                let _ = result.try_send(matched);
-            })
-            .detach();
         self.search_task = Some(cx.spawn(async move |view, cx| {
-            let Ok(result) = search.recv().await else {
+            // Coalesce edits before scanning a large scrollback buffer.
+            cx.background_executor()
+                .timer(Duration::from_millis(80))
+                .await;
+            cx.background_executor()
+                .spawn(async move {
+                    let matches = session.search_scrollback(&pattern, || result.is_closed(), false);
+                    let _ = result.try_send(matches);
+                })
+                .detach();
+            let Ok(Some(mut matches)) = search.recv().await else {
                 return;
             };
             let _ = view.update(cx, |view, cx| {
                 view.search_task = None;
-                if let Some(offset) = result {
-                    view.scroll(ScrollRequest::Offset(offset), cx);
-                    view.status = None;
+                if matches.total > 0 {
+                    let base = view.search_results.index.min(matches.total - 1);
+                    matches.index =
+                        (base as i64 + view.search_steps).rem_euclid(matches.total as i64) as usize;
+                }
+                view.search_results = matches;
+                let navigate = jump || view.search_steps != 0;
+                view.search_steps = 0;
+                if navigate {
+                    view.reveal_match(cx);
                 } else {
-                    view.status = Some("No match in scrollback".into());
+                    view.update_search_highlight(cx);
+                }
+                if view
+                    .frame
+                    .borrow()
+                    .viewport
+                    .is_some_and(|vp| vp.content_revision > view.search_results.revision)
+                {
+                    view.scan_matches(false, cx);
                 }
                 cx.notify();
             });
         }));
+    }
+
+    fn move_match(&mut self, older: bool, cx: &mut Context<Self>) {
+        let query = self.search.read(cx).value().to_string();
+        if self.search_query != query {
+            self.start_search(query, true, cx);
+        } else if self.search_task.is_some() && self.search_results.total == 0 {
+            self.search_steps += if older { 1 } else { -1 };
+        } else {
+            self.search_results.step(older);
+            self.reveal_match(cx);
+        }
+    }
+
+    fn reveal_match(&mut self, cx: &mut Context<Self>) {
+        let Some((line, _)) = self.search_results.current() else {
+            return;
+        };
+        // Leave room above the result for the floating search bar.
+        let offset = (3 - line).max(0) as u32;
+        self.scroll(ScrollRequest::Offset(offset), cx);
+        self.update_search_highlight(cx);
+        cx.notify();
     }
 
     fn queue_scroll(&mut self, request: ScrollRequest) {
@@ -1614,7 +1792,11 @@ impl TerminalView {
         }
     }
 
-    fn status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn contains_pane_focus(&self, window: &Window, cx: &App) -> bool {
+        self.focus.contains_focused(window, cx) || self.pane_focus.contains_focused(window, cx)
+    }
+
+    fn status_bar(&self, focused: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let connection = match &self.profile.transport {
             Transport::Ssh(ssh) => ssh_status(&ssh.user, &ssh.host),
             Transport::Telnet { host, port } => format!("{host}:{port}"),
@@ -1641,9 +1823,16 @@ impl TerminalView {
             ),
             None => (connection, size),
         };
-        let focus = self.focus.clone();
+        let theme = cx.theme();
+        let ring = theme.ring;
+        let background = if focused {
+            theme.status_bar.blend(ring.opacity(0.12))
+        } else {
+            theme.status_bar
+        };
         div()
             .id("terminal-statusbar")
+            .relative()
             .flex()
             .items_center()
             .gap(ui::space::XS)
@@ -1652,10 +1841,29 @@ impl TerminalView {
             .px(ui::space::XS)
             .border_t_1()
             .border_color(cx.theme().status_bar_border)
-            .bg(cx.theme().status_bar)
+            .bg(background)
             .caption_text()
-            .text_color(cx.theme().muted_foreground)
-            .child(crate::appearance::profile_icon(&self.profile.transport).size(px(12.)))
+            .text_color(if focused {
+                theme.foreground
+            } else {
+                theme.muted_foreground
+            })
+            .when(focused, |bar| {
+                bar.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .h(px(2.))
+                        .bg(ring),
+                )
+            })
+            .child(
+                crate::appearance::profile_icon(&self.profile.transport)
+                    .size(px(12.))
+                    .flex_none(),
+            )
             .child(
                 div()
                     .flex()
@@ -1694,71 +1902,37 @@ impl TerminalView {
                         )
                     }),
             )
-            .when(self.sftp_visible, |bar| {
-                let sync = self
-                    .sftp
-                    .as_ref()
-                    .is_some_and(|browser| browser.read(cx).following_shell());
+            .when(self.production, |bar| {
                 bar.child(
                     div()
                         .flex_none()
-                        .child(if sync { "SFTP / Follow CWD" } else { "SFTP" }),
+                        .text_color(cx.theme().danger)
+                        .child("PROD"),
                 )
             })
             .child(
-                ui::button("production-guard")
-                    .ghost()
-                    .xsmall()
-                    .label(if self.production { "PROD" } else { "Guard" })
-                    .when(self.production, |button| {
-                        button.text_color(cx.theme().danger)
-                    })
-                    .tooltip("Toggle production warnings for this pane")
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        view.production = !view.production;
-                        view.focus.focus(window, cx);
-                        cx.notify();
-                    })),
-            )
-            .child(
-                ui::button("command-tools")
-                    .ghost()
-                    .xsmall()
-                    .icon(Icon::default().path("icons/terminal.svg"))
-                    .tooltip("Command library (Ctrl+Shift+Space)")
-                    .accessibility_label("Command library")
-                    .on_click(cx.listener(|view, _, window, cx| view.toggle_commands(window, cx))),
-            )
-            .when(self.ssh.is_some() && !self.disconnected, |bar| {
-                bar.child(
-                    ui::button("ssh-health")
-                        .ghost()
-                        .xsmall()
-                        .label(if self.health_task.is_some() {
-                            "Hide Health"
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(ui::space::XS)
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .when(self.sftp_visible, |details| {
+                        let sync = self
+                            .sftp
+                            .as_ref()
+                            .is_some_and(|browser| browser.read(cx).following_shell());
+                        details.child(div().flex_none().child(if sync {
+                            "SFTP / Follow CWD"
                         } else {
-                            "Health"
-                        })
-                        .tooltip("Toggle live Linux host metrics")
-                        .on_click(cx.listener(|view, _, _, cx| view.toggle_health(cx))),
-                )
-            })
-            .children(size)
-            .child(div().flex_none().child("UTF-8"))
-            .child(
-                ui::button("close-pane")
-                    .ghost()
-                    .xsmall()
-                    .flex_none()
-                    .icon(Icon::default().path("icons/close.svg"))
-                    .tooltip("Close pane")
-                    .accessibility_label("Close pane")
-                    .on_click(move |_, window, cx| {
-                        cx.stop_propagation();
-                        focus.focus(window, cx);
-                        window.dispatch_action(Box::new(ClosePane), cx);
-                    }),
+                            "SFTP"
+                        }))
+                    })
+                    .children(size)
+                    .child(div().flex_none().child("UTF-8")),
             )
+            .child(self.pane_actions(cx))
     }
 }
 
@@ -1851,6 +2025,8 @@ impl Render for TerminalView {
             .on_action(|_: &ResetTerminalFontSize, _, cx| set_font_size(DEFAULT_FONT_SIZE, cx))
             .on_action(cx.listener(|view, _: &Find, window, cx| {
                 view.search_open = true;
+                let query = view.search.read(cx).value().to_string();
+                view.start_search(query, false, cx);
                 cx.notify();
                 let search = view.search.clone();
                 window.on_next_frame(move |window, cx| search.focus_handle(cx).focus(window, cx));
@@ -1863,10 +2039,15 @@ impl Render for TerminalView {
                     view.reset_cursor_blink();
                     view.stop_selection_drag();
                     let output = view.frame.borrow().output_at(event.position);
-                    if let Some((line, next)) = output {
+                    if let Some((line, next, continuation)) = output {
                         cx.stop_propagation();
                         let (reply, copied) = async_channel::bounded(1);
-                        view.terminal_request(TerminalRequest::Output(line, next, reply));
+                        view.terminal_request(TerminalRequest::Output(
+                            line,
+                            next,
+                            continuation,
+                            reply,
+                        ));
                         view.receive_copy(copied, Some(line), cx);
                         return;
                     }
@@ -2000,41 +2181,6 @@ impl Render for TerminalView {
             .bg(cx.theme().background)
             .child(terminal)
             .children(self.scrollbar(cx));
-        if self.ssh.is_some() {
-            let label = if self.sftp_visible {
-                "Hide SFTP files"
-            } else {
-                "Show SFTP files"
-            };
-            let icon = if self.sftp_visible {
-                "icons/folder-open.svg"
-            } else {
-                "icons/folder.svg"
-            };
-            pane = pane.child(
-                div()
-                    .id("floating-sftp")
-                    .absolute()
-                    .top(px(8.))
-                    .right(px(12.))
-                    .occlude()
-                    .rounded(ui::tokens::CONTROL_RADIUS)
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .bg(cx.theme().popover)
-                    .shadow_sm()
-                    .child(
-                        ui::button("floating-sftp-toggle")
-                            .ghost()
-                            .icon(Icon::default().path(icon))
-                            .tooltip_with_action(label, &ToggleSftp, Some("Terminal"))
-                            .accessibility_label(label)
-                            .on_click(
-                                cx.listener(|view, _, window, cx| view.toggle_sftp(window, cx)),
-                            ),
-                    ),
-            );
-        }
         if let Some(readout) = &self.readout {
             pane = pane.child(
                 div()
@@ -2080,6 +2226,57 @@ impl Render for TerminalView {
             );
         }
         if self.search_open && self.readout.is_none() {
+            let total = self.search_results.total;
+            let counter = if self.search_query.is_empty() {
+                String::new()
+            } else if self.search_pattern.is_none() {
+                "Invalid pattern".to_owned()
+            } else if self.search_task.is_some() && total == 0 {
+                "…".to_owned()
+            } else if total == 0 {
+                "0 of 0".to_owned()
+            } else {
+                format!("{} of {total}", self.search_results.index + 1)
+            };
+            let options = self.search_options;
+            let toggle = |id,
+                          symbol: &'static str,
+                          label: &'static str,
+                          active: bool,
+                          changed: SearchOptions| {
+                ui::button(id)
+                    .ghost()
+                    .xsmall()
+                    .label(symbol)
+                    .selected(active)
+                    .toggled(active)
+                    .when(active, |button| {
+                        button
+                            .bg(cx.theme().secondary)
+                            .text_color(cx.theme().primary)
+                    })
+                    .accessibility_label(label)
+                    .tooltip(label)
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.search.focus_handle(cx).focus(window, cx);
+                        view.search_options = changed;
+                        let query = view.search.read(cx).value().to_string();
+                        view.start_search(query, true, cx);
+                    }))
+            };
+            let navigate = |id, icon, label: &'static str, older| {
+                ui::button(id)
+                    .ghost()
+                    .xsmall()
+                    .icon(Icon::new(icon))
+                    .accessibility_label(label)
+                    .tooltip(label)
+                    .disabled(total == 0 && self.search_task.is_none())
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.search.focus_handle(cx).focus(window, cx);
+                        view.move_match(older, cx);
+                    }))
+            };
             pane = pane.child(
                 div()
                     .id("scrollback-search")
@@ -2087,18 +2284,26 @@ impl Render for TerminalView {
                     .absolute()
                     .top(px(8.))
                     .left(px(8.))
-                    .right(if self.ssh.is_some() { px(50.) } else { px(12.) })
+                    .right(px(12.))
                     .flex()
                     .justify_end()
+                    .capture_action(cx.listener(|view, _: &MoveUp, _, cx| {
+                        cx.stop_propagation();
+                        view.move_match(true, cx);
+                    }))
+                    .capture_action(cx.listener(|view, _: &MoveDown, _, cx| {
+                        cx.stop_propagation();
+                        view.move_match(false, cx);
+                    }))
                     .on_action(cx.listener(|view, _: &DismissSearch, window, cx| {
                         view.search_open = false;
-                        view.search_task = None;
+                        view.start_search(String::new(), false, cx);
                         view.focus.focus(window, cx);
                         cx.notify();
                     }))
                     .child(
                         div()
-                            .w(px(300.))
+                            .w(px(520.))
                             .max_w_full()
                             .min_w_0()
                             .occlude()
@@ -2108,7 +2313,64 @@ impl Render for TerminalView {
                             .bg(cx.theme().sidebar)
                             .p(ui::space::XS)
                             .shadow_lg()
-                            .child(ui::search(&self.search, "Find in scrollback")),
+                            .flex()
+                            .items_center()
+                            .gap(ui::space::XS)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(ui::search(&self.search, "Find in scrollback")),
+                            )
+                            .child(
+                                div()
+                                    .caption_text()
+                                    .flex_none()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(counter),
+                            )
+                            .child(toggle(
+                                "find-case",
+                                "Aa",
+                                "Match case",
+                                options.match_case,
+                                SearchOptions {
+                                    match_case: !options.match_case,
+                                    ..options
+                                },
+                            ))
+                            .child(toggle(
+                                "find-word",
+                                "ab",
+                                "Whole word",
+                                options.whole_word,
+                                SearchOptions {
+                                    whole_word: !options.whole_word,
+                                    ..options
+                                },
+                            ))
+                            .child(toggle(
+                                "find-regex",
+                                ".*",
+                                "Regular expression",
+                                options.regex,
+                                SearchOptions {
+                                    regex: !options.regex,
+                                    ..options
+                                },
+                            ))
+                            .child(navigate(
+                                "find-older",
+                                IconName::ChevronUp,
+                                "Previous match (↑)",
+                                true,
+                            ))
+                            .child(navigate(
+                                "find-newer",
+                                IconName::ChevronDown,
+                                "Next match (↓)",
+                                false,
+                            )),
                     ),
             );
         }
@@ -2316,7 +2578,14 @@ impl Render for TerminalView {
             pane = pane.child(panel);
         }
         let root = crate::workspace_smoke::track_terminal(div(), cx.entity_id(), cx);
-        let mut root = root.size_full().flex().flex_col();
+        let focused = self.contains_pane_focus(window, cx) || self.pane_menu_open;
+        pane_smoke::record_focus(cx.entity_id(), focused, cx);
+        let mut root = root
+            .id("terminal-pane")
+            .track_focus(&self.pane_focus)
+            .size_full()
+            .flex()
+            .flex_col();
         if let Some(prompt) = &self.ssh_prompt {
             let mut form = div()
                 .id("ssh-auth-prompt")
@@ -2375,6 +2644,7 @@ impl Render for TerminalView {
                                 prompt.challenge.respond_host_key(decision);
                             }
                             view.focus.focus(window, cx);
+                            window.refresh();
                             cx.notify();
                         },
                     )));
@@ -2393,6 +2663,7 @@ impl Render for TerminalView {
                                 .respond_with_remember(answers, prompt.remember);
                         }
                         view.focus.focus(window, cx);
+                        window.refresh();
                         cx.notify();
                     }),
                 ));
@@ -2403,38 +2674,19 @@ impl Render for TerminalView {
                         cx.listener(|view, _, window, cx| {
                             view.ssh_prompt = None;
                             view.focus.focus(window, cx);
+                            window.refresh();
                             cx.notify();
                         }),
                     )),
                 ),
             );
         }
-        if self.disconnected {
-            root =
-                root.child(
-                    ui::toolbar(cx)
-                        .p(ui::space::XS)
-                        .when(self.ssh_retry.is_some(), |row| {
-                            row.child(
-                                ui::button("cancel-ssh-retry")
-                                    .label("Cancel retry")
-                                    .on_click(cx.listener(|view, _, _, cx| {
-                                        view.ssh_retry = None;
-                                        view.status = Some("Automatic reconnect cancelled".into());
-                                        cx.notify();
-                                    })),
-                            )
-                        })
-                        .child(ui::button("reconnect-session").label("Reconnect").on_click(
-                            cx.listener(|view, _, window, cx| view.reconnect(window, cx)),
-                        )),
-                );
-        }
         let row = div();
         #[cfg(all(test, windows))]
         let row = crate::sftp::browser::gui_test::track_split(row, cx);
         let mut row = row
             .id("terminal-pane-body")
+            .relative()
             .flex()
             .flex_1()
             .min_h_0()
@@ -2525,7 +2777,20 @@ impl Render for TerminalView {
                     cx,
                 ));
         }
-        root.child(row).child(self.status_bar(cx))
+        // Keep the keyboard outline out of terminal grid sizing and preserve warning borders.
+        let padding = self.frame.borrow().typography.layout.padding;
+        let row = row.when(
+            focused && !self.production && !self.disconnected && padding > 0,
+            |row| {
+                let outline = div().absolute().inset_0().border_color(cx.theme().ring);
+                row.child(if padding == 1 {
+                    outline.border_1()
+                } else {
+                    outline.border_2()
+                })
+            },
+        );
+        root.child(row).child(self.status_bar(focused, cx))
     }
 }
 

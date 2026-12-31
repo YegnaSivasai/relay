@@ -17,8 +17,12 @@ use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::{Config, cell::LineLength, color::Colors};
 use alacritty_terminal::vte::ansi::{Color, CursorStyle, NamedColor};
 use anyhow::{Result, anyhow};
-use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
+#[cfg(not(windows))]
+use portable_pty::native_pty_system;
+use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize};
 
+#[cfg(windows)]
+mod conpty;
 mod input;
 mod output;
 mod process_wait;
@@ -83,10 +87,89 @@ impl Dimensions for Size {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SearchOptions {
+    pub match_case: bool,
+    pub whole_word: bool,
+    pub regex: bool,
+}
+
+#[derive(Clone)]
+pub(crate) struct SearchPattern {
+    expression: regex::Regex,
+    pub search_padding: bool,
+}
+
+impl SearchPattern {
+    pub fn new(query: &str, options: SearchOptions) -> Result<Self, regex::Error> {
+        let mut source = if options.regex {
+            query.to_owned()
+        } else {
+            regex::escape(query)
+        };
+        if options.whole_word {
+            source = format!(r"\b(?:{source})\b");
+        }
+        let expression = regex::RegexBuilder::new(&source)
+            .case_insensitive(!options.match_case)
+            .size_limit(2 << 20)
+            .build()?;
+        Ok(Self {
+            expression,
+            search_padding: !options.regex && query.ends_with(' '),
+        })
+    }
+
+    pub fn matches<'a>(
+        &'a self,
+        line: &'a str,
+    ) -> impl Iterator<Item = std::ops::Range<usize>> + 'a {
+        self.expression
+            .find_iter(line)
+            .filter(|hit| !hit.is_empty())
+            .map(|hit| hit.range())
+    }
+}
+
+/// One cumulative count per matching line, even for dense queries like a space.
+#[derive(Default)]
+pub(crate) struct SearchResults {
+    pub revision: u64,
+    history: usize,
+    rows: Vec<(i32, usize)>,
+    pub total: usize,
+    pub index: usize,
+}
+
+impl SearchResults {
+    pub fn step(&mut self, older: bool) {
+        if self.total > 0 {
+            let delta = if older { 1 } else { self.total - 1 };
+            self.index = (self.index + delta) % self.total;
+        }
+    }
+
+    // Rows are scanned newest first, but the renderer paints left to right.
+    pub fn current(&self) -> Option<(i32, usize)> {
+        let pos = self.rows.partition_point(|&(_, start)| start <= self.index);
+        let (line, _) = *self.rows.get(pos.checked_sub(1)?)?;
+        let end = self.rows.get(pos).map_or(self.total, |&(_, start)| start);
+        Some((line, end - self.index - 1))
+    }
+
+    pub fn visible_match(&self, view: Viewport) -> Option<(usize, usize)> {
+        let (line, occurrence) = self.current()?;
+        let row = (line + view.display_offset as i32 + self.history as i32
+            - view.history_size as i32) as usize;
+        (row < view.rows).then_some((row, occurrence))
+    }
+}
+
 struct State {
     term: Term<Events>,
     palette: Palette,
     revision: u64,
+    content_revision: u64,
     ended: bool,
     shell_directory: Option<String>,
     projected_view: Option<Viewport>,
@@ -140,6 +223,7 @@ impl DisplayCell {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Viewport {
     pub revision: u64,
+    pub content_revision: u64,
     pub columns: usize,
     pub rows: usize,
     pub cursor: Option<(usize, usize, CursorShape)>,
@@ -228,9 +312,6 @@ impl Session {
         environment: Option<HashMap<String, String>>,
         transcript: Option<File>,
     ) -> Result<Self> {
-        let pair = native_pty_system()
-            .openpty(size.pty())
-            .map_err(native_error)?;
         let mut command = CommandBuilder::new(executable);
         command.args(args);
         command.cwd(cwd);
@@ -242,6 +323,26 @@ impl Session {
                 command.env(key, value);
             }
         }
+        #[cfg(windows)]
+        {
+            conpty::open(command, size, history, transcript)
+        }
+        #[cfg(not(windows))]
+        {
+            Self::open_native_pty(command, size, history, transcript)
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn open_native_pty(
+        command: CommandBuilder,
+        size: Size,
+        history: u32,
+        transcript: Option<File>,
+    ) -> Result<Self> {
+        let pair = native_pty_system()
+            .openpty(size.pty())
+            .map_err(native_error)?;
         let reader = pair.master.try_clone_reader().map_err(native_error)?;
         let writer = pair.master.take_writer().map_err(native_error)?;
         let child = pair.slave.spawn_command(command).map_err(native_error)?;
@@ -331,6 +432,7 @@ impl Session {
             term: Term::new(config, &size, Events(Arc::downgrade(&input))),
             palette: Palette::default(),
             revision: 0,
+            content_revision: 0,
             ended: false,
             shell_directory: None,
             projected_view: None,
@@ -477,6 +579,7 @@ impl Session {
             return Err(native_error("Terminal closed"));
         }
         state.term.resize(size);
+        state.content_revision += 1;
         state.revision += 1;
         let _ = self.updates.try_send(());
         Ok(())
@@ -546,7 +649,12 @@ impl Session {
         }
     }
 
-    pub fn command_result(&self, line: usize, next: Option<usize>) -> Option<String> {
+    pub fn command_result(
+        &self,
+        line: usize,
+        next: Option<usize>,
+        continuation: bool,
+    ) -> Option<String> {
         let state = self.state.lock().unwrap();
         let term = &state.term;
         let grid = term.grid();
@@ -556,6 +664,13 @@ impl Session {
         let end = next.map_or(grid.cursor.point.line, |row| Line(row as i32 - history));
         if start < grid.topmost_line() || end > grid.bottommost_line() || start >= end {
             return None;
+        }
+        if continuation {
+            let text = term.bounds_to_string(
+                GridPoint::new(start, Column(0)),
+                GridPoint::new(Line(end.0 - 1), last),
+            );
+            return Some(text.trim_matches(['\r', '\n']).to_owned());
         }
         // Use the same prompt delimiters as command timestamp detection.
         let prompt = (0..grid.columns())
@@ -724,6 +839,7 @@ impl Session {
         ));
         Viewport {
             revision: state.revision,
+            content_revision: state.content_revision,
             columns,
             rows,
             cursor,
@@ -804,20 +920,40 @@ impl Session {
         }
     }
 
-    /// Scan history on a background executor, releasing the grid between groups
-    /// so an unsuccessful search cannot block PTY parsing across the whole ring.
+    #[cfg(test)]
     pub fn find_latest(&self, query: &str) -> Option<u32> {
         self.find_latest_until(query, || false)
     }
 
-    pub fn find_latest_until(&self, query: &str, cancelled: impl Fn() -> bool) -> Option<u32> {
-        if query.is_empty() || cancelled() {
-            return None;
-        }
-        let needle = query.to_lowercase();
-        // Trailing blank cells can only complete a match ending in a space.
-        let search_padding = needle.ends_with(' ');
-        let mut end = self.state.lock().unwrap().term.screen_lines() as i32;
+    #[cfg(test)]
+    fn find_latest_until(&self, query: &str, cancelled: impl Fn() -> bool) -> Option<u32> {
+        self.search_scrollback(
+            &SearchPattern::new(query, Default::default()).ok()?,
+            cancelled,
+            true,
+        )?
+        .current()
+        .map(|(line, _)| line.saturating_neg().max(0) as u32)
+    }
+
+    /// Search in small batches so typing or cancelling never holds up PTY parsing.
+    pub(crate) fn search_scrollback(
+        &self,
+        pattern: &SearchPattern,
+        cancelled: impl Fn() -> bool,
+        first_only: bool,
+    ) -> Option<SearchResults> {
+        let (mut end, mut results) = {
+            let state = self.state.lock().unwrap();
+            (
+                state.term.screen_lines() as i32,
+                SearchResults {
+                    revision: state.content_revision,
+                    history: state.term.grid().history_size(),
+                    ..Default::default()
+                },
+            )
+        };
         // Reuse one buffer for the batch and search each row after releasing the grid lock.
         let mut text = String::new();
         let mut row_ends = [0; 32];
@@ -831,12 +967,12 @@ impl Session {
                 end = end.min(state.term.screen_lines() as i32);
                 let first = (end - row_ends.len() as i32).max(-(grid.history_size() as i32));
                 if first >= end {
-                    return None;
+                    return Some(results);
                 }
                 text.clear();
                 for (row, row_end) in (first..end).rev().zip(&mut row_ends) {
                     let row = &grid[Line(row)];
-                    let cells = if search_padding {
+                    let cells = if pattern.search_padding {
                         &row[..]
                     } else {
                         &row[..row.line_length()]
@@ -858,16 +994,15 @@ impl Session {
             };
             let mut row_start = 0;
             for (index, &row_end) in row_ends[..count].iter().enumerate() {
-                let row = &mut text[row_start..row_end];
+                let count = pattern.matches(&text[row_start..row_end]).count();
                 row_start = row_end;
-                let matches = if row.is_ascii() {
-                    row.make_ascii_lowercase();
-                    row.contains(&needle)
-                } else {
-                    row.to_lowercase().contains(&needle)
-                };
-                if matches {
-                    return Some((end - 1 - index as i32).saturating_neg().max(0) as u32);
+                if count > 0 {
+                    let line = end - 1 - index as i32;
+                    results.rows.push((line, results.total));
+                    results.total += count;
+                    if first_only {
+                        return Some(results);
+                    }
                 }
             }
             end = first;
