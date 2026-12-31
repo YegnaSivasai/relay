@@ -14,12 +14,14 @@ use crate::terminal_core::ssh::{
     AuthChallenge, HostKeyDecision, LinuxHealth, LinuxRates, SshConnection,
 };
 use crate::terminal_core::{CellFlags, DisplayCell, GridPoint, Session, TermMode};
+use crate::terminal_core::{SearchOptions, SearchPattern};
 use crate::terminal_element::{Frame, TerminalGrid, TerminalOverlay, grid_size};
 use crate::terminal_font::{DEFAULT_FONT_SIZE, TerminalTypography, set_font_size};
 use crate::{
     CopySelection, DecreaseTerminalFontSize, DismissSearch, DismissSftp, DismissTerminalOutput,
     Find, IncreaseTerminalFontSize, Paste, ReadTerminalOutput, ResetTerminalFontSize, ToggleSftp,
 };
+use gpui_kit::base::Selectable as _;
 use gpui_kit::component::{
     ActiveTheme, Disableable, Icon, IconName, Sizable,
     button::ButtonVariants,
@@ -173,7 +175,12 @@ enum TerminalRequest {
     Scroll(ScrollRequest, Option<GridPoint>),
     Select(Option<(GridPoint, Option<GridPoint>)>),
     Extend(GridPoint),
-    Output(usize, Option<usize>, async_channel::Sender<Option<String>>),
+    Output(
+        usize,
+        Option<usize>,
+        bool,
+        async_channel::Sender<Option<String>>,
+    ),
     Copy(bool, async_channel::Sender<Option<String>>),
 }
 
@@ -264,8 +271,9 @@ impl TerminalQueue {
                         }
                         TerminalRequest::Select(range) => session.select(range),
                         TerminalRequest::Extend(end) => session.extend_selection(end, false),
-                        TerminalRequest::Output(line, next, copied) => {
-                            let _ = copied.try_send(session.command_result(line, next));
+                        TerminalRequest::Output(line, next, continuation, copied) => {
+                            let _ =
+                                copied.try_send(session.command_result(line, next, continuation));
                         }
                         TerminalRequest::Copy(clear, copied) => {
                             let _ = copied.try_send(session.copy_selection(clear));
@@ -336,6 +344,8 @@ pub struct TerminalView {
     search_task: Option<Task<()>>,
     search_results: crate::terminal_core::SearchResults,
     search_query: String,
+    search_options: SearchOptions,
+    search_pattern: Option<SearchPattern>,
     search_steps: i64,
     terminal_queue: Option<TerminalQueue>,
     browser_request: Option<BrowserRequest>,
@@ -484,6 +494,8 @@ impl TerminalView {
             search_task: None,
             search_results: Default::default(),
             search_query: String::new(),
+            search_options: Default::default(),
+            search_pattern: None,
             search_steps: 0,
             terminal_queue: None,
             browser_request: None,
@@ -895,6 +907,7 @@ impl TerminalView {
         self.search_task = None;
         self.search_results = Default::default();
         self.search_query.clear();
+        self.search_pattern = None;
         self.search_open = false;
         self.readout = None;
         self.disconnected = false;
@@ -941,7 +954,7 @@ impl TerminalView {
         if let Some(session) = &self.session {
             let submitted = text.ends_with('\r');
             let follow_input = submitted || text.chars().next().is_some_and(|ch| !ch.is_control());
-            self.status = match session.input(text) {
+            self.status = match session.input(text.clone()) {
                 Ok(true) => None,
                 Ok(false) => Some("Terminal input queue is full".into()),
                 Err(error) => Some(error.to_string().into()),
@@ -951,9 +964,9 @@ impl TerminalView {
                     // Keep the return to the live prompt ordered with any pending scrolls.
                     self.terminal_request(TerminalRequest::Scroll(ScrollRequest::Offset(0), None));
                 }
+                let mut frame = self.frame.borrow_mut();
+                frame.track_input(&text);
                 if submitted {
-                    let mut frame = self.frame.borrow_mut();
-                    frame.command_enter();
                     self.browser_request = frame.viewport.and_then(BrowserRequest::after_enter);
                 }
             }
@@ -1120,7 +1133,7 @@ impl TerminalView {
                         view.commands.refresh_inline(&mut frame, cx);
                         if view.search_open {
                             frame.highlight_search(
-                                &view.search_query,
+                                view.search_pattern.as_ref(),
                                 view.search_results.visible_match(viewport),
                             );
                         }
@@ -1144,7 +1157,7 @@ impl TerminalView {
                 view.spare_rows = rows;
                 if changed || view.snapshot_dirty {
                     if view.search_open
-                        && !view.search_query.is_empty()
+                        && view.search_pattern.is_some()
                         && view.search_task.is_none()
                         && view
                             .frame
@@ -1445,17 +1458,22 @@ impl TerminalView {
         let current = frame
             .viewport
             .and_then(|vp| self.search_results.visible_match(vp));
-        frame.highlight_search(&self.search_query, current);
+        frame.highlight_search(self.search_pattern.as_ref(), current);
         App::notify(cx, self.grid.entity_id());
     }
 
     fn start_search(&mut self, query: String, jump: bool, cx: &mut Context<Self>) {
         self.search_task = None;
+        self.search_pattern = if query.is_empty() {
+            None
+        } else {
+            SearchPattern::new(&query, self.search_options).ok()
+        };
         self.search_query = query;
         self.search_steps = 0;
         self.search_results = Default::default();
         self.update_search_highlight(cx);
-        if !self.search_query.is_empty() {
+        if self.search_pattern.is_some() {
             self.scan_matches(jump, cx);
         }
         cx.notify();
@@ -1465,7 +1483,9 @@ impl TerminalView {
         let Some(session) = self.session.clone() else {
             return;
         };
-        let query = self.search_query.clone();
+        let Some(pattern) = self.search_pattern.clone() else {
+            return;
+        };
         let (result, search) = async_channel::bounded(1);
         self.search_task = Some(cx.spawn(async move |view, cx| {
             // Coalesce edits before scanning a large scrollback buffer.
@@ -1474,7 +1494,7 @@ impl TerminalView {
                 .await;
             cx.background_executor()
                 .spawn(async move {
-                    let matches = session.search_scrollback(&query, || result.is_closed(), false);
+                    let matches = session.search_scrollback(&pattern, || result.is_closed(), false);
                     let _ = result.try_send(matches);
                 })
                 .detach();
@@ -2019,10 +2039,15 @@ impl Render for TerminalView {
                     view.reset_cursor_blink();
                     view.stop_selection_drag();
                     let output = view.frame.borrow().output_at(event.position);
-                    if let Some((line, next)) = output {
+                    if let Some((line, next, continuation)) = output {
                         cx.stop_propagation();
                         let (reply, copied) = async_channel::bounded(1);
-                        view.terminal_request(TerminalRequest::Output(line, next, reply));
+                        view.terminal_request(TerminalRequest::Output(
+                            line,
+                            next,
+                            continuation,
+                            reply,
+                        ));
                         view.receive_copy(copied, Some(line), cx);
                         return;
                     }
@@ -2204,12 +2229,40 @@ impl Render for TerminalView {
             let total = self.search_results.total;
             let counter = if self.search_query.is_empty() {
                 String::new()
+            } else if self.search_pattern.is_none() {
+                "Invalid pattern".to_owned()
             } else if self.search_task.is_some() && total == 0 {
                 "…".to_owned()
             } else if total == 0 {
                 "0 of 0".to_owned()
             } else {
                 format!("{} of {total}", self.search_results.index + 1)
+            };
+            let options = self.search_options;
+            let toggle = |id,
+                          symbol: &'static str,
+                          label: &'static str,
+                          active: bool,
+                          changed: SearchOptions| {
+                ui::button(id)
+                    .ghost()
+                    .xsmall()
+                    .label(symbol)
+                    .selected(active)
+                    .toggled(active)
+                    .when(active, |button| {
+                        button
+                            .bg(cx.theme().secondary)
+                            .text_color(cx.theme().primary)
+                    })
+                    .accessibility_label(label)
+                    .tooltip(label)
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.search.focus_handle(cx).focus(window, cx);
+                        view.search_options = changed;
+                        let query = view.search.read(cx).value().to_string();
+                        view.start_search(query, true, cx);
+                    }))
             };
             let navigate = |id, icon, label: &'static str, older| {
                 ui::button(id)
@@ -2250,7 +2303,7 @@ impl Render for TerminalView {
                     }))
                     .child(
                         div()
-                            .w(px(414.))
+                            .w(px(520.))
                             .max_w_full()
                             .min_w_0()
                             .occlude()
@@ -2276,6 +2329,36 @@ impl Render for TerminalView {
                                     .text_color(cx.theme().muted_foreground)
                                     .child(counter),
                             )
+                            .child(toggle(
+                                "find-case",
+                                "Aa",
+                                "Match case",
+                                options.match_case,
+                                SearchOptions {
+                                    match_case: !options.match_case,
+                                    ..options
+                                },
+                            ))
+                            .child(toggle(
+                                "find-word",
+                                "ab",
+                                "Whole word",
+                                options.whole_word,
+                                SearchOptions {
+                                    whole_word: !options.whole_word,
+                                    ..options
+                                },
+                            ))
+                            .child(toggle(
+                                "find-regex",
+                                ".*",
+                                "Regular expression",
+                                options.regex,
+                                SearchOptions {
+                                    regex: !options.regex,
+                                    ..options
+                                },
+                            ))
                             .child(navigate(
                                 "find-older",
                                 IconName::ChevronUp,

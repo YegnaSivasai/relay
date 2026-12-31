@@ -87,6 +87,50 @@ impl Dimensions for Size {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SearchOptions {
+    pub match_case: bool,
+    pub whole_word: bool,
+    pub regex: bool,
+}
+
+#[derive(Clone)]
+pub(crate) struct SearchPattern {
+    expression: regex::Regex,
+    pub search_padding: bool,
+}
+
+impl SearchPattern {
+    pub fn new(query: &str, options: SearchOptions) -> Result<Self, regex::Error> {
+        let mut source = if options.regex {
+            query.to_owned()
+        } else {
+            regex::escape(query)
+        };
+        if options.whole_word {
+            source = format!(r"\b(?:{source})\b");
+        }
+        let expression = regex::RegexBuilder::new(&source)
+            .case_insensitive(!options.match_case)
+            .size_limit(2 << 20)
+            .build()?;
+        Ok(Self {
+            expression,
+            search_padding: !options.regex && query.ends_with(' '),
+        })
+    }
+
+    pub fn matches<'a>(
+        &'a self,
+        line: &'a str,
+    ) -> impl Iterator<Item = std::ops::Range<usize>> + 'a {
+        self.expression
+            .find_iter(line)
+            .filter(|hit| !hit.is_empty())
+            .map(|hit| hit.range())
+    }
+}
+
 /// One cumulative count per matching line, even for dense queries like a space.
 #[derive(Default)]
 pub(crate) struct SearchResults {
@@ -605,7 +649,12 @@ impl Session {
         }
     }
 
-    pub fn command_result(&self, line: usize, next: Option<usize>) -> Option<String> {
+    pub fn command_result(
+        &self,
+        line: usize,
+        next: Option<usize>,
+        continuation: bool,
+    ) -> Option<String> {
         let state = self.state.lock().unwrap();
         let term = &state.term;
         let grid = term.grid();
@@ -615,6 +664,13 @@ impl Session {
         let end = next.map_or(grid.cursor.point.line, |row| Line(row as i32 - history));
         if start < grid.topmost_line() || end > grid.bottommost_line() || start >= end {
             return None;
+        }
+        if continuation {
+            let text = term.bounds_to_string(
+                GridPoint::new(start, Column(0)),
+                GridPoint::new(Line(end.0 - 1), last),
+            );
+            return Some(text.trim_matches(['\r', '\n']).to_owned());
         }
         // Use the same prompt delimiters as command timestamp detection.
         let prompt = (0..grid.columns())
@@ -871,24 +927,22 @@ impl Session {
 
     #[cfg(test)]
     fn find_latest_until(&self, query: &str, cancelled: impl Fn() -> bool) -> Option<u32> {
-        self.search_scrollback(query, cancelled, true)?
-            .current()
-            .map(|(line, _)| line.saturating_neg().max(0) as u32)
+        self.search_scrollback(
+            &SearchPattern::new(query, Default::default()).ok()?,
+            cancelled,
+            true,
+        )?
+        .current()
+        .map(|(line, _)| line.saturating_neg().max(0) as u32)
     }
 
     /// Search in small batches so typing or cancelling never holds up PTY parsing.
     pub(crate) fn search_scrollback(
         &self,
-        query: &str,
+        pattern: &SearchPattern,
         cancelled: impl Fn() -> bool,
         first_only: bool,
     ) -> Option<SearchResults> {
-        if query.is_empty() || cancelled() {
-            return None;
-        }
-        let needle = query.to_lowercase();
-        // Trailing blank cells can only complete a match ending in a space.
-        let search_padding = needle.ends_with(' ');
         let (mut end, mut results) = {
             let state = self.state.lock().unwrap();
             (
@@ -918,7 +972,7 @@ impl Session {
                 text.clear();
                 for (row, row_end) in (first..end).rev().zip(&mut row_ends) {
                     let row = &grid[Line(row)];
-                    let cells = if search_padding {
+                    let cells = if pattern.search_padding {
                         &row[..]
                     } else {
                         &row[..row.line_length()]
@@ -940,14 +994,8 @@ impl Session {
             };
             let mut row_start = 0;
             for (index, &row_end) in row_ends[..count].iter().enumerate() {
-                let row = &mut text[row_start..row_end];
+                let count = pattern.matches(&text[row_start..row_end]).count();
                 row_start = row_end;
-                let count = if row.is_ascii() {
-                    row.make_ascii_lowercase();
-                    row.matches(&needle).count()
-                } else {
-                    row.to_lowercase().matches(&needle).count()
-                };
                 if count > 0 {
                     let line = end - 1 - index as i32;
                     results.rows.push((line, results.total));

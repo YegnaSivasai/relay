@@ -963,7 +963,7 @@ impl SshConnection {
 
     async fn transfer_session(&self, progress: &TransferProgress) -> Result<SftpSession> {
         progress
-            .interruptible(async { Ok(timeout(DEADLINE, self.sftp()).await??) })
+            .interruptible(async { timeout(DEADLINE, self.sftp()).await? })
             .await
     }
 
