@@ -41,6 +41,7 @@ struct Server {
     channel: Option<Channel<server::Msg>>,
     received: Received,
     download: bool,
+    write_delay: Duration,
 }
 
 impl server::Handler for Server {
@@ -142,14 +143,19 @@ impl server::Handler for Server {
         let wire = self.channel.take().expect("session channel");
         russh_sftp::server::run(
             wire.into_stream(),
-            Files(self.received.clone(), self.download, false),
+            Files(
+                self.received.clone(),
+                self.download,
+                false,
+                self.write_delay,
+            ),
         )
         .await;
         Ok(())
     }
 }
 
-struct Files(Received, bool, bool);
+struct Files(Received, bool, bool, Duration);
 
 fn fixture_attrs(path: &[u8]) -> FileAttributes {
     let directory = matches!(
@@ -402,6 +408,9 @@ impl Handler for Files {
     ) -> Result<Status, StatusCode> {
         if handle.as_bytes().ends_with(b"/nested.txt") {
             tokio::time::sleep(Duration::from_millis(850)).await;
+        }
+        if !self.3.is_zero() {
+            tokio::time::sleep(self.3).await;
         }
         if std::env::var_os("RELAY_SFTP_EXPLORER_DROP").is_some() {
             println!(
@@ -714,14 +723,111 @@ async fn check_file_actions(
     Ok(())
 }
 
+pub(crate) struct LoopbackSftp {
+    _runtime: tokio::runtime::Runtime,
+    port: u16,
+    pin: String,
+    key: std::path::PathBuf,
+    received: Received,
+}
+
+impl LoopbackSftp {
+    pub(crate) fn start(
+        directory: &std::path::Path,
+        download: bool,
+        write_delay: Duration,
+    ) -> anyhow::Result<Self> {
+        let runtime = tokio::runtime::Runtime::new()?;
+        let listener =
+            runtime.block_on(async { tokio::net::TcpListener::bind("127.0.0.1:0").await })?;
+        let port = listener.local_addr()?.port();
+        let host = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)?;
+        let pin = host.public_key().fingerprint(HashAlg::Sha256).to_string();
+        let identity = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)?;
+        let key = directory.join("key");
+        std::fs::write(&key, identity.to_openssh(Default::default())?.as_bytes())?;
+        let received = Received::default();
+        let server_received = received.clone();
+        runtime.spawn(async move {
+            let config = Arc::new(server::Config {
+                keys: vec![host],
+                ..Default::default()
+            });
+            while let Ok((socket, _)) = listener.accept().await {
+                let handler = Server {
+                    identity: identity.public_key().clone(),
+                    channel: None,
+                    received: server_received.clone(),
+                    download,
+                    write_delay,
+                };
+                let _ = server::run_stream(config.clone(), socket, handler).await;
+            }
+        });
+        Ok(Self {
+            _runtime: runtime,
+            port,
+            pin,
+            key,
+            received,
+        })
+    }
+
+    pub(crate) fn profile(&self, mut profile: crate::Profile) -> crate::Profile {
+        profile.transport = crate::Transport::Ssh(
+            serde_json::from_value(serde_json::json!({
+                "host": "127.0.0.1", "user": "fixture", "port": self.port,
+                "host_key_sha256": self.pin, "identity_file": self.key
+            }))
+            .expect("SSH fixture profile"),
+        );
+        profile
+    }
+
+    pub(crate) fn received_bytes(&self) -> usize {
+        self.received.lock().unwrap().values().map(Vec::len).sum()
+    }
+
+    pub(crate) fn take_upload(&self) -> Option<Vec<u8>> {
+        self.received
+            .lock()
+            .unwrap()
+            .remove(&SftpHandle::from("/files/drop.txt"))
+    }
+}
+
+pub(crate) fn queue_benchmark_upload(
+    browser: &mut SftpBrowser,
+    source: std::path::PathBuf,
+    cx: &mut gpui_kit::Context<SftpBrowser>,
+) {
+    browser.upload_selection(vec![source], cx);
+}
+
+pub(crate) fn benchmark_directory_ready(browser: &SftpBrowser) -> bool {
+    !browser.busy
+        && browser
+            .directory
+            .as_ref()
+            .is_some_and(|dir| dir.path == "/files")
+}
+
+pub(crate) fn load_benchmark_directory(
+    browser: &mut SftpBrowser,
+    cx: &mut gpui_kit::Context<SftpBrowser>,
+) -> bool {
+    if browser.busy {
+        return false;
+    }
+    browser.load("/files".into(), cx);
+    true
+}
+
+pub(crate) fn benchmark_transfer_state(browser: &SftpBrowser) -> Option<&'static str> {
+    browser.fixture_transfer().map(|(_, state, _)| state)
+}
+
 fn run_fixture(download: bool, embedded: bool) -> anyhow::Result<()> {
-    let runtime = tokio::runtime::Runtime::new()?;
-    let listener =
-        runtime.block_on(async { tokio::net::TcpListener::bind("127.0.0.1:0").await })?;
-    let port = listener.local_addr()?.port();
-    let host = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)?;
-    let pin = host.public_key().fingerprint(HashAlg::Sha256).to_string();
-    let identity = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)?;
     let explorer = if download {
         std::env::var_os("RELAY_SFTP_EXPLORER_DOWNLOAD").is_some()
     } else {
@@ -737,8 +843,7 @@ fn run_fixture(download: bool, embedded: bool) -> anyhow::Result<()> {
     } else {
         tempfile::tempdir()?
     };
-    let key = directory.path().join("key");
-    std::fs::write(&key, identity.to_openssh(Default::default())?.as_bytes())?;
+    let server = LoopbackSftp::start(directory.path(), download, Duration::ZERO)?;
     let source = directory.path().join("Explorer drop fixture");
     let folder = source.join(FOLDER);
     std::fs::create_dir_all(&folder)?;
@@ -763,34 +868,9 @@ fn run_fixture(download: bool, embedded: bool) -> anyhow::Result<()> {
         );
     }
     let destination_check = destination.clone();
-    let received = Received::default();
-    let server_received = received.clone();
-    runtime.spawn(async move {
-        let config = Arc::new(server::Config {
-            keys: vec![host],
-            ..Default::default()
-        });
-        while let Ok((socket, _)) = listener.accept().await {
-            let handler = Server {
-                identity: identity.public_key().clone(),
-                channel: None,
-                received: server_received.clone(),
-                download,
-            };
-            let _ = server::run_stream(config.clone(), socket, handler).await;
-        }
-    });
-    let ssh_profile = embedded.then(|| {
-        let mut profile = crate::Profiles::default().default_profile().clone();
-        profile.transport = crate::Transport::Ssh(
-            serde_json::from_value(serde_json::json!({
-                "host": "127.0.0.1", "user": "fixture", "port": port,
-                "host_key_sha256": pin, "identity_file": key
-            }))
-            .expect("SSH fixture profile"),
-        );
-        profile
-    });
+    let received = server.received.clone();
+    let ssh_profile =
+        embedded.then(|| server.profile(crate::Profiles::default().default_profile().clone()));
     let connection = if embedded {
         None
     } else {
@@ -798,10 +878,10 @@ fn run_fixture(download: bool, embedded: bool) -> anyhow::Result<()> {
             tofu_directory: None,
             ec2_instance_connect: None,
             host: "127.0.0.1".into(),
-            port,
+            port: server.port,
             user: "fixture".into(),
-            host_key_sha256: Some(pin),
-            identity_file: Some(key),
+            host_key_sha256: Some(server.pin.clone()),
+            identity_file: Some(server.key.clone()),
             jump_hosts: vec![],
             outbound_proxy: None,
             proxy_command: None,

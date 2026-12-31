@@ -1582,6 +1582,23 @@ impl TerminalView {
 }
 
 impl TerminalView {
+    #[cfg(all(test, windows))]
+    pub(crate) fn benchmark_grid(&self) -> EntityId {
+        self.grid.entity_id()
+    }
+
+    #[cfg(all(test, windows))]
+    pub(crate) fn benchmark_sftp(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<SftpBrowser>> {
+        if self.sftp.is_none() {
+            self.toggle_sftp(window, cx);
+        }
+        self.sftp.clone()
+    }
+
     fn toggle_sftp(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.ssh.is_none() {
             return;

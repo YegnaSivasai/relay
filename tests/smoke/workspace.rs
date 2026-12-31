@@ -295,7 +295,7 @@ pub(crate) fn require_edge(cx: &App, name: &'static str) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn active_terminal(
+pub(super) fn active_terminal(
     workspace: &Workspace,
     window: &Window,
     cx: &App,
@@ -558,7 +558,12 @@ fn drag_sidebar(original: Pixels, delta: f32, window: &mut Window, cx: &mut App)
     );
 }
 
-fn drag_divider(start: Point<Pixels>, delta: Point<Pixels>, window: &mut Window, cx: &mut App) {
+pub(super) fn drag_divider(
+    start: Point<Pixels>,
+    delta: Point<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) {
     window.dispatch_event(
         PlatformInput::MouseDown(MouseDownEvent {
             position: start,

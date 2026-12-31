@@ -160,6 +160,31 @@ On the local Windows debug build (2026-12-30), the 2,000-frame sparse fixture at
 
 This isolates CPU-side viewport projection. It does not measure GPU drawing, startup, keyboard-to-screen latency, or performance of a remote SSH connection. For comparable timings, use the same machine, profile, and grid dimensions; release-mode results can be obtained by adding `--release` before the test filter.
 
+### Interactive Windows workload
+
+Run on an awake, unlocked Windows desktop with Relay's benchmark window visible. Keep other builds and heavy applications idle while collecting a baseline.
+
+```powershell
+cargo test --locked --release -p relay windows_mixed_workload_benchmark -- --ignored --nocapture --test-threads=1
+```
+
+Relay opens ten live tabs, including a local split and a loopback SSH tab with the SFTP drawer. The benchmark runs idle, colored ConPTY output, a paced 24 MiB SFTP upload, and both workloads together. Each phase reports median, p95, and maximum latency for 40 key echoes, 80 tab switches, and 40 split resizes. Both transfer phases verify that the upload was active during sampling and that the server received the complete file.
+
+Timing starts when the fixture dispatches a GPUI input event. It ends when the terminal grid paints the echoed key, the destination tab paints its grid, or the resized local grid paints with its new column count. The numbers exclude native input delivery and GPU presentation. Use the same machine and display settings when comparing results. The benchmark is opt-in and has no latency threshold in CI.
+
+Two Windows x64 release runs on Intel UHD Graphics 620 at 60 Hz and 125% scaling recorded these p95 ranges in milliseconds.
+
+| Workload | Key echo | Tab switch | Split resize |
+| --- | ---: | ---: | ---: |
+| Idle | 33.1–33.7 | 17.4–17.5 | 50.7–51.1 |
+| Output only | 31.5–32.4 | 16.4–16.5 | 49.4–49.5 |
+| SFTP only | 31.9–32.0 | 17.7–17.9 | 50.3–50.7 |
+| Output and SFTP | 31.8–41.4 | 16.7–18.2 | 49.3–49.8 |
+
+Split resize was the slowest interaction in every phase. The first mixed run showed a longer key-echo tail that the second run did not reproduce. About 3.1 MiB of each upload transferred during the timed samples, and both runs verified the full files afterward. An earlier attempt recorded roughly 250 ms between Windows compositor frames and could not keep the upload active across the sample window. The table uses the two completed runs at the normal display cadence.
+
+### Session scaling
+
 The opt-in session scaling benchmarks open 1, 10 and 50 live terminals at 80 by 24 cells with a configured 5,000-line history. The SSH fixture compares independently authenticated transports with channels on a single shared transport, verifies the transport count, and checks input/output on every channel.
 
 ```powershell

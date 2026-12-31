@@ -128,6 +128,10 @@ mod settings_sidebar_smoke;
 #[path = "../../tests/smoke/workspace.rs"]
 mod workspace_smoke;
 
+#[cfg(all(test, windows))]
+#[path = "../../tests/smoke/mixed_workload.rs"]
+mod mixed_workload;
+
 fn main() {
     app::run();
 }
