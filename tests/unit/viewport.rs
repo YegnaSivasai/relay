@@ -169,6 +169,25 @@ fn viewport_reports_cursor_mode_set_by_terminal_output() {
 }
 
 #[test]
+fn scrollback_navigation_counts_each_occurrence_and_wraps_in_both_directions() {
+    let session = session_from_output("hit hit\r\nother\r\nHIT\r\nhit", 20);
+    let mut results = session.search_scrollback("Hit", || false, false).unwrap();
+    assert_eq!(results.total, 4);
+    for expected in [(1, 0), (0, 0), (-2, 1), (-2, 0), (1, 0)] {
+        assert_eq!(results.current(), Some(expected));
+        results.step(true);
+    }
+    results.step(false);
+    results.step(false);
+    assert_eq!(results.current(), Some((-2, 0)));
+    let mut empty = session
+        .search_scrollback("missing", || false, false)
+        .unwrap();
+    empty.step(true);
+    assert_eq!(empty.current(), None);
+}
+
+#[test]
 fn history_search_preserves_combining_marks_and_space_queries() {
     let session = session_from_output("Needle\r\nCafe\u{301}\r\nfoo\r\nbar", 10);
     assert_eq!(session.find_latest("NEEDLE"), Some(2));

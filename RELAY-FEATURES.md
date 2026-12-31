@@ -30,7 +30,7 @@ Use **Ctrl+Shift+S** or **Settings > SSH & Cloud > Save workspace layout** to sa
 
 ### Selection, search, and shortcuts
 
-Double-click a word or filename to select it, or drag to select a range. Scroll with the mouse wheel. In search, press **Enter** to jump to the newest matching row and **Esc** to return to the terminal.
+Double-click a word or filename to select it, or drag to select a range. Scroll with the mouse wheel. Search starts at the newest match and shows its position and the total count. Use **↑** or **Enter** for older matches and **↓** or **Shift+Enter** for newer ones. Navigation wraps at either end. Press **Esc** to clear highlights and return to the terminal.
 
 | Action | Shortcut |
 | --- | --- |

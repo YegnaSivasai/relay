@@ -60,6 +60,7 @@ impl Output {
         #[cfg(feature = "terminal-diagnostics")]
         let start = Instant::now();
         self.parser.advance(&mut state.term, bytes);
+        state.content_revision += 1;
         #[cfg(feature = "terminal-diagnostics")]
         {
             state.diagnostics.parse_time += start.elapsed();

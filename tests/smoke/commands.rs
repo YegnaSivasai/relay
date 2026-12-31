@@ -430,6 +430,41 @@ async fn verify_scrollback_and_link(
         let view = terminal.read(cx);
         anyhow::ensure!(view.search_open, "Terminal search did not open");
         let search = view.search.clone();
+        search.update(cx, |field, cx| {
+            field.set_value("relay filler ", window, cx);
+            cx.emit(InputEvent::Change);
+        });
+        Ok::<_, anyhow::Error>(())
+    })??;
+    wait_for_terminal(
+        terminal,
+        cx,
+        "Find did not count scrollback matches",
+        |view| view.search_results.total >= 150 && view.search_results.index == 0,
+    )
+    .await?;
+    for (key, expected) in [("up", 1), ("down", 0), ("down", -1), ("up", 0)] {
+        crate::connections_smoke::press(cx, &[key]).await?;
+        wait_for_terminal(
+            terminal,
+            cx,
+            "Search arrow did not select the expected occurrence",
+            |view| {
+                let results = &view.search_results;
+                results.total >= 150
+                    && results.index
+                        == if expected == -1 {
+                            results.total - 1
+                        } else {
+                            expected as usize
+                        }
+                    && view.frame.borrow().search_hits.contains(&2)
+            },
+        )
+        .await?;
+    }
+    cx.update(|window, cx| {
+        let search = terminal.read(cx).search.clone();
         search.update(cx, |field, cx| field.set_value(URL, window, cx));
         Ok::<_, anyhow::Error>(())
     })??;
@@ -444,19 +479,60 @@ async fn verify_scrollback_and_link(
                 .viewport
                 .is_some_and(|view| view.display_offset > 0)
                 && output_lines(view, URL) == 1
+                && view
+                    .frame
+                    .borrow()
+                    .search_hits
+                    .iter()
+                    .filter(|&&hit| hit == 2)
+                    .count()
+                    >= URL.len()
         },
     )
     .await?;
-    crate::connections_smoke::press(cx, &["escape"]).await?;
+    // Find leaves space for its controls. Align the output row with the first
+    // cell before the selection fixture starts its drag from the top left.
     let history_offset = cx.update(|_, cx| {
-        terminal
-            .read(cx)
-            .frame
-            .borrow()
-            .viewport
-            .expect("terminal viewport")
-            .display_offset
-    })?;
+        let frame = terminal.read(cx).frame.borrow();
+        let viewport = frame.viewport.expect("terminal viewport");
+        let row = frame
+            .cells
+            .chunks_exact(viewport.columns)
+            .position(|row| {
+                row.iter()
+                    .map(|cell| cell.character)
+                    .take(URL.len())
+                    .eq(URL.chars())
+            })
+            .ok_or_else(|| anyhow::anyhow!("Search did not show the link output"))?;
+        Ok::<_, anyhow::Error>(viewport.display_offset - row)
+    })??;
+    crate::connections_smoke::press(cx, &["escape"]).await?;
+    cx.update(|_, cx| {
+        anyhow::ensure!(
+            terminal.read(cx).frame.borrow().search_hits.is_empty(),
+            "Esc left scrollback highlights visible"
+        );
+        terminal.update(cx, |view, cx| {
+            view.scroll(
+                super::super::ScrollRequest::Offset(history_offset as u32),
+                cx,
+            );
+        });
+        Ok::<_, anyhow::Error>(())
+    })??;
+    wait_for_terminal(
+        terminal,
+        cx,
+        "Selection fixture did not reach the link row",
+        |view| {
+            view.frame
+                .borrow()
+                .viewport
+                .is_some_and(|grid| grid.display_offset == history_offset)
+        },
+    )
+    .await?;
     verify_selection_scroll(terminal, URL, true, cx).await?;
     cx.update(|_, cx| {
         terminal.update(cx, |view, cx| {

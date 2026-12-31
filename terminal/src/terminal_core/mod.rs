@@ -87,10 +87,45 @@ impl Dimensions for Size {
     }
 }
 
+/// One cumulative count per matching line, even for dense queries like a space.
+#[derive(Default)]
+pub(crate) struct SearchResults {
+    pub revision: u64,
+    history: usize,
+    rows: Vec<(i32, usize)>,
+    pub total: usize,
+    pub index: usize,
+}
+
+impl SearchResults {
+    pub fn step(&mut self, older: bool) {
+        if self.total > 0 {
+            let delta = if older { 1 } else { self.total - 1 };
+            self.index = (self.index + delta) % self.total;
+        }
+    }
+
+    // Rows are scanned newest first, but the renderer paints left to right.
+    pub fn current(&self) -> Option<(i32, usize)> {
+        let pos = self.rows.partition_point(|&(_, start)| start <= self.index);
+        let (line, _) = *self.rows.get(pos.checked_sub(1)?)?;
+        let end = self.rows.get(pos).map_or(self.total, |&(_, start)| start);
+        Some((line, end - self.index - 1))
+    }
+
+    pub fn visible_match(&self, view: Viewport) -> Option<(usize, usize)> {
+        let (line, occurrence) = self.current()?;
+        let row = (line + view.display_offset as i32 + self.history as i32
+            - view.history_size as i32) as usize;
+        (row < view.rows).then_some((row, occurrence))
+    }
+}
+
 struct State {
     term: Term<Events>,
     palette: Palette,
     revision: u64,
+    content_revision: u64,
     ended: bool,
     shell_directory: Option<String>,
     projected_view: Option<Viewport>,
@@ -144,6 +179,7 @@ impl DisplayCell {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Viewport {
     pub revision: u64,
+    pub content_revision: u64,
     pub columns: usize,
     pub rows: usize,
     pub cursor: Option<(usize, usize, CursorShape)>,
@@ -352,6 +388,7 @@ impl Session {
             term: Term::new(config, &size, Events(Arc::downgrade(&input))),
             palette: Palette::default(),
             revision: 0,
+            content_revision: 0,
             ended: false,
             shell_directory: None,
             projected_view: None,
@@ -498,6 +535,7 @@ impl Session {
             return Err(native_error("Terminal closed"));
         }
         state.term.resize(size);
+        state.content_revision += 1;
         state.revision += 1;
         let _ = self.updates.try_send(());
         Ok(())
@@ -745,6 +783,7 @@ impl Session {
         ));
         Viewport {
             revision: state.revision,
+            content_revision: state.content_revision,
             columns,
             rows,
             cursor,
@@ -825,20 +864,42 @@ impl Session {
         }
     }
 
-    /// Scan history on a background executor, releasing the grid between groups
-    /// so an unsuccessful search cannot block PTY parsing across the whole ring.
+    #[cfg(test)]
     pub fn find_latest(&self, query: &str) -> Option<u32> {
         self.find_latest_until(query, || false)
     }
 
-    pub fn find_latest_until(&self, query: &str, cancelled: impl Fn() -> bool) -> Option<u32> {
+    #[cfg(test)]
+    fn find_latest_until(&self, query: &str, cancelled: impl Fn() -> bool) -> Option<u32> {
+        self.search_scrollback(query, cancelled, true)?
+            .current()
+            .map(|(line, _)| line.saturating_neg().max(0) as u32)
+    }
+
+    /// Search in small batches so typing or cancelling never holds up PTY parsing.
+    pub(crate) fn search_scrollback(
+        &self,
+        query: &str,
+        cancelled: impl Fn() -> bool,
+        first_only: bool,
+    ) -> Option<SearchResults> {
         if query.is_empty() || cancelled() {
             return None;
         }
         let needle = query.to_lowercase();
         // Trailing blank cells can only complete a match ending in a space.
         let search_padding = needle.ends_with(' ');
-        let mut end = self.state.lock().unwrap().term.screen_lines() as i32;
+        let (mut end, mut results) = {
+            let state = self.state.lock().unwrap();
+            (
+                state.term.screen_lines() as i32,
+                SearchResults {
+                    revision: state.content_revision,
+                    history: state.term.grid().history_size(),
+                    ..Default::default()
+                },
+            )
+        };
         // Reuse one buffer for the batch and search each row after releasing the grid lock.
         let mut text = String::new();
         let mut row_ends = [0; 32];
@@ -852,7 +913,7 @@ impl Session {
                 end = end.min(state.term.screen_lines() as i32);
                 let first = (end - row_ends.len() as i32).max(-(grid.history_size() as i32));
                 if first >= end {
-                    return None;
+                    return Some(results);
                 }
                 text.clear();
                 for (row, row_end) in (first..end).rev().zip(&mut row_ends) {
@@ -881,14 +942,19 @@ impl Session {
             for (index, &row_end) in row_ends[..count].iter().enumerate() {
                 let row = &mut text[row_start..row_end];
                 row_start = row_end;
-                let matches = if row.is_ascii() {
+                let count = if row.is_ascii() {
                     row.make_ascii_lowercase();
-                    row.contains(&needle)
+                    row.matches(&needle).count()
                 } else {
-                    row.to_lowercase().contains(&needle)
+                    row.to_lowercase().matches(&needle).count()
                 };
-                if matches {
-                    return Some((end - 1 - index as i32).saturating_neg().max(0) as u32);
+                if count > 0 {
+                    let line = end - 1 - index as i32;
+                    results.rows.push((line, results.total));
+                    results.total += count;
+                    if first_only {
+                        return Some(results);
+                    }
                 }
             }
             end = first;

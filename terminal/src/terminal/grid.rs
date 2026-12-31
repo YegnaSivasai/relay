@@ -40,6 +40,7 @@ pub struct Frame {
     pub typography: TerminalTypography,
     pub viewport: Option<Viewport>,
     pub cells: Vec<DisplayCell>,
+    pub(super) search_hits: Vec<u8>,
     pub bounds: Option<Bounds<Pixels>>,
     pub(super) copied_command: Option<(usize, std::time::Instant)>,
     copy_targets: Vec<(Bounds<Pixels>, usize)>,
@@ -52,6 +53,28 @@ pub struct Frame {
 }
 
 impl Frame {
+    pub(super) fn highlight_search(&mut self, query: &str, current: Option<(usize, usize)>) {
+        self.search_hits.clear();
+        let Some(view) = self.viewport else { return };
+        if query.is_empty() {
+            return;
+        }
+        let needle = query.to_lowercase();
+        self.search_hits.resize(self.cells.len(), 0);
+        let mut line = String::with_capacity(view.columns);
+        for (row, (cells, hits)) in self
+            .cells
+            .chunks_exact(view.columns)
+            .zip(self.search_hits.chunks_exact_mut(view.columns))
+            .enumerate()
+        {
+            let active = current
+                .filter(|&(line, _)| line == row)
+                .map(|(_, index)| index);
+            highlight_matches(cells, &needle, &mut line, hits, active);
+        }
+    }
+
     pub fn new(typography: TerminalTypography) -> Self {
         Self {
             typography,
@@ -66,6 +89,66 @@ impl Frame {
     pub fn has_blinking_cursor(&self) -> bool {
         self.viewport
             .is_some_and(|view| view.cursor.is_some() && view.cursor_blinking && !view.ended)
+    }
+}
+
+// Scrollback search compares lowercased rows. Map its UTF-8 byte ranges back
+// to grid columns, including combining marks and both halves of a wide glyph.
+const MATCH: u8 = 1;
+const CURRENT_MATCH: u8 = 2;
+
+fn highlight_matches(
+    cells: &[DisplayCell],
+    needle: &str,
+    line: &mut String,
+    hits: &mut [u8],
+    current: Option<usize>,
+) {
+    let marker = |index| {
+        if current == Some(index) {
+            CURRENT_MATCH
+        } else {
+            MATCH
+        }
+    };
+    line.clear();
+    for cell in cells {
+        cell.append_text(line);
+    }
+    if line.is_ascii() && line.len() == cells.len() {
+        line.make_ascii_lowercase();
+        for (index, (start, _)) in line.match_indices(needle).enumerate() {
+            hits[start..start + needle.len()].fill(marker(index));
+        }
+        return;
+    }
+    let folded = line.to_lowercase();
+    let mut spans = folded.match_indices(needle).enumerate().peekable();
+    let mut offset = 0;
+    for (column, cell) in cells.iter().enumerate() {
+        if cell.is_spacer() {
+            continue;
+        }
+        while spans
+            .peek()
+            .is_some_and(|(_, (start, _))| start + needle.len() <= offset)
+        {
+            spans.next();
+        }
+        let Some(&(index, (start, _))) = spans.peek() else {
+            break;
+        };
+        offset += std::iter::once(cell.character)
+            .chain(cell.combining.into_iter().take_while(|mark| *mark != '\0'))
+            .flat_map(char::to_lowercase)
+            .map(char::len_utf8)
+            .sum::<usize>();
+        if start < offset {
+            hits[column] = marker(index);
+            if cell.flags.contains(CellFlags::WIDE_CHAR) && column + 1 < hits.len() {
+                hits[column + 1] = marker(index);
+            }
+        }
     }
 }
 
@@ -529,6 +612,10 @@ fn paint_grid(
                 index,
                 selection,
                 selection_colors,
+                frame
+                    .search_hits
+                    .get(index..index + view.columns)
+                    .unwrap_or_default(),
             );
         }
     });
@@ -536,20 +623,22 @@ fn paint_grid(
 
 type RowContent<'a> = (&'a [DisplayCell], Option<std::ops::RangeInclusive<usize>>);
 
-fn row_content(
-    cells: &[DisplayCell],
+fn row_content<'a>(
+    cells: &'a [DisplayCell],
     default_background: u32,
     first: usize,
     selection: Option<(usize, usize)>,
-) -> Option<RowContent<'_>> {
+    search_hits: &[u8],
+) -> Option<RowContent<'a>> {
     // Keep selection visible on terminal content without coloring its empty padding.
     // The selection range itself still includes blank lines when copied.
     // The grid fill already covers trailing blank cells in the default color.
-    let last = cells.iter().rposition(|cell| {
+    let last = cells.iter().enumerate().rposition(|(column, cell)| {
         cell.character != ' '
             || cell.combining[0] != '\0'
             || cell.background != default_background
             || cell.flags.contains(CellFlags::UNDERLINE)
+            || search_hits.get(column).is_some_and(|hit| *hit != 0)
     })?;
     let cells = &cells[..=last];
     let selection = selection.and_then(|(start, end)| {
@@ -579,9 +668,12 @@ fn paint_row(
     first: usize,
     selection: Option<(usize, usize)>,
     selection_colors: Option<(u32, u32)>,
+    search_hits: &[u8],
 ) {
     let cell_size = typography.cell;
-    let Some((cells, selection)) = row_content(cells, default_background, first, selection) else {
+    let Some((cells, selection)) =
+        row_content(cells, default_background, first, selection, search_hits)
+    else {
         return;
     };
     let is_selected = |column: usize| {
@@ -592,15 +684,19 @@ fn paint_row(
     let background = |column: usize| {
         if is_selected(column) {
             selection_colors.map_or(0x294969, |(background, _)| background)
+        } else if search_hits.get(column) == Some(&CURRENT_MATCH) {
+            0xff9638
+        } else if search_hits.get(column) == Some(&MATCH) {
+            0xffd65a
         } else {
             cells[column].background
         }
     };
     let foreground = |column: usize| {
-        if let Some((_, foreground)) = selection_colors
-            && is_selected(column)
-        {
-            foreground
+        if is_selected(column) {
+            selection_colors.map_or(cells[column].foreground, |(_, foreground)| foreground)
+        } else if search_hits.get(column).is_some_and(|hit| *hit != 0) {
+            0x17130a
         } else {
             cells[column].foreground
         }

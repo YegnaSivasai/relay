@@ -21,10 +21,10 @@ use crate::{
     Find, IncreaseTerminalFontSize, Paste, ReadTerminalOutput, ResetTerminalFontSize, ToggleSftp,
 };
 use gpui_kit::component::{
-    ActiveTheme, Icon, Sizable,
+    ActiveTheme, Disableable, Icon, IconName, Sizable,
     button::ButtonVariants,
     dock::{BasePanel, Panel, PanelEvent, PanelInfo, PanelState},
-    input::{InputEvent, InputState, Textarea, TextareaState},
+    input::{InputEvent, InputState, MoveDown, MoveUp, Textarea, TextareaState},
     tooltip::Tooltip,
 };
 use gpui_kit::prelude::*;
@@ -334,6 +334,9 @@ pub struct TerminalView {
     _font_subscription: Subscription,
     applied_theme: TerminalTheme,
     search_task: Option<Task<()>>,
+    search_results: crate::terminal_core::SearchResults,
+    search_query: String,
+    search_steps: i64,
     terminal_queue: Option<TerminalQueue>,
     browser_request: Option<BrowserRequest>,
     scroll_remainder: f32,
@@ -388,11 +391,14 @@ impl TerminalView {
             cx.on_focus_out(&pane_focus, window, |_, _, _, cx| cx.notify()),
         ];
         let search = cx.new(|cx| InputState::new(window, cx));
-        let subscription = cx.subscribe(&search, |view, input, event, cx| {
-            if matches!(event, InputEvent::PressEnter { .. }) {
-                let query = input.read(cx).value().to_string();
-                view.find(query, cx);
+        let subscription = cx.subscribe(&search, |view, input, event, cx| match event {
+            InputEvent::Change if view.search_open => {
+                view.start_search(input.read(cx).value().to_string(), true, cx);
             }
+            InputEvent::PressEnter { shift, .. } if view.search_open => {
+                view.move_match(!shift, cx);
+            }
+            _ => {}
         });
         cx.observe_global::<SshPreferences>(|view, cx| {
             if !cx.global::<SshPreferences>().auto_reconnect && view.ssh_retry.take().is_some() {
@@ -476,6 +482,9 @@ impl TerminalView {
             _font_subscription: font_subscription,
             applied_theme: TerminalTheme::default(),
             search_task: None,
+            search_results: Default::default(),
+            search_query: String::new(),
+            search_steps: 0,
             terminal_queue: None,
             browser_request: None,
             scroll_remainder: 0.,
@@ -884,6 +893,9 @@ impl TerminalView {
         self.stop_selection_drag();
         self.reset_cursor_blink();
         self.search_task = None;
+        self.search_results = Default::default();
+        self.search_query.clear();
+        self.search_open = false;
         self.readout = None;
         self.disconnected = false;
         self.ssh_reconnecting = true;
@@ -1106,6 +1118,12 @@ impl TerminalView {
                         std::mem::swap(&mut frame.cells, &mut cells);
                         spare_revision = revision;
                         view.commands.refresh_inline(&mut frame, cx);
+                        if view.search_open {
+                            frame.highlight_search(
+                                &view.search_query,
+                                view.search_results.visible_match(viewport),
+                            );
+                        }
                         frame.resolve_command_time();
                         if let Some(url) =
                             BrowserRequest::poll(&mut view.browser_request, &frame.cells, viewport)
@@ -1125,6 +1143,17 @@ impl TerminalView {
                 }
                 view.spare_rows = rows;
                 if changed || view.snapshot_dirty {
+                    if view.search_open
+                        && !view.search_query.is_empty()
+                        && view.search_task.is_none()
+                        && view
+                            .frame
+                            .borrow()
+                            .viewport
+                            .is_some_and(|vp| vp.content_revision != view.search_results.revision)
+                    {
+                        view.scan_matches(false, cx);
+                    }
                     cx.notify();
                 }
             });
@@ -1411,36 +1440,96 @@ impl TerminalView {
         }
     }
 
-    fn find(&mut self, query: String, cx: &mut Context<Self>) {
+    fn update_search_highlight(&self, cx: &mut Context<Self>) {
+        let mut frame = self.frame.borrow_mut();
+        let current = frame
+            .viewport
+            .and_then(|vp| self.search_results.visible_match(vp));
+        frame.highlight_search(&self.search_query, current);
+        App::notify(cx, self.grid.entity_id());
+    }
+
+    fn start_search(&mut self, query: String, jump: bool, cx: &mut Context<Self>) {
         self.search_task = None;
+        self.search_query = query;
+        self.search_steps = 0;
+        self.search_results = Default::default();
+        self.update_search_highlight(cx);
+        if !self.search_query.is_empty() {
+            self.scan_matches(jump, cx);
+        }
+        cx.notify();
+    }
+
+    fn scan_matches(&mut self, jump: bool, cx: &mut Context<Self>) {
         let Some(session) = self.session.clone() else {
             return;
         };
-        if query.is_empty() {
-            return;
-        }
+        let query = self.search_query.clone();
         let (result, search) = async_channel::bounded(1);
-        cx.background_executor()
-            .spawn(async move {
-                let matched = session.find_latest_until(&query, || result.is_closed());
-                let _ = result.try_send(matched);
-            })
-            .detach();
         self.search_task = Some(cx.spawn(async move |view, cx| {
-            let Ok(result) = search.recv().await else {
+            // Coalesce edits before scanning a large scrollback buffer.
+            cx.background_executor()
+                .timer(Duration::from_millis(80))
+                .await;
+            cx.background_executor()
+                .spawn(async move {
+                    let matches = session.search_scrollback(&query, || result.is_closed(), false);
+                    let _ = result.try_send(matches);
+                })
+                .detach();
+            let Ok(Some(mut matches)) = search.recv().await else {
                 return;
             };
             let _ = view.update(cx, |view, cx| {
                 view.search_task = None;
-                if let Some(offset) = result {
-                    view.scroll(ScrollRequest::Offset(offset), cx);
-                    view.status = None;
+                if matches.total > 0 {
+                    let base = view.search_results.index.min(matches.total - 1);
+                    matches.index =
+                        (base as i64 + view.search_steps).rem_euclid(matches.total as i64) as usize;
+                }
+                view.search_results = matches;
+                let navigate = jump || view.search_steps != 0;
+                view.search_steps = 0;
+                if navigate {
+                    view.reveal_match(cx);
                 } else {
-                    view.status = Some("No match in scrollback".into());
+                    view.update_search_highlight(cx);
+                }
+                if view
+                    .frame
+                    .borrow()
+                    .viewport
+                    .is_some_and(|vp| vp.content_revision > view.search_results.revision)
+                {
+                    view.scan_matches(false, cx);
                 }
                 cx.notify();
             });
         }));
+    }
+
+    fn move_match(&mut self, older: bool, cx: &mut Context<Self>) {
+        let query = self.search.read(cx).value().to_string();
+        if self.search_query != query {
+            self.start_search(query, true, cx);
+        } else if self.search_task.is_some() && self.search_results.total == 0 {
+            self.search_steps += if older { 1 } else { -1 };
+        } else {
+            self.search_results.step(older);
+            self.reveal_match(cx);
+        }
+    }
+
+    fn reveal_match(&mut self, cx: &mut Context<Self>) {
+        let Some((line, _)) = self.search_results.current() else {
+            return;
+        };
+        // Leave room above the result for the floating search bar.
+        let offset = (3 - line).max(0) as u32;
+        self.scroll(ScrollRequest::Offset(offset), cx);
+        self.update_search_highlight(cx);
+        cx.notify();
     }
 
     fn queue_scroll(&mut self, request: ScrollRequest) {
@@ -1916,6 +2005,8 @@ impl Render for TerminalView {
             .on_action(|_: &ResetTerminalFontSize, _, cx| set_font_size(DEFAULT_FONT_SIZE, cx))
             .on_action(cx.listener(|view, _: &Find, window, cx| {
                 view.search_open = true;
+                let query = view.search.read(cx).value().to_string();
+                view.start_search(query, false, cx);
                 cx.notify();
                 let search = view.search.clone();
                 window.on_next_frame(move |window, cx| search.focus_handle(cx).focus(window, cx));
@@ -2110,6 +2201,29 @@ impl Render for TerminalView {
             );
         }
         if self.search_open && self.readout.is_none() {
+            let total = self.search_results.total;
+            let counter = if self.search_query.is_empty() {
+                String::new()
+            } else if self.search_task.is_some() && total == 0 {
+                "…".to_owned()
+            } else if total == 0 {
+                "0 of 0".to_owned()
+            } else {
+                format!("{} of {total}", self.search_results.index + 1)
+            };
+            let navigate = |id, icon, label: &'static str, older| {
+                ui::button(id)
+                    .ghost()
+                    .xsmall()
+                    .icon(Icon::new(icon))
+                    .accessibility_label(label)
+                    .tooltip(label)
+                    .disabled(total == 0 && self.search_task.is_none())
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.search.focus_handle(cx).focus(window, cx);
+                        view.move_match(older, cx);
+                    }))
+            };
             pane = pane.child(
                 div()
                     .id("scrollback-search")
@@ -2117,18 +2231,26 @@ impl Render for TerminalView {
                     .absolute()
                     .top(px(8.))
                     .left(px(8.))
-                    .right(if self.ssh.is_some() { px(50.) } else { px(12.) })
+                    .right(px(12.))
                     .flex()
                     .justify_end()
+                    .capture_action(cx.listener(|view, _: &MoveUp, _, cx| {
+                        cx.stop_propagation();
+                        view.move_match(true, cx);
+                    }))
+                    .capture_action(cx.listener(|view, _: &MoveDown, _, cx| {
+                        cx.stop_propagation();
+                        view.move_match(false, cx);
+                    }))
                     .on_action(cx.listener(|view, _: &DismissSearch, window, cx| {
                         view.search_open = false;
-                        view.search_task = None;
+                        view.start_search(String::new(), false, cx);
                         view.focus.focus(window, cx);
                         cx.notify();
                     }))
                     .child(
                         div()
-                            .w(px(300.))
+                            .w(px(414.))
                             .max_w_full()
                             .min_w_0()
                             .occlude()
@@ -2138,7 +2260,34 @@ impl Render for TerminalView {
                             .bg(cx.theme().sidebar)
                             .p(ui::space::XS)
                             .shadow_lg()
-                            .child(ui::search(&self.search, "Find in scrollback")),
+                            .flex()
+                            .items_center()
+                            .gap(ui::space::XS)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(ui::search(&self.search, "Find in scrollback")),
+                            )
+                            .child(
+                                div()
+                                    .caption_text()
+                                    .flex_none()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(counter),
+                            )
+                            .child(navigate(
+                                "find-older",
+                                IconName::ChevronUp,
+                                "Previous match (↑)",
+                                true,
+                            ))
+                            .child(navigate(
+                                "find-newer",
+                                IconName::ChevronDown,
+                                "Next match (↓)",
+                                false,
+                            )),
                     ),
             );
         }

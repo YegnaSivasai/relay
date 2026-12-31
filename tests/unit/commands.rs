@@ -232,6 +232,7 @@ fn completion_reanchors_only_after_the_same_prompt_is_echoed_after_resize() {
     let mut frame = Frame::default();
     let before = Viewport {
         revision: 0,
+        content_revision: 0,
         columns: 10,
         rows: 2,
         cursor: Some((0, 3, CursorShape::Block)),
