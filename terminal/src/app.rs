@@ -98,6 +98,22 @@ fn attach_parent_console() {}
 
 pub(super) fn run() {
     attach_parent_console();
+    run_with_args(
+        std::env::args_os().skip(1),
+        #[cfg(all(test, windows))]
+        None,
+    );
+}
+
+#[cfg(all(test, windows))]
+pub(super) fn run_mixed_workload(benchmark: crate::mixed_workload::Benchmark) {
+    run_with_args(["--workspace-smoke".into()].into_iter(), Some(benchmark));
+}
+
+fn run_with_args(
+    mut args: impl Iterator<Item = std::ffi::OsString>,
+    #[cfg(all(test, windows))] benchmark: Option<crate::mixed_workload::Benchmark>,
+) {
     let mut smoke = false;
     let mut workspace_smoke = false;
     let mut split = false;
@@ -105,7 +121,6 @@ pub(super) fn run() {
     let mut legacy_profiles = false;
     let mut layout_path = None;
     let mut directory = None;
-    let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--smoke") => smoke = true,
@@ -374,7 +389,13 @@ pub(super) fn run() {
             cx.bind_keys(workspace_key_bindings());
             cx.on_action(|_: &Quit, cx| cx.quit());
             if workspace_smoke {
-                workspace_smoke::start_watchdog(cx);
+                #[cfg(all(test, windows))]
+                let run_watchdog = benchmark.is_none();
+                #[cfg(not(all(test, windows)))]
+                let run_watchdog = true;
+                if run_watchdog {
+                    workspace_smoke::start_watchdog(cx);
+                }
             } else if smoke {
                 let timeout = cx
                     .background_executor()
@@ -570,6 +591,10 @@ pub(super) fn run() {
                             // Use a short cmd prompt independent of the runner's PROMPT and cwd.
                             profile.env.insert("PROMPT".into(), "$G".into());
                         }
+                        #[cfg(all(test, windows))]
+                        if let Some(benchmark) = &benchmark {
+                            benchmark.configure_profile(&mut profile);
+                        }
                         let split_profile =
                             (split && !smoke && !workspace_smoke).then(|| profile.clone());
                         workspace.new_tab(profile, smoke, window, cx);
@@ -587,6 +612,11 @@ pub(super) fn run() {
                     })
                     .detach();
                 });
+                #[cfg(all(test, windows))]
+                if let Some(benchmark) = benchmark {
+                    benchmark.start(workspace.clone(), window, cx);
+                    return workspace;
+                }
                 if sidebar_smoke {
                     settings_sidebar_smoke::run(workspace.clone(), window, cx);
                 } else if workspace_smoke {

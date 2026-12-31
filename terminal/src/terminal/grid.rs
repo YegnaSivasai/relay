@@ -541,10 +541,15 @@ impl Render for TerminalGrid {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let frame = self.frame.clone();
         let smoke = self.smoke.then(|| cx.entity().downgrade());
+        #[cfg(all(test, windows))]
+        let grid = cx.entity_id();
         canvas(
             |_, _, _| (),
             move |bounds, (), window, cx| {
-                paint_grid(&mut frame.borrow_mut(), smoke.as_ref(), bounds, window, cx)
+                let mut frame = frame.borrow_mut();
+                paint_grid(&mut frame, smoke.as_ref(), bounds, window, cx);
+                #[cfg(all(test, windows))]
+                crate::mixed_workload::observe_paint(grid, &frame, cx);
             },
         )
         .size_full()
