@@ -229,6 +229,7 @@ gpui_kit::assets::icon_assets!(
         Link,
         MonitorCloud,
         Pencil,
+        Pin,
         SquareTerminal,
         Terminal,
         Trash,

@@ -479,6 +479,7 @@ pub(super) fn run() {
                     tabs: Vec::new(),
                     active: 0,
                     tab_scroll: ScrollHandle::new(),
+                    pinned_tab_scroll: ScrollHandle::new(),
                     tab_hover: Default::default(),
                     tab_reorder: None,
                     new_tab_ripple: None,

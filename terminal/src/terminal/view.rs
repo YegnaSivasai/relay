@@ -304,6 +304,7 @@ pub struct TerminalView {
     initial_size: async_channel::Sender<crate::terminal_core::Size>,
     session: Option<Arc<Session>>,
     ssh: Option<SshConnection>,
+    ssh_reconnecting: bool,
     ssh_reconnected_at: Option<Instant>,
     health_task: Option<Task<()>>,
     health: Option<Result<(LinuxHealth, LinuxRates), SharedString>>,
@@ -338,6 +339,28 @@ pub struct TerminalView {
 
 const CONNECTING_LABEL: &str = "Connecting…";
 
+// For a split tab, the highest state is the one shown in the tab strip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum SshTabState {
+    Connected,
+    Connecting,
+    Reconnecting,
+    Disconnected,
+    AwaitingAction,
+}
+
+impl SshTabState {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Connected => "SSH connected",
+            Self::Connecting => "SSH connecting",
+            Self::Reconnecting => "SSH reconnecting",
+            Self::Disconnected => "SSH disconnected",
+            Self::AwaitingAction => "SSH needs your input",
+        }
+    }
+}
+
 fn ssh_status(user: &str, host: &str) -> String {
     format!("SSH • {user}@{host}")
 }
@@ -364,6 +387,7 @@ impl TerminalView {
         cx.observe_global::<SshPreferences>(|view, cx| {
             if !cx.global::<SshPreferences>().auto_reconnect && view.ssh_retry.take().is_some() {
                 view.status = Some("SSH auto-reconnect disabled".into());
+                cx.refresh_windows();
                 cx.notify();
             }
         })
@@ -414,6 +438,7 @@ impl TerminalView {
             initial_size,
             session: None,
             ssh: None,
+            ssh_reconnecting: false,
             ssh_reconnected_at: None,
             health_task: None,
             health: None,
@@ -479,6 +504,7 @@ impl TerminalView {
                                 fields,
                                 remember: false,
                             });
+                            window.refresh();
                             cx.notify();
                         })
                     }),
@@ -605,7 +631,8 @@ impl TerminalView {
             match launch.await {
                 Ok((session, ssh, shell_ended, log_notice)) => {
                     let connected_at = Instant::now();
-                    let reconnected = reconnecting && ssh.is_some();
+                    let ssh_connected = ssh.is_some();
+                    let reconnected = reconnecting && ssh_connected;
                     let updates = session.notifications();
                     let Ok(scrolled) = view.update(cx, |view, cx| {
                         view.ssh_prompt = None;
@@ -620,6 +647,7 @@ impl TerminalView {
                             .or(log_notice)
                             .map(Into::into);
                         view.ssh = ssh;
+                        view.ssh_reconnecting = false;
                         if reconnected && TabAnimation::motion_allowed(cx) {
                             view.ssh_reconnected_at = Some(Instant::now());
                         }
@@ -628,7 +656,7 @@ impl TerminalView {
                     }) else {
                         return;
                     };
-                    if reconnected {
+                    if ssh_connected {
                         let _ = window_handle.update(cx, |_, window, _| window.refresh());
                     }
                     while updates.recv().await.is_ok() {
@@ -739,6 +767,25 @@ impl TerminalView {
         self.disconnected
     }
 
+    pub(crate) fn ssh_tab_state(&self) -> Option<SshTabState> {
+        if !matches!(self.profile.transport, Transport::Ssh(_)) {
+            return None;
+        }
+        Some(if self.ssh_prompt.is_some() {
+            SshTabState::AwaitingAction
+        } else if self.ssh_retry.is_some() {
+            SshTabState::Reconnecting
+        } else if self.disconnected {
+            SshTabState::Disconnected
+        } else if self.ssh.is_some() {
+            SshTabState::Connected
+        } else if self.ssh_reconnecting {
+            SshTabState::Reconnecting
+        } else {
+            SshTabState::Connecting
+        })
+    }
+
     pub(crate) fn ssh_reconnected_at(&self) -> Option<Instant> {
         self.ssh_reconnected_at
     }
@@ -774,6 +821,7 @@ impl TerminalView {
                     if SshPreferences::current(cx).retry_seconds(index).is_none() {
                         view.ssh_retry = None;
                         view.status = Some("SSH automatic retry stopped by settings".into());
+                        window.refresh();
                         cx.notify();
                         return;
                     }
@@ -825,6 +873,7 @@ impl TerminalView {
         self.search_task = None;
         self.readout = None;
         self.disconnected = false;
+        self.ssh_reconnecting = true;
         self.ssh_reconnected_at = None;
         self.status = Some(CONNECTING_LABEL.into());
         self.ssh_prompt = None;
@@ -2382,6 +2431,7 @@ impl Render for TerminalView {
                                 prompt.challenge.respond_host_key(decision);
                             }
                             view.focus.focus(window, cx);
+                            window.refresh();
                             cx.notify();
                         },
                     )));
@@ -2400,6 +2450,7 @@ impl Render for TerminalView {
                                 .respond_with_remember(answers, prompt.remember);
                         }
                         view.focus.focus(window, cx);
+                        window.refresh();
                         cx.notify();
                     }),
                 ));
@@ -2410,6 +2461,7 @@ impl Render for TerminalView {
                         cx.listener(|view, _, window, cx| {
                             view.ssh_prompt = None;
                             view.focus.focus(window, cx);
+                            window.refresh();
                             cx.notify();
                         }),
                     )),
@@ -2425,9 +2477,10 @@ impl Render for TerminalView {
                             row.child(
                                 ui::button("cancel-ssh-retry")
                                     .label("Cancel retry")
-                                    .on_click(cx.listener(|view, _, _, cx| {
+                                    .on_click(cx.listener(|view, _, window, cx| {
                                         view.ssh_retry = None;
                                         view.status = Some("Automatic reconnect cancelled".into());
+                                        window.refresh();
                                         cx.notify();
                                     })),
                             )

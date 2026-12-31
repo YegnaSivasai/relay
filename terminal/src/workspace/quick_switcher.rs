@@ -299,11 +299,19 @@ impl Workspace {
             .iter()
             .enumerate()
             .map(|(index, tab)| {
-                let label = if index == self.active {
-                    " · Current"
-                } else {
-                    ""
-                };
+                let mut detail = format!("Tab {}", index + 1);
+                if index == self.active {
+                    detail.push_str(" · Current");
+                }
+                if tab.is_pinned() {
+                    detail.push_str(" · Pinned");
+                }
+                if let Some(terminal) = tab.terminal()
+                    && terminal.organization.title.is_some()
+                {
+                    detail.push_str(" · ");
+                    detail.push_str(&terminal.profile.name);
+                }
                 let icon = tab.terminal().map_or_else(
                     || Icon::new(IconName::Square),
                     |tab| appearance::profile_icon(&tab.profile.transport),
@@ -311,7 +319,7 @@ impl Workspace {
                 Entry::new(
                     Destination::Tab(tab.id()),
                     tab.title().to_owned(),
-                    format!("Tab {}{label}", index + 1),
+                    detail,
                     "open tab",
                     icon,
                 )

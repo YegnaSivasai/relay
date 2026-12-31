@@ -37,6 +37,7 @@ pub(crate) struct Workspace {
     pub(crate) tabs: Vec<WorkspaceTab>,
     pub(crate) active: usize,
     pub(crate) tab_scroll: ScrollHandle,
+    pub(crate) pinned_tab_scroll: ScrollHandle,
     pub(crate) tab_hover: chrome::TabHover,
     pub(crate) tab_reorder: Option<chrome::TabReorder>,
     pub(crate) new_tab_ripple: Option<Instant>,
@@ -228,3 +229,4 @@ impl Render for Workspace {
 pub(crate) mod chrome;
 pub(crate) mod panes;
 pub(crate) mod quick_switcher;
+pub(crate) mod tab_actions;

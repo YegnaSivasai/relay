@@ -8,6 +8,8 @@ Use **Search settings** in the Settings tab to find an option by name or keyword
 
 - Click **+** to open the default profile. Use **▼** to browse **Local shells**, your **Default** and custom connection folders, and **Kubernetes**. **Open tabs** lets you switch between tabs, and you can drag tabs to reorder them.
 - Press **Ctrl+Shift+K** or click the title-bar search icon to open the **Quick switcher**. Search open tabs, saved connections by name, host, or folder, and actions such as **New tab**, **Split right**, and **Settings**. Use **↑** and **↓** to choose a result, **Enter** to open it, or **Esc** to return to where you were.
+- Right-click a terminal tab and choose **Pin tab** to keep it in the left strip while the other tabs scroll. Use **Rename tab** to give a session a custom name and **Reset tab name** to return to its profile name. Saved workspace layouts remember pins and custom names.
+- SSH tab icons show whether a session is connecting, connected, retrying, disconnected, or waiting for your input. Hover over the tab for its status. In a split tab, the icon shows the SSH pane that needs the most attention.
 - Click the pane you want to split, then use **Split right** or **Split down** beside the gear. Use the corresponding submenu under **▼** to choose the new pane’s profile.
 - For a 2×2 grid, split right once. Click the left pane and split down, then click the right pane and split down.
 - Click **×** in the pane’s status bar to close it. Closing the last pane closes its tab. If the session exits or fails to start, use **Reconnect** to open a fresh session with the same profile.
