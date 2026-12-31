@@ -68,6 +68,7 @@ actions!(
     relay,
     [
         OpenCommandLibrary,
+        OpenQuickSwitcher,
         CopySelection,
         Paste,
         IncreaseTerminalFontSize,

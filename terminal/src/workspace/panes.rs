@@ -301,7 +301,7 @@ impl Workspace {
             Some(WorkspaceTab::Terminal(tab)) => tab.last_focus.clone().or_else(|| {
                 terminal_target(tab.dock.read(cx), window, cx, None).map(|(_, _, focus)| focus)
             }),
-            None => None,
+            None => Some(self.launcher_focus.clone()),
         };
         if let Some(focus) = focus {
             focus.focus(window, cx);

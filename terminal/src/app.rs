@@ -30,7 +30,7 @@ pub(super) fn startup_resolver(
     }
 }
 
-pub(crate) fn workspace_key_bindings() -> [KeyBinding; 32] {
+pub(crate) fn workspace_key_bindings() -> [KeyBinding; 33] {
     [
         KeyBinding::new("ctrl-enter", RunKubernetesCommand, Some("KubernetesTab")),
         KeyBinding::new("ctrl-l", FocusKubernetesCommand, Some("KubernetesTab")),
@@ -56,6 +56,7 @@ pub(crate) fn workspace_key_bindings() -> [KeyBinding; 32] {
         KeyBinding::new("escape", DismissSftp, Some("SftpDrawer")),
         KeyBinding::new("ctrl-shift-q", Quit, None),
         KeyBinding::new("ctrl-shift-t", NewTab, Some("Workspace")),
+        KeyBinding::new("ctrl-shift-k", OpenQuickSwitcher, Some("Workspace")),
         KeyBinding::new("ctrl-pagedown", NextWorkspaceTab, Some("Workspace")),
         KeyBinding::new("ctrl-pageup", PreviousWorkspaceTab, Some("Workspace")),
         KeyBinding::new("ctrl-shift-d", SplitRight, Some("Workspace")),

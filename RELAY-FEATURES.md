@@ -7,6 +7,7 @@ Relay is a native Windows terminal for local shells, remote connections, and Kub
 Use **Search settings** in the Settings tab to find an option by name or keyword. Click a result or press **Enter** to jump to the first match. **Connections** shows saved logins and their editor in the workspace. Drag the divider to resize the saved list or the Connections panel opened beside the terminal. On a narrow panel, the editor takes the place of the list until you save or cancel.
 
 - Click **+** to open the default profile. Use **▼** to browse **Local shells**, your **Default** and custom connection folders, and **Kubernetes**. **Open tabs** lets you switch between tabs, and you can drag tabs to reorder them.
+- Press **Ctrl+Shift+K** or click the title-bar search icon to open the **Quick switcher**. Search open tabs, saved connections by name, host, or folder, and actions such as **New tab**, **Split right**, and **Settings**. Use **↑** and **↓** to choose a result, **Enter** to open it, or **Esc** to return to where you were.
 - Click the pane you want to split, then use **Split right** or **Split down** beside the gear. Use the corresponding submenu under **▼** to choose the new pane’s profile.
 - For a 2×2 grid, split right once. Click the left pane and split down, then click the right pane and split down.
 - Click **×** in the pane’s status bar to close it. Closing the last pane closes its tab. If the session exits or fails to start, use **Reconnect** to open a fresh session with the same profile.
@@ -34,6 +35,7 @@ Double-click a word or filename to select it, or drag to select a range. Scroll 
 | Split right or down | Ctrl+Shift+D / Ctrl+Alt+Shift+D |
 | Close the selected pane | Ctrl+Alt+Shift+W |
 | Open Connections | Ctrl+Shift+P |
+| Open Quick switcher | Ctrl+Shift+K |
 | Save workspace | Ctrl+Shift+S |
 | Copy or paste | Ctrl+Shift+C / Ctrl+Shift+V |
 | Find in scrollback | Ctrl+F or Ctrl+Shift+F |

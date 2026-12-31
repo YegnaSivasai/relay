@@ -352,7 +352,8 @@ pub(super) fn run(test_workspace: Entity<Workspace>, window: &mut Window) {
                 }
                 let result = async {
                     TerminalView::verify_commands(&terminal, cx).await?;
-                    verify_tab_hover(&test_workspace, cx).await
+                    verify_tab_hover(&test_workspace, cx).await?;
+                    crate::workspace::quick_switcher::smoke::verify(&test_workspace, cx).await
                 }
                 .await;
                 cx.update(|window, cx| match result {

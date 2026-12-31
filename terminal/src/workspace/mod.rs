@@ -118,6 +118,9 @@ impl Render for Workspace {
                 .on_action(cx.listener(|this, _: &OpenCommandLibrary, window, cx| {
                     this.open_command_library(window, cx);
                 }))
+                .on_action(cx.listener(|this, _: &OpenQuickSwitcher, window, cx| {
+                    this.open_quick_switcher(window, cx);
+                }))
                 .on_action(cx.listener(|this, _: &NewTab, window, cx| {
                     this.open_default_profile(None, window, cx);
                 }))
@@ -224,3 +227,4 @@ impl Render for Workspace {
 
 pub(crate) mod chrome;
 pub(crate) mod panes;
+pub(crate) mod quick_switcher;
