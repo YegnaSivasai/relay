@@ -12,7 +12,8 @@ Use **Search settings** in the Settings tab to find an option by name or keyword
 - SSH tab icons show whether a session is connecting, connected, retrying, disconnected, or waiting for your input. Hover over the tab for its status. In a split tab, the icon shows the SSH pane that needs the most attention.
 - Click the pane you want to split, then use **Split right** or **Split down** beside the gear. Use the corresponding submenu under **▼** to choose the new pane’s profile.
 - For a 2×2 grid, split right once. Click the left pane and split down, then click the right pane and split down.
-- Click **×** in the pane’s status bar to close it. Closing the last pane closes its tab. If the session exits or fails to start, use **Reconnect** to open a fresh session with the same profile.
+- A theme-colored outline and status-bar accent mark the pane with keyboard focus. The status-bar accent also marks a focused pane that shows a warning border.
+- Open **Pane actions** (**…**) in a pane’s status bar to split that pane, find or read its output, open the command library, toggle production warnings, or close it. SSH panes also offer SFTP and live health when available. Closing the last pane closes its tab. Choose **Reconnect** from the menu after a session ends or fails to start.
 - Under **Settings > Terminal > Default profile**, choose the shell or saved connection for new tabs and splits. **Use configured default** switches back to Command Prompt. A saved workspace takes precedence at startup.
 - Open **Settings > Appearance > Active tab animation** to preview **Fast line**, **Wave**, **Fire**, or **Lightning** and adjust their shared **Size** and **Speed**. **Apply** saves the effect and both slider values together. **Cancel** discards the preview.
 - When tab animations are enabled, opening a tab ripples around **+**, a successful SSH reconnect pulses the tab border, and reordered tabs slide into place. **Off** and **Reduce motion** make tab interactions instant.
@@ -47,7 +48,7 @@ Double-click a word or filename to select it, or drag to select a range. Scroll 
 ## Terminal commands and production warnings
 
 - Start typing at a shell prompt to see a dim completion from recent commands and saved snippets. For example, run `kubectl get pods` normally, then type `kub` in the same pane. **Tab** inserts the visible suffix and **Enter** runs the command. **Esc** dismisses the suggestion. With no suggestion, Tab goes to the shell. Templates complete up to `{{value}}`. Inline completion requires an echoed ASCII prefix at the end of a recognized prompt and enough room on the current line.
-- Click the terminal icon in the pane status bar or press **Ctrl+Shift+Space**. Type a prefix and press **Tab** to complete the first match, or click a suggestion. **Insert** sends one line without pressing Enter. Review it in the shell before running it. **Esc** closes the box.
+- Choose **Pane actions > Command library** or press **Ctrl+Shift+Space**. Type a prefix and press **Tab** to complete the first match, or click a suggestion. **Insert** sends one line without pressing Enter. Review it in the shell before running it. **Esc** closes the box.
 - Use **Save** for reusable snippets such as `kubectl get pods -n {{value}}`. Fill in **Value** before inserting. Substitution is literal, so quote arguments for your shell. Select a saved snippet to **Remove** it. Saved templates are plain text in `%LOCALAPPDATA%\Relay\snippets.json`. Keep secrets out of snippets. Autocomplete remembers up to 30 recent commands per connection across restarts. Open panes for the same connection share suggestions. Local shells are separated by profile and launch command. SSH and EC2 logins are separated by saved ID, host, port, username and jump hosts. An SSH command typed inside a local shell stays in that local shell's history. Choose **Clear history** in the command box to clear the current connection without removing snippets. Learned history is stored under `%LOCALAPPDATA%\Relay\CommandHistory` using Windows user-scoped DPAPI. Snippet inserts alone are not written to history. It learns from single-line commands echoed at a recognized prompt when you press Enter, regardless of exit status. Start a command with a space to exclude it. Likely credentials and destructive commands are filtered on a best-effort basis. Session recording is separate.
 - **Guard** toggles production warnings per pane. Names and hostnames containing a separate `prod` or `production` segment enable **PROD** and a red border automatically. Enable it manually for IP addresses. Guard checks visible commands on Enter and warns on risky or multiline pastes. It can miss aliases, delayed shell echoes, and commands inside full-screen programs. Keep server permissions and approval controls in place.
 - Standard Relay themes highlight log levels, IPv4 addresses, clock times and HTTP response codes on output rows. The cursor row and alternate-screen applications are skipped.
@@ -64,7 +65,7 @@ In **Settings → SSH & Cloud**, set **SSH auto-reconnect** and **Reconnect atte
 
 **Keep-alive** sets the idle interval for new SSH connections, including jump hosts. Choose **Off** to disable probes. **Missed probes** controls how many unanswered probes Relay allows before dropping the connection. Defaults are 30 seconds and three missed probes. Reconnect an existing shell to apply new keep-alive settings.
 
-Use **Cancel retry** during the countdown or **Reconnect** to start manually. Closing the pane or exiting the shell stops automatic retries.
+Use **Cancel retry** during the countdown or **Reconnect** to start manually from **Pane actions**. Closing the pane or exiting the shell stops automatic retries.
 
 An automatic reconnect skips login scripts and never resends terminal input. To keep a remote process running across network interruptions, start it in a server-side session such as `tmux` and reattach after reconnecting.
 
@@ -94,7 +95,7 @@ Relay runs each command in a separate, non-interactive SSH channel using the rem
 
 ### Check Linux host health
 
-Click **Health** in a connected Linux SSH pane. The status bar shows health metrics beside the SSH login. Hover over the metrics to read the full line in a narrow pane. Relay shows CPU utilization, one-minute load average, memory, root disk usage, download and upload rates across the remote host’s non-loopback interfaces, and uptime. CPU and network rates appear after two samples. Relay samples every three seconds while the panel is open. **Hide Health**, leaving the terminal tab, or disconnecting stops refreshes. The host needs `/proc`, `awk`, and `df`.
+Choose **Pane actions > Show live health** in a connected Linux SSH pane. The status bar shows health metrics beside the SSH login. Hover over the metrics to read the full line in a narrow pane. Relay shows CPU utilization, one-minute load average, memory, root disk usage, download and upload rates across the remote host’s non-loopback interfaces, and uptime. CPU and network rates appear after two samples. Relay samples every three seconds while the panel is open. **Hide live health**, leaving the terminal tab, or disconnecting stops refreshes. The host needs `/proc`, `awk`, and `df`.
 
 ## Port forwarding
 
@@ -104,7 +105,7 @@ SSH forwards use the selected connection and stop when that connection ends. Kub
 
 ## Browse and transfer files with SFTP
 
-1. In a connected SSH pane, click the folder icon to open the drawer. Use the breadcrumbs or remote path field to navigate, and drag the drawer’s left edge to resize it.
+1. In a connected SSH pane, choose **Pane actions > Show SFTP files** to open the drawer. Use the breadcrumbs or remote path field to navigate, and drag the drawer’s left edge to resize it.
 2. Click **Upload files** or **Upload folders**, drop items from Explorer, or use **Upload copied files** after copying them in Explorer.
 3. Right-click a remote entry to download, rename, delete, or copy its remote path. Use **Prepare for Explorer drag** to stage items for dragging or copying to Explorer. A direct drag starts after Relay downloads the item to a temporary location.
 4. Turn on **Follow CWD** to track the shell directory when the remote shell reports it through OSC 7.

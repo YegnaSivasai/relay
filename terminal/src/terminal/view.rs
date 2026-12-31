@@ -5,6 +5,8 @@ use crate::ui::RelayStyle as _;
 pub(crate) mod commands;
 #[path = "links.rs"]
 mod links;
+#[path = "pane_menu.rs"]
+mod pane_menu;
 use crate::appearance::{TabAnimation, TerminalTheme};
 use crate::profiles::{Profile, Transport};
 use crate::sftp_browser::SftpBrowser;
@@ -15,9 +17,8 @@ use crate::terminal_core::{CellFlags, DisplayCell, GridPoint, Session, TermMode}
 use crate::terminal_element::{Frame, TerminalGrid, TerminalOverlay, grid_size};
 use crate::terminal_font::{DEFAULT_FONT_SIZE, TerminalTypography, set_font_size};
 use crate::{
-    ClosePane, CopySelection, DecreaseTerminalFontSize, DismissSearch, DismissSftp,
-    DismissTerminalOutput, Find, IncreaseTerminalFontSize, Paste, ReadTerminalOutput,
-    ResetTerminalFontSize, ToggleSftp,
+    CopySelection, DecreaseTerminalFontSize, DismissSearch, DismissSftp, DismissTerminalOutput,
+    Find, IncreaseTerminalFontSize, Paste, ReadTerminalOutput, ResetTerminalFontSize, ToggleSftp,
 };
 use gpui_kit::component::{
     ActiveTheme, Icon, Sizable,
@@ -29,6 +30,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use links::{BrowserRequest, web_link_at};
+pub(crate) use pane_menu::pane_smoke;
 use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
@@ -294,6 +296,9 @@ pub struct TerminalView {
     production: bool,
     profile: Profile,
     focus: FocusHandle,
+    pane_focus: FocusHandle,
+    pane_menu_open: bool,
+    _pane_focus_subscriptions: [Subscription; 2],
     frame: Rc<RefCell<Frame>>,
     grid: Entity<TerminalGrid>,
     snapshot_dirty: bool,
@@ -377,6 +382,11 @@ fn terminal_canvas(production: bool, disconnected: bool, danger: Hsla) -> Div {
 
 impl TerminalView {
     pub fn new(profile: Profile, smoke: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let pane_focus = cx.focus_handle();
+        let pane_focus_subscriptions = [
+            cx.on_focus_in(&pane_focus, window, |_, _, cx| cx.notify()),
+            cx.on_focus_out(&pane_focus, window, |_, _, _, cx| cx.notify()),
+        ];
         let search = cx.new(|cx| InputState::new(window, cx));
         let subscription = cx.subscribe(&search, |view, input, event, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
@@ -428,6 +438,9 @@ impl TerminalView {
             production,
             profile,
             focus: cx.focus_handle(),
+            pane_focus,
+            pane_menu_open: false,
+            _pane_focus_subscriptions: pane_focus_subscriptions,
             frame,
             grid,
             snapshot_dirty: false,
@@ -1670,7 +1683,11 @@ impl TerminalView {
         }
     }
 
-    fn status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn contains_pane_focus(&self, window: &Window, cx: &App) -> bool {
+        self.focus.contains_focused(window, cx) || self.pane_focus.contains_focused(window, cx)
+    }
+
+    fn status_bar(&self, focused: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let connection = match &self.profile.transport {
             Transport::Ssh(ssh) => ssh_status(&ssh.user, &ssh.host),
             Transport::Telnet { host, port } => format!("{host}:{port}"),
@@ -1697,9 +1714,16 @@ impl TerminalView {
             ),
             None => (connection, size),
         };
-        let focus = self.focus.clone();
+        let theme = cx.theme();
+        let ring = theme.ring;
+        let background = if focused {
+            theme.status_bar.blend(ring.opacity(0.12))
+        } else {
+            theme.status_bar
+        };
         div()
             .id("terminal-statusbar")
+            .relative()
             .flex()
             .items_center()
             .gap(ui::space::XS)
@@ -1708,10 +1732,29 @@ impl TerminalView {
             .px(ui::space::XS)
             .border_t_1()
             .border_color(cx.theme().status_bar_border)
-            .bg(cx.theme().status_bar)
+            .bg(background)
             .caption_text()
-            .text_color(cx.theme().muted_foreground)
-            .child(crate::appearance::profile_icon(&self.profile.transport).size(px(12.)))
+            .text_color(if focused {
+                theme.foreground
+            } else {
+                theme.muted_foreground
+            })
+            .when(focused, |bar| {
+                bar.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .h(px(2.))
+                        .bg(ring),
+                )
+            })
+            .child(
+                crate::appearance::profile_icon(&self.profile.transport)
+                    .size(px(12.))
+                    .flex_none(),
+            )
             .child(
                 div()
                     .flex()
@@ -1750,71 +1793,37 @@ impl TerminalView {
                         )
                     }),
             )
-            .when(self.sftp_visible, |bar| {
-                let sync = self
-                    .sftp
-                    .as_ref()
-                    .is_some_and(|browser| browser.read(cx).following_shell());
+            .when(self.production, |bar| {
                 bar.child(
                     div()
                         .flex_none()
-                        .child(if sync { "SFTP / Follow CWD" } else { "SFTP" }),
+                        .text_color(cx.theme().danger)
+                        .child("PROD"),
                 )
             })
             .child(
-                ui::button("production-guard")
-                    .ghost()
-                    .xsmall()
-                    .label(if self.production { "PROD" } else { "Guard" })
-                    .when(self.production, |button| {
-                        button.text_color(cx.theme().danger)
-                    })
-                    .tooltip("Toggle production warnings for this pane")
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        view.production = !view.production;
-                        view.focus.focus(window, cx);
-                        cx.notify();
-                    })),
-            )
-            .child(
-                ui::button("command-tools")
-                    .ghost()
-                    .xsmall()
-                    .icon(Icon::default().path("icons/terminal.svg"))
-                    .tooltip("Command library (Ctrl+Shift+Space)")
-                    .accessibility_label("Command library")
-                    .on_click(cx.listener(|view, _, window, cx| view.toggle_commands(window, cx))),
-            )
-            .when(self.ssh.is_some() && !self.disconnected, |bar| {
-                bar.child(
-                    ui::button("ssh-health")
-                        .ghost()
-                        .xsmall()
-                        .label(if self.health_task.is_some() {
-                            "Hide Health"
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(ui::space::XS)
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .when(self.sftp_visible, |details| {
+                        let sync = self
+                            .sftp
+                            .as_ref()
+                            .is_some_and(|browser| browser.read(cx).following_shell());
+                        details.child(div().flex_none().child(if sync {
+                            "SFTP / Follow CWD"
                         } else {
-                            "Health"
-                        })
-                        .tooltip("Toggle live Linux host metrics")
-                        .on_click(cx.listener(|view, _, _, cx| view.toggle_health(cx))),
-                )
-            })
-            .children(size)
-            .child(div().flex_none().child("UTF-8"))
-            .child(
-                ui::button("close-pane")
-                    .ghost()
-                    .xsmall()
-                    .flex_none()
-                    .icon(Icon::default().path("icons/close.svg"))
-                    .tooltip("Close pane")
-                    .accessibility_label("Close pane")
-                    .on_click(move |_, window, cx| {
-                        cx.stop_propagation();
-                        focus.focus(window, cx);
-                        window.dispatch_action(Box::new(ClosePane), cx);
-                    }),
+                            "SFTP"
+                        }))
+                    })
+                    .children(size)
+                    .child(div().flex_none().child("UTF-8")),
             )
+            .child(self.pane_actions(cx))
     }
 }
 
@@ -2056,41 +2065,6 @@ impl Render for TerminalView {
             .bg(cx.theme().background)
             .child(terminal)
             .children(self.scrollbar(cx));
-        if self.ssh.is_some() {
-            let label = if self.sftp_visible {
-                "Hide SFTP files"
-            } else {
-                "Show SFTP files"
-            };
-            let icon = if self.sftp_visible {
-                "icons/folder-open.svg"
-            } else {
-                "icons/folder.svg"
-            };
-            pane = pane.child(
-                div()
-                    .id("floating-sftp")
-                    .absolute()
-                    .top(px(8.))
-                    .right(px(12.))
-                    .occlude()
-                    .rounded(ui::tokens::CONTROL_RADIUS)
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .bg(cx.theme().popover)
-                    .shadow_sm()
-                    .child(
-                        ui::button("floating-sftp-toggle")
-                            .ghost()
-                            .icon(Icon::default().path(icon))
-                            .tooltip_with_action(label, &ToggleSftp, Some("Terminal"))
-                            .accessibility_label(label)
-                            .on_click(
-                                cx.listener(|view, _, window, cx| view.toggle_sftp(window, cx)),
-                            ),
-                    ),
-            );
-        }
         if let Some(readout) = &self.readout {
             pane = pane.child(
                 div()
@@ -2372,7 +2346,14 @@ impl Render for TerminalView {
             pane = pane.child(panel);
         }
         let root = crate::workspace_smoke::track_terminal(div(), cx.entity_id(), cx);
-        let mut root = root.size_full().flex().flex_col();
+        let focused = self.contains_pane_focus(window, cx) || self.pane_menu_open;
+        pane_smoke::record_focus(cx.entity_id(), focused, cx);
+        let mut root = root
+            .id("terminal-pane")
+            .track_focus(&self.pane_focus)
+            .size_full()
+            .flex()
+            .flex_col();
         if let Some(prompt) = &self.ssh_prompt {
             let mut form = div()
                 .id("ssh-auth-prompt")
@@ -2468,33 +2449,12 @@ impl Render for TerminalView {
                 ),
             );
         }
-        if self.disconnected {
-            root =
-                root.child(
-                    ui::toolbar(cx)
-                        .p(ui::space::XS)
-                        .when(self.ssh_retry.is_some(), |row| {
-                            row.child(
-                                ui::button("cancel-ssh-retry")
-                                    .label("Cancel retry")
-                                    .on_click(cx.listener(|view, _, window, cx| {
-                                        view.ssh_retry = None;
-                                        view.status = Some("Automatic reconnect cancelled".into());
-                                        window.refresh();
-                                        cx.notify();
-                                    })),
-                            )
-                        })
-                        .child(ui::button("reconnect-session").label("Reconnect").on_click(
-                            cx.listener(|view, _, window, cx| view.reconnect(window, cx)),
-                        )),
-                );
-        }
         let row = div();
         #[cfg(all(test, windows))]
         let row = crate::sftp::browser::gui_test::track_split(row, cx);
         let mut row = row
             .id("terminal-pane-body")
+            .relative()
             .flex()
             .flex_1()
             .min_h_0()
@@ -2585,7 +2545,20 @@ impl Render for TerminalView {
                     cx,
                 ));
         }
-        root.child(row).child(self.status_bar(cx))
+        // Keep the keyboard outline out of terminal grid sizing and preserve warning borders.
+        let padding = self.frame.borrow().typography.layout.padding;
+        let row = row.when(
+            focused && !self.production && !self.disconnected && padding > 0,
+            |row| {
+                let outline = div().absolute().inset_0().border_color(cx.theme().ring);
+                row.child(if padding == 1 {
+                    outline.border_1()
+                } else {
+                    outline.border_2()
+                })
+            },
+        );
+        root.child(row).child(self.status_bar(focused, cx))
     }
 }
 

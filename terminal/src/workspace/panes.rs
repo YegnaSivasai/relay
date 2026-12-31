@@ -122,7 +122,7 @@ pub(crate) fn terminal_target(
                 && let Some(panel) = dock.panel(id)
             {
                 let handle = panel.focus_handle(cx);
-                if handle.contains_focused(window, cx) {
+                if panel_contains_focus(panel.as_ref(), &handle, window, cx) {
                     focused = Some((node.id(), id, handle));
                 } else if remembered == Some(&handle) {
                     previous = Some((node.id(), id, handle));
@@ -132,6 +132,19 @@ pub(crate) fn terminal_target(
             }
         });
     focused.or(previous).or(first)
+}
+
+fn panel_contains_focus(
+    panel: &dyn gpui_kit::component::dock::BasePanelView,
+    terminal_focus: &FocusHandle,
+    window: &Window,
+    cx: &App,
+) -> bool {
+    terminal_focus.contains_focused(window, cx)
+        || panel
+            .view()
+            .downcast::<TerminalView>()
+            .is_ok_and(|view| view.read(cx).contains_pane_focus(window, cx))
 }
 
 pub(crate) fn legacy_workspace(mut dock: DockAreaState, default: &str) -> SavedWorkspace {
@@ -325,8 +338,10 @@ impl Workspace {
 
     pub(crate) fn remember_focus(&mut self, window: &Window, cx: &App) {
         if let Some(WorkspaceTab::Terminal(tab)) = self.tabs.get_mut(self.active)
-            && let Some((_, _, focus)) = terminal_target(tab.dock.read(cx), window, cx, None)
-            && focus.contains_focused(window, cx)
+            && let dock = tab.dock.read(cx)
+            && let Some((_, id, focus)) = terminal_target(dock, window, cx, None)
+            && let Some(panel) = dock.panel(id)
+            && panel_contains_focus(panel.as_ref(), &focus, window, cx)
         {
             tab.last_focus = Some(focus);
         }

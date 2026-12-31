@@ -354,7 +354,8 @@ pub(super) fn run(test_workspace: Entity<Workspace>, window: &mut Window) {
                     TerminalView::verify_commands(&terminal, cx).await?;
                     verify_tab_hover(&test_workspace, cx).await?;
                     crate::workspace::quick_switcher::smoke::verify(&test_workspace, cx).await?;
-                    crate::workspace::tab_actions::smoke::verify(&test_workspace, cx).await
+                    crate::workspace::tab_actions::smoke::verify(&test_workspace, cx).await?;
+                    terminal_view::pane_smoke::verify(&test_workspace, cx).await
                 }
                 .await;
                 cx.update(|window, cx| match result {
