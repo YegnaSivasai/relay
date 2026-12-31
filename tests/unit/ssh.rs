@@ -482,6 +482,9 @@ impl FileServer {
             | "/files/upload-tree"
             | "/files/upload-tree/nested" => 0o040755,
             "/files/tree/shortcut" => 0o120777,
+            path if path.starts_with("/files/.relay-transfer-") && !path.ends_with(".txt") => {
+                0o040755
+            }
             _ => 0o100644,
         };
         FileAttributes {
@@ -580,14 +583,31 @@ impl SftpHandler for FileServer {
         new: SftpString,
     ) -> std::result::Result<Status, StatusCode> {
         let mut files = self.files.lock().unwrap();
+        let old = old.to_string();
         let new = new.to_string();
         if files.contains_key(&new) {
             return Err(StatusCode::Failure);
         }
-        let bytes = files
-            .remove(&old.to_string())
-            .ok_or(StatusCode::NoSuchFile)?;
+        let prefix = format!("{old}/");
+        let children: Vec<_> = files
+            .keys()
+            .filter_map(|key| {
+                key.strip_prefix(&prefix)
+                    .map(|child| (key.clone(), format!("{new}/{child}")))
+            })
+            .collect();
+        if children
+            .iter()
+            .any(|(_, target)| files.contains_key(target))
+        {
+            return Err(StatusCode::Failure);
+        }
+        let bytes = files.remove(&old).ok_or(StatusCode::NoSuchFile)?;
         files.insert(new, bytes);
+        for (old, new) in children {
+            let bytes = files.remove(&old).expect("staged entry");
+            files.insert(new, bytes);
+        }
         Ok(status(id))
     }
 
@@ -627,12 +647,12 @@ impl SftpHandler for FileServer {
     ) -> std::result::Result<Status, StatusCode> {
         let path = path.to_string();
         match path.as_str() {
-            "/files/upload-tree" | "/files/upload-tree/nested" => {
+            path if path.starts_with("/files/.relay-transfer-") => {
                 let mut files = self.files.lock().unwrap();
-                if files.contains_key(&path) {
+                if files.contains_key(path) {
                     return Err(StatusCode::Failure);
                 }
-                files.insert(path, Vec::new());
+                files.insert(path.to_owned(), Vec::new());
             }
             "/files/new-folder" => {}
             _ => return Err(StatusCode::PermissionDenied),
@@ -1336,6 +1356,13 @@ fn loopback_ssh_shell_forwards_and_sftp() -> Result<()> {
             .is_err()
     );
     assert_eq!(files.lock().unwrap()["/files/download.txt"], b"fixture");
+    assert!(
+        files
+            .lock()
+            .unwrap()
+            .keys()
+            .all(|path| !path.starts_with("/files/.relay-transfer-"))
+    );
     assert!(
         connection
             .rename_entry("/files", "download.txt", "demo.txt")

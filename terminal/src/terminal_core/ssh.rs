@@ -37,7 +37,9 @@ mod proxy_command;
 mod session_forwarding;
 mod sftp_delete;
 mod sftp_transfer;
-pub use sftp_transfer::{TransferProgress, TransferSnapshot, local_name as sftp_local_name};
+pub use sftp_transfer::{
+    TransferCancelled, TransferProgress, TransferSnapshot, local_name as sftp_local_name,
+};
 
 pub use authentication::{AuthChallenge, HostKeyDecision, SavedPassword};
 use known_hosts::HostTrust;
@@ -959,6 +961,12 @@ impl SshConnection {
         Ok(SftpSession::new(channel.into_stream()).await?)
     }
 
+    async fn transfer_session(&self, progress: &TransferProgress) -> Result<SftpSession> {
+        progress
+            .interruptible(async { Ok(timeout(DEADLINE, self.sftp()).await??) })
+            .await
+    }
+
     pub fn download_directory_with_progress(
         &self,
         parent: &str,
@@ -967,7 +975,7 @@ impl SshConnection {
         progress: &TransferProgress,
     ) -> Result<u64> {
         runtime()?.block_on(async {
-            let session = timeout(DEADLINE, self.sftp()).await??;
+            let session = self.transfer_session(progress).await?;
             let result =
                 sftp_transfer::download_tree(&session, parent, name, local, progress).await;
             let _ = timeout(Duration::from_secs(2), session.close()).await;
@@ -982,8 +990,12 @@ impl SshConnection {
         progress: &TransferProgress,
     ) -> Result<u64> {
         runtime()?.block_on(async {
-            let session = timeout(DEADLINE, self.sftp()).await??;
-            let result = sftp_transfer::upload_tree(&session, source, directory, progress).await;
+            let session = self.transfer_session(progress).await?;
+            let result = async {
+                let directory = transfer_directory(&session, directory, progress).await?;
+                sftp_transfer::upload_tree(&session, source, &directory, progress).await
+            }
+            .await;
             let _ = timeout(Duration::from_secs(2), session.close()).await;
             result
         })
@@ -996,21 +1008,30 @@ impl SshConnection {
         progress: &TransferProgress,
     ) -> Result<u64> {
         runtime()?.block_on(async {
-            let sftp = timeout(DEADLINE, self.sftp()).await??;
-            let size = sftp
-                .metadata(&remote)
+            let sftp = self.transfer_session(progress).await?;
+            let result = async {
+                let size = progress
+                    .interruptible(async {
+                        Ok(sftp
+                            .metadata(&remote)
+                            .await
+                            .ok()
+                            .and_then(|metadata| metadata.size))
+                    })
+                    .await?;
+                sftp_transfer::download_file(
+                    &sftp,
+                    &remote,
+                    size,
+                    &destination,
+                    &mut vec![0; sftp_transfer::COPY_BUFFER_SIZE],
+                    progress,
+                )
                 .await
-                .ok()
-                .and_then(|metadata| metadata.size);
-            sftp_transfer::download_file(
-                &sftp,
-                &remote,
-                size,
-                &destination,
-                &mut vec![0; sftp_transfer::COPY_BUFFER_SIZE],
-                progress,
-            )
-            .await
+            }
+            .await;
+            let _ = timeout(Duration::from_secs(2), sftp.close()).await;
+            result
         })
     }
 
@@ -1024,20 +1045,41 @@ impl SshConnection {
             .file_name()
             .and_then(|name| name.to_str())
             .context("SFTP upload requires a UTF-8 file name")?;
-        let remote = remote_child(directory, file_name)?;
         runtime()?.block_on(async {
+            progress.check_cancelled()?;
             let source = tokio::fs::File::open(source).await?;
-            let sftp = timeout(DEADLINE, self.sftp()).await??;
-            sftp_transfer::upload_file(
-                &sftp,
-                &remote,
-                source,
-                &mut vec![0; sftp_transfer::COPY_BUFFER_SIZE],
-                progress,
-            )
-            .await
+            let sftp = self.transfer_session(progress).await?;
+            let result = async {
+                let directory = transfer_directory(&sftp, directory, progress).await?;
+                let remote = remote_child(&directory, file_name)?;
+                sftp_transfer::upload_file(
+                    &sftp,
+                    &directory,
+                    &remote,
+                    source,
+                    &mut vec![0; sftp_transfer::COPY_BUFFER_SIZE],
+                    progress,
+                )
+                .await
+            }
+            .await;
+            let _ = timeout(Duration::from_secs(2), sftp.close()).await;
+            result
         })
     }
+}
+
+async fn transfer_directory(
+    session: &SftpSession,
+    directory: &str,
+    progress: &TransferProgress,
+) -> Result<String> {
+    progress
+        .interruptible(async {
+            let path = session.canonicalize(directory).await?;
+            Ok(std::str::from_utf8(path.as_bytes())?.to_owned())
+        })
+        .await
 }
 
 fn remote_child(parent: &str, name: &str) -> Result<String> {

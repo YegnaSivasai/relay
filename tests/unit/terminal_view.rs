@@ -115,6 +115,7 @@ fn tab_regression_terminal_status_uses_exact_unicode_symbols() {
 fn tab_regression_connection_and_sftp_labels_keep_utf8_symbols() {
     let editor = include_str!("../../terminal/src/connections/editor.rs");
     let browser = include_str!("../../terminal/src/sftp/browser.rs");
+    let transfers = include_str!("../../terminal/src/sftp/transfers.rs");
     for label in [
         "Choose key file\u{2026}",
         "\u{25be} Advanced",
@@ -123,12 +124,12 @@ fn tab_regression_connection_and_sftp_labels_keep_utf8_symbols() {
     ] {
         assert!(editor.contains(label), "Missing connection label {label}");
     }
-    for label in [
-        "Loading directory\u{2026}",
-        "Preparing transfer\u{2026}",
-        " \u{00b7} ",
-    ] {
-        assert!(browser.contains(label), "Missing SFTP label {label}");
+    assert!(browser.contains("Loading directory\u{2026}"));
+    for label in ["Preparing transfer\u{2026}", " \u{00b7} "] {
+        assert!(
+            transfers.contains(label),
+            "Missing SFTP transfer label {label}"
+        );
     }
 }
 

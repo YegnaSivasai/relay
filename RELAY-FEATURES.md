@@ -110,6 +110,8 @@ SSH forwards use the selected connection and stop when that connection ends. Kub
 3. Right-click a remote entry to download, rename, delete, or copy its remote path. Use **Prepare for Explorer drag** to stage items for dragging or copying to Explorer. A direct drag starts after Relay downloads the item to a temporary location.
 4. Turn on **Follow CWD** to track the shell directory when the remote shell reports it through OSC 7.
 
+**Transfers** opens the tray for this SFTP pane. It opens automatically when an upload or download starts and shows current-file progress and recent results. Use **Cancel** to stop a transfer or **Retry** to try a failed or cancelled transfer again. A retry skips items already saved by that transfer. Choose **Open remote folder** for uploads or **Open in Explorer** for downloads to go to their destinations.
+
 Folders, symbolic links, and executables use distinct colors. Symbolic permissions appear when the server supplies them. Transfers preserve existing destination files. Folder downloads skip symbolic links and special files.
 
 ## Kubernetes
