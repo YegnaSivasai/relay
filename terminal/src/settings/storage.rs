@@ -12,7 +12,11 @@ pub fn directory() -> io::Result<PathBuf> {
 pub fn migrate() -> io::Result<()> {
     let current = directory()?;
     let legacy = current.with_file_name("Tabby Native");
-    migrate_from(&legacy, &current)
+    migrate_from(&legacy, &current)?;
+    if let Err(error) = crate::preferences::migrate_preferences(&current) {
+        eprintln!("Preference migration failed: {error}");
+    }
+    Ok(())
 }
 
 fn migrate_from(legacy: &Path, current: &Path) -> io::Result<()> {
@@ -21,6 +25,9 @@ fn migrate_from(legacy: &Path, current: &Path) -> io::Result<()> {
         "startup-profile.json",
         "recent-profiles.json",
     ] {
+        if name.ends_with(".json") && current.join("legacy-preferences").join(name).try_exists()? {
+            continue;
+        }
         copy_if_missing(&legacy.join(name), &current.join(name))?;
     }
     let legacy_pins = legacy.join("ec2-host-keys");

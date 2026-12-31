@@ -412,7 +412,7 @@ fn about_panel(tab: &Entity<SettingsTab>, cx: &App) -> Div {
     let channel = updates::release_channel();
     let architecture = updates::architecture();
     let commit = option_env!("RELAY_GIT_COMMIT").unwrap_or("commit unavailable");
-    let build = format!("Version {version} · {channel} · {commit} · Windows {architecture}");
+    let build = format!("Version {version} Â· {channel} Â· {commit} Â· Windows {architecture}");
 
     let state = tab.read(cx);
     let muted = cx.theme().muted_foreground;
@@ -453,7 +453,7 @@ fn about_panel(tab: &Entity<SettingsTab>, cx: &App) -> Div {
                                     div()
                                         .body_text(cx)
                                         .text_color(muted)
-                                        .child("Copyright © 2026 YegnaSivasai"),
+                                        .child("Copyright Â© 2026 YegnaSivasai"),
                                 )
                                 .child(
                                     div()
@@ -498,7 +498,7 @@ fn about_actions(tab: &Entity<SettingsTab>, cx: &App) -> Div {
     let state = tab.read(cx);
     let (status, download) = match &state.updates {
         UpdateStatus::Idle => (None, None),
-        UpdateStatus::Checking => (Some("Checking GitHub…".into()), None),
+        UpdateStatus::Checking => (Some("Checking GitHubâ€¦".into()), None),
         UpdateStatus::Current => (Some("Relay is up to date.".into()), None),
         UpdateStatus::Failed => (Some("Could not check GitHub. Try again.".into()), None),
         UpdateStatus::Available(update) => {
@@ -678,6 +678,19 @@ fn ssh_controls(cx: &App) -> Div {
                 |prefs, n| prefs.keepalive.max_missed = n,
             ))
         })
+}
+
+fn preference_toggle(
+    label: &'static str,
+    checked: Result<bool, impl std::fmt::Display>,
+    change: impl Fn(bool, &mut App) -> gpui_kit::Result<()> + 'static,
+) -> impl IntoElement {
+    match checked {
+        Ok(value) => toggle(label, value, change).into_any_element(),
+        Err(error) => div()
+            .child(format!("Unavailable ({error})"))
+            .into_any_element(),
+    }
 }
 
 fn toggle(
@@ -930,142 +943,6 @@ impl Workspace {
                 .p(ui::space::SM)
                 .child(list)
         };
-        let panel = match category {
-            Category::Appearance => ui::preference_stack()
-                .child(theme_picker(tab, content_width, cx))
-                .child(preference(
-                    tab,
-                    "Compact mode",
-                    "Tighter rows with the same text size.",
-                    toggle(
-                        "Compact mode",
-                        ui::density(cx) == ui::Density::Compact,
-                        |enabled, cx| {
-                            save_preference(preferences::COMPACT_MODE_PREFERENCE, &enabled)?;
-                            cx.set_global(ui::Density::from_compact(enabled));
-                            Ok(())
-                        },
-                    ),
-                    cx,
-                ))
-                .child(preference(
-                    tab,
-                    "Reduce motion",
-                    "Make transitions instant and limit animations.",
-                    toggle("Reduce motion", cx.reduce_motion(), |enabled, cx| {
-                        save_preference(preferences::MOTION_PREFERENCE, &enabled)?;
-                        cx.set_reduce_motion(enabled);
-                        Ok(())
-                    }),
-                    cx,
-                ))
-                .child(tab.read(cx).option("Active tab animation", motion, cx)),
-            Category::Terminal => self.terminal_settings(tab, cx),
-            Category::Connections => {
-                let highlighted = jump == Some("Saved connections");
-                let available = content_width - ui::density(cx).page() * 2.;
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h_0()
-                    .when(highlighted, |panel| {
-                        panel
-                            .rounded(ui::tokens::CONTROL_RADIUS)
-                            .border_1()
-                            .border_color(cx.theme().ring)
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_h_0()
-                            .gap(ui::space::SM)
-                            .child(
-                                tab.read(cx)
-                                    .option("SSH auto-reconnect", ssh_controls(cx), cx),
-                            )
-                            .child(self.connection_panel(
-                                if highlighted {
-                                    available - px(2.)
-                                } else {
-                                    available
-                                },
-                                cx,
-                            )),
-                    )
-            }
-            Category::Broadcast
-            | Category::SshTunnels
-            | Category::KubernetesDashboard
-            | Category::KubernetesForwards => {
-                unreachable!("Tools open in workspace tabs")
-            }
-            Category::CommandLibrary => div()
-                .flex_1()
-                .min_h_0()
-                .min_w_0()
-                .child(tab.read(cx).command_library.clone()),
-            Category::Tool(_) => div().child(tab.read(cx).toolbox.clone()),
-            Category::SessionLogs => ui::preference_stack()
-                .child(preference(
-                    tab,
-                    "Record new sessions",
-                    "Recording starts with each new session.",
-                    toggle(
-                        "Record new sessions",
-                        session_log::enabled().unwrap_or(false),
-                        |enabled, _| session_log::set_enabled(enabled),
-                    ),
-                    cx,
-                ))
-                .child(preference(
-                    tab,
-                    "Open session logs",
-                    "Browse logs in File Explorer.",
-                    ui::button("settings-session-logs")
-                        .outline()
-                        .label("Open folder")
-                        .on_click(|_, window, cx| {
-                            let result = session_log::directory().and_then(|path| {
-                                std::fs::create_dir_all(&path)?;
-                                std::process::Command::new("explorer.exe")
-                                    .arg(path)
-                                    .spawn()?;
-                                Ok(())
-                            });
-                            report(result.map_err(Into::into), window, cx);
-                        }),
-                    cx,
-                )),
-            Category::Windows => {
-                let panel = ui::preference_stack();
-                #[cfg(windows)]
-                let panel = panel.child(preference(
-                    tab,
-                    "Open with Relay in File Explorer",
-                    "Show Open with Relay when you right-click a folder.",
-                    toggle(
-                        "Open with Relay in File Explorer",
-                        super::explorer::enabled().unwrap_or(false),
-                        |enabled, _| Ok(super::explorer::set_enabled(enabled)?),
-                    ),
-                    cx,
-                ));
-                panel
-            }
-            Category::About => about_panel(tab, cx),
-        };
-        let panel = match category {
-            Category::Appearance | Category::Terminal | Category::SessionLogs => {
-                panel_layout::track(panel, Part::SettingsStack(category.label()), cx)
-            }
-            Category::Connections if jump.is_none() => {
-                panel_layout::track(panel, Part::SettingsOption("Saved connections"), cx)
-            }
-            _ => panel,
-        };
         let root = div().bg(cx.theme().background);
         let root =
             panel_layout::track_panel(root, "Settings background", cx.theme().background, cx);
@@ -1124,6 +1001,148 @@ impl Workspace {
                         }))
                         .into_any_element()
                 } else {
+                    let panel = match category {
+                        Category::Appearance => ui::preference_stack()
+                            .child(theme_picker(tab, content_width, cx))
+                            .child(preference(
+                                tab,
+                                "Compact mode",
+                                "Tighter rows with the same text size.",
+                                toggle(
+                                    "Compact mode",
+                                    ui::density(cx) == ui::Density::Compact,
+                                    |enabled, cx| {
+                                        save_preference(
+                                            preferences::COMPACT_MODE_PREFERENCE,
+                                            &enabled,
+                                        )?;
+                                        cx.set_global(ui::Density::from_compact(enabled));
+                                        Ok(())
+                                    },
+                                ),
+                                cx,
+                            ))
+                            .child(preference(
+                                tab,
+                                "Reduce motion",
+                                "Make transitions instant and limit animations.",
+                                toggle("Reduce motion", cx.reduce_motion(), |enabled, cx| {
+                                    save_preference(preferences::MOTION_PREFERENCE, &enabled)?;
+                                    cx.set_reduce_motion(enabled);
+                                    Ok(())
+                                }),
+                                cx,
+                            ))
+                            .child(tab.read(cx).option("Active tab animation", motion, cx)),
+                        Category::Terminal => self.terminal_settings(tab, cx),
+                        Category::Connections => {
+                            let highlighted = jump == Some("Saved connections");
+                            let available = content_width - ui::density(cx).page() * 2.;
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_h_0()
+                                .when(highlighted, |panel| {
+                                    panel
+                                        .rounded(ui::tokens::CONTROL_RADIUS)
+                                        .border_1()
+                                        .border_color(cx.theme().ring)
+                                })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .flex_1()
+                                        .min_h_0()
+                                        .gap(ui::space::SM)
+                                        .child(tab.read(cx).option(
+                                            "SSH auto-reconnect",
+                                            ssh_controls(cx),
+                                            cx,
+                                        ))
+                                        .child(self.connection_panel(
+                                            if highlighted {
+                                                available - px(2.)
+                                            } else {
+                                                available
+                                            },
+                                            cx,
+                                        )),
+                                )
+                        }
+                        Category::Broadcast
+                        | Category::SshTunnels
+                        | Category::KubernetesDashboard
+                        | Category::KubernetesForwards => {
+                            unreachable!("Tools open in workspace tabs")
+                        }
+                        Category::CommandLibrary => div()
+                            .flex_1()
+                            .min_h_0()
+                            .min_w_0()
+                            .child(tab.read(cx).command_library.clone()),
+                        Category::Tool(_) => div().child(tab.read(cx).toolbox.clone()),
+                        Category::SessionLogs => ui::preference_stack()
+                            .child(preference(
+                                tab,
+                                "Record new sessions",
+                                "Recording starts with each new session.",
+                                preference_toggle(
+                                    "Record new sessions",
+                                    session_log::enabled(),
+                                    |enabled, _| session_log::set_enabled(enabled),
+                                ),
+                                cx,
+                            ))
+                            .child(preference(
+                                tab,
+                                "Open session logs",
+                                "Browse logs in File Explorer.",
+                                ui::button("settings-session-logs")
+                                    .outline()
+                                    .label("Open folder")
+                                    .on_click(|_, window, cx| {
+                                        let result = session_log::directory().and_then(|path| {
+                                            std::fs::create_dir_all(&path)?;
+                                            std::process::Command::new("explorer.exe")
+                                                .arg(path)
+                                                .spawn()?;
+                                            Ok(())
+                                        });
+                                        report(result.map_err(Into::into), window, cx);
+                                    }),
+                                cx,
+                            )),
+                        Category::Windows => {
+                            let panel = ui::preference_stack();
+                            #[cfg(windows)]
+                            let panel = panel.child(preference(
+                                tab,
+                                "Open with Relay in File Explorer",
+                                "Show Open with Relay when you right-click a folder.",
+                                preference_toggle(
+                                    "Open with Relay in File Explorer",
+                                    super::explorer::enabled(),
+                                    |enabled, _| Ok(super::explorer::set_enabled(enabled)?),
+                                ),
+                                cx,
+                            ));
+                            panel
+                        }
+                        Category::About => about_panel(tab, cx),
+                    };
+                    let panel = match category {
+                        Category::Appearance | Category::Terminal | Category::SessionLogs => {
+                            panel_layout::track(panel, Part::SettingsStack(category.label()), cx)
+                        }
+                        Category::Connections if jump.is_none() => panel_layout::track(
+                            panel,
+                            Part::SettingsOption("Saved connections"),
+                            cx,
+                        ),
+                        _ => panel,
+                    };
                     let connections = category == Category::Connections;
                     let fill_height = connections || category == Category::CommandLibrary;
                     div()
