@@ -11,69 +11,85 @@ use gpui_kit::component::{
 #[derive(Clone)]
 enum Destination {
     Tab(EntityId),
-    Connection { id: String, managed: bool },
     Action(SwitcherAction),
 }
 
 #[derive(Clone, Copy)]
 enum SwitcherAction {
-    NewTab,
-    Settings,
-    Connections,
     CommandLibrary,
-    SplitRight,
-    SplitDown,
     Kubernetes,
     SaveWorkspace,
+    KubernetesForwards,
+    Broadcast,
+    Tunnels,
 }
 
 impl SwitcherAction {
-    const ALL: [Self; 8] = [
-        Self::NewTab,
-        Self::Settings,
-        Self::Connections,
+    const ALL: [Self; 6] = [
         Self::CommandLibrary,
-        Self::SplitRight,
-        Self::SplitDown,
         Self::Kubernetes,
+        Self::KubernetesForwards,
         Self::SaveWorkspace,
+        Self::Broadcast,
+        Self::Tunnels,
     ];
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::CommandLibrary => "commands",
+            Self::Kubernetes => "kubernetes",
+            Self::KubernetesForwards => "kubernetes-forwards",
+            Self::Broadcast => "ssh-broadcast",
+            Self::Tunnels => "ssh-tunnels",
+            Self::SaveWorkspace => "save",
+        }
+    }
 
     fn available(self, workspace: &Workspace) -> bool {
         match self {
-            Self::CommandLibrary | Self::SplitRight | Self::SplitDown => workspace
-                .tabs
-                .get(workspace.active)
-                .is_some_and(|tab| tab.terminal().is_some()),
             Self::SaveWorkspace => workspace.layout_path.is_some() && !workspace.saving,
-            _ => true,
+            Self::CommandLibrary | Self::Kubernetes => true,
+            // These commands toggle tabs. Offer only the tab once it exists.
+            Self::Broadcast => !workspace
+                .tabs
+                .iter()
+                .any(|tab| matches!(tab, WorkspaceTab::Broadcast(_))),
+            Self::KubernetesForwards | Self::Tunnels => {
+                let kube = matches!(self, Self::KubernetesForwards);
+                !workspace
+                    .tabs
+                    .iter()
+                    .any(|tab| matches!(tab, WorkspaceTab::Forwards(_, kind) if *kind == kube))
+            }
         }
     }
 
     fn entry(self) -> Entry {
         let (title, keywords, icon) = match self {
-            Self::NewTab => ("New tab", "default shell terminal", IconName::Plus),
-            Self::Settings => (
-                "Open Settings",
-                "preferences appearance theme",
-                IconName::Settings,
-            ),
-            Self::Connections => (
-                "Open Connections",
-                "manage profiles logins",
-                IconName::Folder,
-            ),
             Self::CommandLibrary => (
                 "Open command library",
                 "snippets history",
                 IconName::BookOpen,
             ),
-            Self::SplitRight => ("Split right", "pane side by side", IconName::PanelRight),
-            Self::SplitDown => ("Split down", "pane below", IconName::PanelBottom),
             Self::Kubernetes => (
                 "Open Kubernetes dashboard",
                 "kubectl clusters",
                 IconName::LayoutDashboard,
+            ),
+            Self::KubernetesForwards => (
+                "Open Kubernetes port forwarding",
+                "kubectl service pod forwards",
+                IconName::LayoutDashboard,
+            ),
+            Self::Broadcast => (
+                "Open SSH broadcast",
+                "broadcasting send command",
+                IconName::HardDrive,
+            ),
+            Self::Tunnels => (
+                "Open SSH tunnels",
+                "tunneling port forwarding local remote socks",
+                IconName::HardDrive,
             ),
             Self::SaveWorkspace => ("Save workspace", "layout", IconName::HardDrive),
         };
@@ -88,16 +104,11 @@ impl SwitcherAction {
 
     fn run(self, workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
         match self {
-            Self::NewTab => workspace.open_default_profile(None, window, cx),
-            Self::Settings => workspace.open_settings(window, cx),
-            Self::Connections if workspace.profiles_open => {
-                workspace.profiles_focus.focus(window, cx)
-            }
-            Self::Connections => workspace.toggle_profiles(window, cx),
             Self::CommandLibrary => workspace.open_command_library(window, cx),
-            Self::SplitRight => workspace.open_default_profile(Some(Placement::Right), window, cx),
-            Self::SplitDown => workspace.open_default_profile(Some(Placement::Bottom), window, cx),
             Self::Kubernetes => workspace.open_kubernetes(window, cx),
+            Self::KubernetesForwards => workspace.toggle_forwards(true, window, cx),
+            Self::Broadcast => workspace.toggle_broadcast(window, cx),
+            Self::Tunnels => workspace.toggle_forwards(false, window, cx),
             Self::SaveWorkspace => workspace.save(cx),
         }
     }
@@ -132,25 +143,6 @@ impl Entry {
             title_key,
             search_key,
         }
-    }
-
-    fn connection(profile: &Profile, managed: bool, folder: &str) -> Self {
-        let endpoint = match &profile.transport {
-            Transport::Ssh(ssh) => format!("{}@{}", ssh.user, ssh.host),
-            Transport::Telnet { host, port } => format!("{host}:{port}"),
-            Transport::Serial { port, .. } => port.clone(),
-            Transport::Local { .. } => String::new(),
-        };
-        Self::new(
-            Destination::Connection {
-                id: profile.id.clone(),
-                managed,
-            },
-            profile.name.clone(),
-            format!("{folder} · {endpoint}"),
-            "saved connection",
-            appearance::profile_icon(&profile.transport),
-        )
     }
 }
 
@@ -261,7 +253,7 @@ impl ListDelegate for Switcher {
     ) -> impl IntoElement {
         ui::empty_state(cx)
             .px(ui::space::SM)
-            .child("No matching tabs, connections, or actions")
+            .child("No matching tabs or actions")
     }
 
     fn set_selected_index(
@@ -293,7 +285,7 @@ impl ListDelegate for Switcher {
 }
 
 impl Workspace {
-    fn switcher_entries(&self) -> Vec<Entry> {
+    fn switcher_entries(&self, cx: &App) -> Vec<Entry> {
         let mut entries: Vec<_> = self
             .tabs
             .iter()
@@ -301,15 +293,15 @@ impl Workspace {
             .map(|(index, tab)| {
                 let mut detail = format!("Tab {}", index + 1);
                 if index == self.active {
-                    detail.push_str(" · Current");
+                    detail.push_str(" Ãƒâ€šÃ‚Â· Current");
                 }
                 if tab.is_pinned() {
-                    detail.push_str(" · Pinned");
+                    detail.push_str(" Ãƒâ€šÃ‚Â· Pinned");
                 }
                 if let Some(terminal) = tab.terminal()
                     && terminal.organization.title.is_some()
                 {
-                    detail.push_str(" · ");
+                    detail.push_str(" Ãƒâ€šÃ‚Â· ");
                     detail.push_str(&terminal.profile.name);
                 }
                 let icon = tab.terminal().map_or_else(
@@ -326,29 +318,25 @@ impl Workspace {
             })
             .collect();
         entries.extend(
-            self.connection_groups()
-                .into_iter()
-                .flat_map(|(folder, connections)| {
-                    connections
-                        .into_iter()
-                        .map(move |(managed, profile)| Entry::connection(profile, managed, &folder))
-                }),
-        );
-        entries.extend(
             SwitcherAction::ALL
                 .into_iter()
-                .filter(|action| action.available(self))
+                .filter(|action| {
+                    crate::settings::tab::feature_enabled(action.key(), cx)
+                        && action.available(self)
+                })
                 .map(SwitcherAction::entry),
         );
         entries
     }
 
     pub(super) fn open_quick_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if window.has_active_dialog(cx) {
+        if !crate::settings::tab::feature_enabled(crate::settings::tab::QUICK_SWITCHER, cx)
+            || window.has_active_dialog(cx)
+        {
             return;
         }
         self.remember_focus(window, cx);
-        let entries = self.switcher_entries();
+        let entries = self.switcher_entries(cx);
         let search = Switcher {
             matches: (0..entries.len()).collect(),
             workspace: cx.weak_entity(),
@@ -370,14 +358,16 @@ impl Workspace {
                 .title("Quick switcher")
                 .w(px(560.))
                 .entrance(DialogEntrance::None)
-                .child(div().h(height).child(
-                    List::new(&list).search_placeholder("Search tabs, connections, and actions"),
-                ))
+                .child(
+                    div()
+                        .h(height)
+                        .child(List::new(&list).search_placeholder("Search tabs and actions")),
+                )
                 .child(
                     div()
                         .caption_text()
                         .text_color(cx.theme().muted_foreground)
-                        .child("↑ ↓ Select    Enter Open    Esc Close"),
+                        .child("ÃƒÂ¢Ã¢â‚¬Â Ã¢â‚¬Ëœ ÃƒÂ¢Ã¢â‚¬Â Ã¢â‚¬Å“ Select    Enter Open    Esc Close"),
                 )
         });
     }
@@ -395,19 +385,6 @@ impl Workspace {
                         self.toggle_profiles(window, cx);
                     }
                     self.select_tab(index, window, cx);
-                }
-            }
-            Destination::Connection { id, managed } => {
-                let profiles = if managed {
-                    &self.saved_logins.profiles
-                } else {
-                    &self.profiles.profiles
-                };
-                if let Some(profile) = profiles.iter().find(|profile| profile.id == id).cloned() {
-                    if self.profiles_open {
-                        self.toggle_profiles(window, cx);
-                    }
-                    self.open_selected_profile(profile, managed, None, window, cx);
                 }
             }
             Destination::Action(action) => action.run(self, window, cx),

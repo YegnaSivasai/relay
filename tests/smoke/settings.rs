@@ -227,7 +227,7 @@ fn check_page(category: Category, cx: &App) -> anyhow::Result<()> {
         ),
     )?;
     match category {
-        Category::Appearance | Category::Terminal | Category::SessionLogs => {
+        Category::Appearance | Category::Features | Category::Terminal | Category::SessionLogs => {
             require(cx, Part::SettingsStack(category.label()))?;
         }
         Category::Connections => {

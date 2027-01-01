@@ -122,7 +122,7 @@ pub(crate) async fn verify(
         );
         expect_focus(&left, &right, true, cx)
     })??;
-    press(cx, &["down", "down", "down", "enter"]).await?;
+    press(cx, &["down", "enter"]).await?;
     workspace_smoke::painted(cx).await?;
     cx.update(|window, cx| {
         anyhow::ensure!(
@@ -135,39 +135,8 @@ pub(crate) async fn verify(
     })??;
     press(cx, &["escape"]).await?;
 
-    cx.update(|window, cx| left.focus_handle(cx).focus(window, cx))?;
     click_menu(&right, cx).await?;
-    press(cx, &["down", "down", "enter"]).await?;
-    workspace_smoke::painted(cx).await?;
-    let new_pane = cx.update(|window, cx| {
-        let new_pane = active_pane(workspace.read(cx), window, cx)?;
-        let probe = cx.global::<Probe>().menus.borrow();
-        let from = probe
-            .get(&right.entity_id())
-            .context("Missing right pane")?;
-        let to = probe
-            .get(&new_pane.entity_id())
-            .context("Missing split pane")?;
-        anyhow::ensure!(
-            (from.x - to.x).abs() <= px(1.) && to.y > from.y,
-            "Split down did not act on the menu's pane"
-        );
-        Ok::<_, anyhow::Error>(new_pane)
-    })??;
-    cx.update(|window, cx| {
-        workspace.update(cx, |view, cx| view.close_pane(window, cx));
-        left.focus_handle(cx).focus(window, cx);
-    })?;
-    drop(new_pane);
-
-    click_menu(&right, cx).await?;
-    press(
-        cx,
-        &[
-            "down", "down", "down", "down", "down", "down", "down", "enter",
-        ],
-    )
-    .await?;
+    press(cx, &["down", "down", "down", "down", "down", "enter"]).await?;
     workspace_smoke::painted(cx).await?;
     cx.update(|window, cx| {
         let view = workspace.read(cx);

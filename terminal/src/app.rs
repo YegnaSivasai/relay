@@ -286,7 +286,10 @@ fn run_with_args(
         .with_assets(appearance::Assets)
         .run(move |cx| {
             gpui_component::init(cx);
-            if !smoke && !workspace_smoke {
+            if smoke || workspace_smoke {
+                crate::settings::tab::smoke_features(cx);
+            } else {
+                crate::settings::tab::load_features(cx);
                 match preference_path(crate::preferences::COMPACT_MODE_PREFERENCE)
                     .and_then(|path| read_json::<Option<bool>>(&path))
                 {
@@ -453,16 +456,13 @@ fn run_with_args(
                     kubectl_executable.clone(),
                     kubeconfig.clone(),
                 ));
-                for panel_name in [terminal_view::PANEL_NAME, "TabbyTerminal"] {
-                    let resolve = Rc::clone(&resolve);
-                    register_panel(cx, panel_name, move |context, window, cx| {
-                        let profile = resolve(match context.info() {
-                            PanelInfo::Panel(value) => value.as_str(),
-                            _ => None,
-                        });
-                        panel_handle(cx.new(|cx| TerminalView::new(profile, false, window, cx)))
+                register_panel(cx, terminal_view::PANEL_NAME, move |context, window, cx| {
+                    let profile = resolve(match context.info() {
+                        PanelInfo::Panel(value) => value.as_str(),
+                        _ => None,
                     });
-                }
+                    panel_handle(cx.new(|cx| TerminalView::new(profile, false, window, cx)))
+                });
                 let connection_search =
                     cx.new(|cx| InputState::new(window, cx).placeholder("Search connections"));
                 let workspace = cx.new(|cx| Workspace {

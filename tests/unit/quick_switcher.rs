@@ -5,7 +5,7 @@ use gpui_kit::component::{Icon, IconName};
 fn switcher_ranks_names_before_metadata_and_preserves_order_for_ties() {
     let entry = |title: &str, detail: &str| {
         Entry::new(
-            Destination::Action(SwitcherAction::Settings),
+            Destination::Action(SwitcherAction::SaveWorkspace),
             title.to_owned(),
             detail.to_owned(),
             "",

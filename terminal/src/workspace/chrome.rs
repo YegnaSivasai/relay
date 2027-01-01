@@ -297,7 +297,7 @@ impl Workspace {
             let disconnected = terminal.is_some_and(TerminalView::is_disconnected)
                 || ssh_state == Some(SshTabState::Disconnected);
             let description = match (pinned, ssh_state) {
-                (true, Some(state)) => Some(format!("Pinned · {}", state.label())),
+                (true, Some(state)) => Some(format!("Pinned Â· {}", state.label())),
                 (true, None) => Some("Pinned".into()),
                 (false, Some(state)) => Some(state.label().into()),
                 (false, None) if disconnected => Some("Disconnected".into()),
@@ -305,7 +305,7 @@ impl Workspace {
             };
             let tooltip = description
                 .as_ref()
-                .map(|detail| format!("{label} · {detail}"));
+                .map(|detail| format!("{label} Â· {detail}"));
             let reconnect = terminal
                 .filter(|_| animate_tab && !disconnected)
                 .and_then(TerminalView::ssh_reconnected_at)
@@ -594,22 +594,17 @@ impl Workspace {
                 .tooltip(label)
                 .accessibility_label(label)
         };
-        TitleBar::new().h(px(32.)).border_b(px(0.)).pl_0().child(
+        // The title bar owns the divider under both tabs and window controls.
+        // Let the active tab cover its segment of the one-pixel border.
+        TitleBar::new().h(px(32.)).pl_0().child(
             div()
                 .flex()
                 .items_center()
-                .size_full()
+                .w_full()
+                .h(px(32.))
+                .mb(px(-1.))
                 .min_w_0()
                 .relative()
-                .child(
-                    div()
-                        .absolute()
-                        .bottom_0()
-                        .left_0()
-                        .right_0()
-                        .h(px(1.))
-                        .bg(outline),
-                )
                 .child(
                     div()
                         .id("shared-tabs")
@@ -734,22 +729,30 @@ impl Workspace {
                         .flex_none()
                         .gap(ui::space::XS)
                         .px(ui::space::XS)
-                        .child(
-                            button(
-                                "quick-switcher",
-                                "Quick switcher",
-                                Icon::new(IconName::Search),
-                            )
-                            .tooltip_with_action(
-                                "Quick switcher",
-                                &OpenQuickSwitcher,
-                                Some("Workspace"),
-                            )
-                            .on_click(cx.listener(
-                                |workspace, _, window, cx| {
-                                    workspace.open_quick_switcher(window, cx);
-                                },
-                            )),
+                        .when(
+                            crate::settings::tab::feature_enabled(
+                                crate::settings::tab::QUICK_SWITCHER,
+                                cx,
+                            ),
+                            |bar| {
+                                bar.child(
+                                    button(
+                                        "quick-switcher",
+                                        "Quick switcher",
+                                        Icon::new(IconName::Search),
+                                    )
+                                    .tooltip_with_action(
+                                        "Quick switcher",
+                                        &OpenQuickSwitcher,
+                                        Some("Workspace"),
+                                    )
+                                    .on_click(cx.listener(
+                                        |workspace, _, window, cx| {
+                                            workspace.open_quick_switcher(window, cx);
+                                        },
+                                    )),
+                                )
+                            },
                         )
                         .child(
                             button("profiles", "Settings", Icon::new(IconName::Settings)).on_click(

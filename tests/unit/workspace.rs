@@ -77,7 +77,7 @@ fn settings_sidebar_width_restores_last_saved_value() {
     // Startup reads the preference from disk without any previous workspace state.
     assert_eq!(load_settings_sidebar_width(Some(&path)), px(344.));
 
-    std::fs::write(&path, "invalid JSON").unwrap();
+    std::fs::write(path.with_file_name("state.json"), "invalid JSON").unwrap();
     assert_eq!(load_settings_sidebar_width(Some(&path)), px(256.));
 }
 
@@ -204,7 +204,7 @@ fn preferences_preserve_defaults_overrides_and_invalid_json() -> gpui_kit::Resul
             "refresh_interval": "ten"
         })
     );
-    std::fs::write(&path, "{")?;
+    std::fs::write(dir.path().join("state.json"), "{")?;
     assert!(read_json::<KubernetesView>(&path).is_err());
     Ok(())
 }
