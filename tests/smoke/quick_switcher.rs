@@ -71,6 +71,14 @@ pub(crate) async fn verify(
     cx.update(|window, cx| workspace.update(cx, |view, cx| view.open_settings(window, cx)))?;
     workspace_smoke::painted(cx).await?;
     open(cx).await?;
+    search(cx, "open command library").await?;
+    connections_smoke::press(cx, &["enter"]).await?;
+    workspace_smoke::painted(cx).await?;
+    anyhow::ensure!(
+        cx.update(|window, cx| !window.has_active_dialog(cx))?,
+        "Command library missing from Settings switcher"
+    );
+    open(cx).await?;
     search(cx, "tab").await?;
     let position = cx.update(|_, cx| {
         let list = list(cx)?;

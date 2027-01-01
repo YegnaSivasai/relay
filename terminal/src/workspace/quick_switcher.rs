@@ -47,12 +47,8 @@ impl SwitcherAction {
 
     fn available(self, workspace: &Workspace) -> bool {
         match self {
-            Self::CommandLibrary => workspace
-                .tabs
-                .get(workspace.active)
-                .is_some_and(|tab| tab.terminal().is_some()),
             Self::SaveWorkspace => workspace.layout_path.is_some() && !workspace.saving,
-            Self::Kubernetes => true,
+            Self::CommandLibrary | Self::Kubernetes => true,
             // These commands toggle tabs. Offer only the tab once it exists.
             Self::Broadcast => !workspace
                 .tabs
@@ -297,15 +293,15 @@ impl Workspace {
             .map(|(index, tab)| {
                 let mut detail = format!("Tab {}", index + 1);
                 if index == self.active {
-                    detail.push_str(" Ã‚Â· Current");
+                    detail.push_str(" Ãƒâ€šÃ‚Â· Current");
                 }
                 if tab.is_pinned() {
-                    detail.push_str(" Ã‚Â· Pinned");
+                    detail.push_str(" Ãƒâ€šÃ‚Â· Pinned");
                 }
                 if let Some(terminal) = tab.terminal()
                     && terminal.organization.title.is_some()
                 {
-                    detail.push_str(" Ã‚Â· ");
+                    detail.push_str(" Ãƒâ€šÃ‚Â· ");
                     detail.push_str(&terminal.profile.name);
                 }
                 let icon = tab.terminal().map_or_else(
@@ -371,7 +367,7 @@ impl Workspace {
                     div()
                         .caption_text()
                         .text_color(cx.theme().muted_foreground)
-                        .child("Ã¢â€ â€˜ Ã¢â€ â€œ Select    Enter Open    Esc Close"),
+                        .child("ÃƒÂ¢Ã¢â‚¬Â Ã¢â‚¬Ëœ ÃƒÂ¢Ã¢â‚¬Â Ã¢â‚¬Å“ Select    Enter Open    Esc Close"),
                 )
         });
     }
