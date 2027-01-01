@@ -1867,12 +1867,6 @@ impl TerminalView {
             None => (connection, size),
         };
         let theme = cx.theme();
-        let ring = theme.ring;
-        let background = if focused {
-            theme.status_bar.blend(ring.opacity(0.12))
-        } else {
-            theme.status_bar
-        };
         div()
             .id("terminal-statusbar")
             .relative()
@@ -1884,23 +1878,12 @@ impl TerminalView {
             .px(ui::space::XS)
             .border_t_1()
             .border_color(cx.theme().status_bar_border)
-            .bg(background)
+            .bg(theme.status_bar)
             .caption_text()
             .text_color(if focused {
                 theme.foreground
             } else {
                 theme.muted_foreground
-            })
-            .when(focused, |bar| {
-                bar.child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .right_0()
-                        .h(px(2.))
-                        .bg(ring),
-                )
             })
             .child(
                 crate::appearance::profile_icon(&self.profile.transport)
@@ -2823,19 +2806,6 @@ impl Render for TerminalView {
                     cx,
                 ));
         }
-        // Keep the keyboard outline out of terminal grid sizing and preserve warning borders.
-        let padding = self.frame.borrow().typography.layout.padding;
-        let row = row.when(
-            focused && !self.production && !self.disconnected && padding > 0,
-            |row| {
-                let outline = div().absolute().inset_0().border_color(cx.theme().ring);
-                row.child(if padding == 1 {
-                    outline.border_1()
-                } else {
-                    outline.border_2()
-                })
-            },
-        );
         root.child(row).child(self.status_bar(focused, cx))
     }
 }

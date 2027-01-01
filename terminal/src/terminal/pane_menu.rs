@@ -1,7 +1,7 @@
 //! Commands scoped to the terminal that opened the menu.
 
 use super::*;
-use crate::{ClosePane, SplitDown, SplitRight};
+use crate::ClosePane;
 use gpui_kit::component::{
     IconName,
     menu::{DropdownMenu, PopupMenu, PopupMenuItem},
@@ -31,9 +31,6 @@ impl TerminalView {
     fn pane_menu(&self, menu: PopupMenu, terminal: &WeakEntity<Self>) -> PopupMenu {
         let menu = menu
             .action_context(self.focus.clone())
-            .item(PopupMenuItem::new("Split right").action(Box::new(SplitRight)))
-            .item(PopupMenuItem::new("Split down").action(Box::new(SplitDown)))
-            .separator()
             .item(PopupMenuItem::new("Find in scrollback").action(Box::new(Find)))
             .item(PopupMenuItem::new("Read visible output").action(Box::new(ReadTerminalOutput)))
             .item(pane_item(

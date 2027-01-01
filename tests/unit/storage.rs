@@ -4,7 +4,7 @@ use std::{fs, io};
 #[test]
 fn fresh_profile_ignores_sibling_installation() -> io::Result<()> {
     let fixture = tempfile::tempdir()?;
-    let legacy = fixture.path().join("Tabby Native");
+    let legacy = fixture.path().join("OldProfile");
     let current = fixture.path().join("Relay");
     fs::create_dir_all(legacy.join("ec2-host-keys"))?;
     fs::write(legacy.join("ssh-logins.toml"), "old profiles")?;

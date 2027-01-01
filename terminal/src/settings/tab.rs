@@ -36,19 +36,19 @@ enum Category {
 
 impl Category {
     const ALL: [Self; 15] = [
+        Self::Tool(Tool::Api),
         Self::Appearance,
-        Self::Terminal,
-        Self::Connections,
         Self::CommandLibrary,
-        Self::Broadcast,
-        Self::SshTunnels,
+        Self::Tool(Tool::Cron),
         Self::KubernetesDashboard,
         Self::KubernetesForwards,
         Self::Tool(Tool::Network),
-        Self::Tool(Tool::Subnet),
-        Self::Tool(Tool::Api),
-        Self::Tool(Tool::Cron),
         Self::SessionLogs,
+        Self::Connections,
+        Self::Broadcast,
+        Self::SshTunnels,
+        Self::Tool(Tool::Subnet),
+        Self::Terminal,
         Self::Windows,
         Self::About,
     ];

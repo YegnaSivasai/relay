@@ -453,16 +453,13 @@ fn run_with_args(
                     kubectl_executable.clone(),
                     kubeconfig.clone(),
                 ));
-                for panel_name in [terminal_view::PANEL_NAME, "TabbyTerminal"] {
-                    let resolve = Rc::clone(&resolve);
-                    register_panel(cx, panel_name, move |context, window, cx| {
-                        let profile = resolve(match context.info() {
-                            PanelInfo::Panel(value) => value.as_str(),
-                            _ => None,
-                        });
-                        panel_handle(cx.new(|cx| TerminalView::new(profile, false, window, cx)))
+                register_panel(cx, terminal_view::PANEL_NAME, move |context, window, cx| {
+                    let profile = resolve(match context.info() {
+                        PanelInfo::Panel(value) => value.as_str(),
+                        _ => None,
                     });
-                }
+                    panel_handle(cx.new(|cx| TerminalView::new(profile, false, window, cx)))
+                });
                 let connection_search =
                     cx.new(|cx| InputState::new(window, cx).placeholder("Search connections"));
                 let workspace = cx.new(|cx| Workspace {

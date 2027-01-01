@@ -38,7 +38,12 @@ foreach ($check in $checks.GetEnumerator()) {
             throw "$($check.Key) exited with code $($process.ExitCode)"
         }
         if (-not $stdout.Result.Contains($check.Value)) {
-            throw "$($check.Key) exited before reporting success"
+            # Keep the failing assertion visible even when CI truncates the paint log.
+            $detail = $stderr.Result.Trim()
+            if (!$detail) {
+                $detail = ($stdout.Result.Trim() -split '\r?\n')[-1]
+            }
+            throw "$($check.Key) exited before reporting success. Last diagnostic: $detail"
         }
         if ($CheckPixels -and $check.Key -eq '--workspace-smoke' -and
             !$stdout.Result.Contains('GPUI screen pixels passed')) {
