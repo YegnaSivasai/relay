@@ -729,22 +729,30 @@ impl Workspace {
                         .flex_none()
                         .gap(ui::space::XS)
                         .px(ui::space::XS)
-                        .child(
-                            button(
-                                "quick-switcher",
-                                "Quick switcher",
-                                Icon::new(IconName::Search),
-                            )
-                            .tooltip_with_action(
-                                "Quick switcher",
-                                &OpenQuickSwitcher,
-                                Some("Workspace"),
-                            )
-                            .on_click(cx.listener(
-                                |workspace, _, window, cx| {
-                                    workspace.open_quick_switcher(window, cx);
-                                },
-                            )),
+                        .when(
+                            crate::settings::tab::feature_enabled(
+                                crate::settings::tab::QUICK_SWITCHER,
+                                cx,
+                            ),
+                            |bar| {
+                                bar.child(
+                                    button(
+                                        "quick-switcher",
+                                        "Quick switcher",
+                                        Icon::new(IconName::Search),
+                                    )
+                                    .tooltip_with_action(
+                                        "Quick switcher",
+                                        &OpenQuickSwitcher,
+                                        Some("Workspace"),
+                                    )
+                                    .on_click(cx.listener(
+                                        |workspace, _, window, cx| {
+                                            workspace.open_quick_switcher(window, cx);
+                                        },
+                                    )),
+                                )
+                            },
                         )
                         .child(
                             button("profiles", "Settings", Icon::new(IconName::Settings)).on_click(

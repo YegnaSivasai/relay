@@ -5,6 +5,7 @@ use serde_json::{Map, Value};
 use std::{fs, io, path::Path};
 
 const SETTINGS: &[&str] = &[
+    "quick-switcher.json",
     COMPACT_MODE_PREFERENCE,
     MOTION_PREFERENCE,
     TERMINAL_THEME_PREFERENCE,

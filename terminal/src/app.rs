@@ -286,7 +286,10 @@ fn run_with_args(
         .with_assets(appearance::Assets)
         .run(move |cx| {
             gpui_component::init(cx);
-            if !smoke && !workspace_smoke {
+            if smoke || workspace_smoke {
+                crate::settings::tab::smoke_features(cx);
+            } else {
+                crate::settings::tab::load_features(cx);
                 match preference_path(crate::preferences::COMPACT_MODE_PREFERENCE)
                     .and_then(|path| read_json::<Option<bool>>(&path))
                 {

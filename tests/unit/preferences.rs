@@ -2,6 +2,31 @@ use super::{SETTINGS, Value, fs, load_document, migrate_preferences, read_json, 
 use serde_json::json;
 
 #[test]
+fn quick_switcher_migrates_and_saves_in_settings() -> gpui_kit::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    let legacy = dir.join("quick-switcher.json");
+    let settings = dir.join("settings.json");
+    fs::write(&settings, r#"{"compact-mode":true}"#)?;
+    fs::write(&legacy, r#"["quick-switcher","ssh-tunnels"]"#)?;
+    migrate_preferences(dir)?;
+    assert_eq!(
+        load_document(&settings)?["quick-switcher"],
+        json!(["quick-switcher", "ssh-tunnels"])
+    );
+    assert!(dir.join("legacy-preferences/quick-switcher.json").exists());
+
+    write_json(&legacy, &["commands"])?;
+    migrate_preferences(dir)?;
+    assert!(!legacy.exists());
+    assert_eq!(
+        read_json::<Value>(&settings)?,
+        json!({"compact-mode":true,"quick-switcher":["commands"]})
+    );
+    Ok(())
+}
+
+#[test]
 fn migration_preserves_values_and_leaves_user_content_alone() -> gpui_kit::Result<()> {
     let temp = tempfile::tempdir()?;
     let dir = temp.path();
