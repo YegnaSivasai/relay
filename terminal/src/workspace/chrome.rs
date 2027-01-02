@@ -297,7 +297,7 @@ impl Workspace {
             let disconnected = terminal.is_some_and(TerminalView::is_disconnected)
                 || ssh_state == Some(SshTabState::Disconnected);
             let description = match (pinned, ssh_state) {
-                (true, Some(state)) => Some(format!("Pinned Â· {}", state.label())),
+                (true, Some(state)) => Some(format!("Pinned · {}", state.label())),
                 (true, None) => Some("Pinned".into()),
                 (false, Some(state)) => Some(state.label().into()),
                 (false, None) if disconnected => Some("Disconnected".into()),
@@ -305,7 +305,7 @@ impl Workspace {
             };
             let tooltip = description
                 .as_ref()
-                .map(|detail| format!("{label} Â· {detail}"));
+                .map(|detail| format!("{label} · {detail}"));
             let reconnect = terminal
                 .filter(|_| animate_tab && !disconnected)
                 .and_then(TerminalView::ssh_reconnected_at)

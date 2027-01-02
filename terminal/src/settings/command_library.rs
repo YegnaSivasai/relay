@@ -524,19 +524,11 @@ impl CommandLibrary {
         });
         match result {
             Ok(()) => {
-                self.editing = None;
-                self.section = Section::Saved;
+                let section = cx.global::<CommandTabs>().section(template);
+                self.switch_section(section, cx);
                 self.search
                     .update(cx, |input, cx| input.set_value("", window, cx));
-                self.choose(
-                    Entry {
-                        name: template.into(),
-                        template: template.into(),
-                        group: MY_COMMANDS,
-                    },
-                    window,
-                    cx,
-                );
+                self.focus_search(window, cx);
                 self.status = Some("Command saved".into());
             }
             Err(error) => self.status = Some(format!("{error:#}").into()),

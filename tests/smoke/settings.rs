@@ -8,11 +8,16 @@ pub(crate) async fn verify_settings_layout(
     cx: &mut AsyncWindowContext,
 ) -> anyhow::Result<()> {
     let (original, preferred) = cx.update(|window, cx| {
-        (
+        anyhow::ensure!(
+            Category::ALL.first() == Some(&Category::General)
+                && tab.read(cx).category == Category::General,
+            "Settings should open on General at the top of the sidebar"
+        );
+        Ok::<_, anyhow::Error>((
             window.viewport_size(),
             workspace.read(cx).settings_sidebar_width,
-        )
-    })?;
+        ))
+    })??;
     let result = check_responsive_rows(workspace, tab, original.height, preferred, cx).await;
     workspace_smoke::resize_and_paint(cx, original).await?;
     cx.update(|_, cx| {
@@ -86,7 +91,7 @@ async fn check_compact_spacing(
 ) -> anyhow::Result<()> {
     let original = cx.update(|window, cx| {
         workspace.update(cx, |view, cx| {
-            view.select_settings_entry(tab, Category::Appearance, None, window, cx);
+            view.select_settings_entry(tab, Category::General, None, window, cx);
         });
         crate::ui::density(cx)
     })?;
@@ -155,17 +160,10 @@ async fn check_pages(
     cx: &mut AsyncWindowContext,
 ) -> anyhow::Result<HashMap<&'static str, Bounds<Pixels>>> {
     let mut panels = HashMap::new();
-    for category in Category::ALL {
-        // These shortcuts render in their own tabs, covered by the workspace checks.
-        if matches!(
-            category,
-            Category::Broadcast
-                | Category::SshTunnels
-                | Category::KubernetesDashboard
-                | Category::KubernetesForwards
-        ) {
-            continue;
-        }
+    for category in Category::ALL
+        .into_iter()
+        .chain(Category::UTILITIES.into_iter().skip(1).map(Category::Tool))
+    {
         cx.update(|window, cx| {
             panel_layout::begin(cx);
             sidebar::begin(cx);
@@ -223,14 +221,14 @@ fn check_page(category: Category, cx: &App) -> anyhow::Result<()> {
         cx,
         !matches!(
             category,
-            Category::Connections | Category::CommandLibrary | Category::About
+            Category::Ssh | Category::CommandLibrary | Category::About
         ),
     )?;
     match category {
-        Category::Appearance | Category::Features | Category::Terminal | Category::SessionLogs => {
+        Category::General | Category::Kubernetes => {
             require(cx, Part::SettingsStack(category.label()))?;
         }
-        Category::Connections => {
+        Category::Ssh => {
             require(cx, Part::SettingsStack("Saved connections list"))?;
             require(cx, Part::ConnectionFolder)?;
         }
@@ -239,22 +237,17 @@ fn check_page(category: Category, cx: &App) -> anyhow::Result<()> {
             require(cx, Part::CommandEntry)?;
             require(cx, Part::CommandPreview)?;
         }
-        Category::Tool(_) => {
-            require(cx, Part::SettingsStack(category.label()))?;
+        Category::Tool(tool) => {
+            require(cx, Part::SettingsStack(tool.label()))?;
             require(cx, Part::SettingsStack("Tool results"))?;
             require(cx, Part::ToolResult)?;
         }
-        Category::Windows | Category::About => {}
+        Category::About => {}
         _ => unreachable!("Workspace tools have separate smoke checks"),
     }
     if matches!(
         category,
-        Category::Appearance
-            | Category::Terminal
-            | Category::Connections
-            | Category::SessionLogs
-            | Category::Windows
-            | Category::About
+        Category::General | Category::Ssh | Category::About
     ) {
         for &(page, label, _) in OPTIONS {
             if page == category {
@@ -269,11 +262,46 @@ pub(crate) async fn verify_search(
     tab: &Entity<SettingsTab>,
     cx: &mut AsyncWindowContext,
 ) -> anyhow::Result<()> {
+    for entry in [
+        Category::Broadcast,
+        Category::SshTunnels,
+        Category::KubernetesDashboard,
+        Category::KubernetesForwards,
+    ] {
+        let query = format!("{} {}", entry.section_label(), entry.label()).to_lowercase();
+        anyhow::ensure!(
+            matching_options(&query).next() == Some((entry, entry.label())),
+            "Settings search should open {query} directly"
+        );
+    }
     for (query, category, label) in [
-        ("jump host", Category::Connections, "Saved connections"),
+        ("ssh & cloud", Category::Ssh, "Saved connections"),
+        ("jump host", Category::Ssh, "Saved connections"),
         ("version", Category::About, "Version"),
-        ("midnight ink", Category::Appearance, "Theme"),
-        ("wave speed", Category::Appearance, "Active tab animation"),
+        ("appearance midnight ink", Category::General, "Theme"),
+        ("terminal font size", Category::General, "Font size"),
+        (
+            "session logs record",
+            Category::General,
+            "Record new sessions",
+        ),
+        (
+            "windows integration",
+            Category::General,
+            "Open with Relay in File Explorer",
+        ),
+        ("features switcher", Category::General, "Quick tab switcher"),
+        (
+            "utilities cron",
+            Category::Tool(Tool::Cron),
+            Tool::Cron.label(),
+        ),
+        (
+            "utilities api",
+            Category::Tool(Tool::Api),
+            Tool::Api.label(),
+        ),
+        ("wave speed", Category::General, "Active tab animation"),
     ] {
         cx.update(|window, cx| {
             let search = tab.read(cx).search.clone();

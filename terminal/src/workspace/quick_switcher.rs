@@ -293,15 +293,15 @@ impl Workspace {
             .map(|(index, tab)| {
                 let mut detail = format!("Tab {}", index + 1);
                 if index == self.active {
-                    detail.push_str(" Ãƒâ€šÃ‚Â· Current");
+                    detail.push_str(" · Current");
                 }
                 if tab.is_pinned() {
-                    detail.push_str(" Ãƒâ€šÃ‚Â· Pinned");
+                    detail.push_str(" · Pinned");
                 }
                 if let Some(terminal) = tab.terminal()
                     && terminal.organization.title.is_some()
                 {
-                    detail.push_str(" Ãƒâ€šÃ‚Â· ");
+                    detail.push_str(" · ");
                     detail.push_str(&terminal.profile.name);
                 }
                 let icon = tab.terminal().map_or_else(
@@ -367,7 +367,7 @@ impl Workspace {
                     div()
                         .caption_text()
                         .text_color(cx.theme().muted_foreground)
-                        .child("ÃƒÂ¢Ã¢â‚¬Â Ã¢â‚¬Ëœ ÃƒÂ¢Ã¢â‚¬Â Ã¢â‚¬Å“ Select    Enter Open    Esc Close"),
+                        .child("↑ ↓ Select    Enter Open    Esc Close"),
                 )
         });
     }
