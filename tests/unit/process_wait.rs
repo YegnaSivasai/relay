@@ -25,7 +25,7 @@ fn already_signalled_process_releases_native_wait() -> Result<()> {
 }
 
 fn open(directory: &Path, mode: &str, marker: &str) -> Result<Session> {
-    Session::open(
+    Session::open_with_transcript(
         "cmd.exe".into(),
         vec![
             "/d".into(),
@@ -36,6 +36,7 @@ fn open(directory: &Path, mode: &str, marker: &str) -> Result<Session> {
         directory.to_string_lossy().into_owned(),
         Size::checked(80, 24)?,
         100,
+        None,
         None,
     )
 }

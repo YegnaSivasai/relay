@@ -38,3 +38,16 @@ fn ssh_broadcast_validation_limits_bytes_and_rejects_control_characters() {
         assert!(!valid_command(invalid));
     }
 }
+
+#[test]
+fn ssh_broadcast_keeps_output_layout_while_filtering_controls() {
+    let (status, output) = super::format_result(Ok(super::CommandOutput {
+        stdout: b"one\r\n\t\0\xff".to_vec(),
+        stderr: b"two\r\n\x1b".to_vec(),
+        exit_status: Some(1),
+        timed_out: false,
+        truncated: true,
+    }));
+    assert_eq!(status.as_ref(), "Exit 1 - output capped");
+    assert_eq!(output.as_ref(), "one\n\t\u{fffd}\n\nstderr\ntwo\n");
+}

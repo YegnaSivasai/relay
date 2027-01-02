@@ -12,7 +12,7 @@ struct CommandProbe {
 
 impl Global for CommandProbe {}
 
-pub(super) fn track_suggestion(
+pub(crate) fn track_suggestion(
     row: Div,
     command: &str,
     saved: bool,
@@ -78,7 +78,6 @@ fn output_lines(view: &TerminalView, expected: &str) -> usize {
 
 async fn show_suggestion(
     terminal: &Entity<TerminalView>,
-    path: &std::path::Path,
     command: &str,
     saved: bool,
     answer: Option<usize>,
@@ -92,44 +91,53 @@ async fn show_suggestion(
             ..Default::default()
         });
         terminal.update(cx, |view, cx| {
-            view.open_commands(Ok(path.to_owned()), window, cx);
-            view.commands
-                .editor
-                .as_ref()
-                .unwrap()
-                .update(cx, |field, cx| {
-                    field.set_value(command.to_owned(), window, cx);
-                });
-            cx.notify();
+            view.focus.focus(window, cx);
+            view.toggle_commands(window, cx);
         });
     })?;
+    crate::workspace_smoke::painted(cx).await?;
+    cx.update(|window, cx| {
+        let library = terminal
+            .read(cx)
+            .library
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("Command Library did not open"))?;
+        library.update(cx, |library, cx| {
+            library.smoke_search(saved, command, window, cx)
+        });
+        Ok::<_, anyhow::Error>(())
+    })??;
     crate::workspace_smoke::painted(cx).await
 }
 
 async fn click_suggestion(
     terminal: &Entity<TerminalView>,
-    path: &std::path::Path,
     command: &str,
     saved: bool,
     answer: Option<usize>,
     cx: &mut AsyncWindowContext,
 ) -> anyhow::Result<()> {
-    show_suggestion(terminal, path, command, saved, answer, cx).await?;
+    show_suggestion(terminal, command, saved, answer, cx).await?;
+    click_library_row(1, cx).await?;
+    click_library_row(2, cx).await
+}
+
+async fn click_library_row(count: usize, cx: &mut AsyncWindowContext) -> anyhow::Result<()> {
     cx.update(|window, cx| {
         let position = cx
             .global::<CommandProbe>()
             .point
             .get()
-            .ok_or_else(|| anyhow::anyhow!("Missing command row: {command} (saved={saved})"))?;
+            .ok_or_else(|| anyhow::anyhow!("Missing command library row"))?;
         for event in [
             PlatformInput::MouseDown(MouseDownEvent {
                 position,
-                click_count: 1,
+                click_count: count,
                 ..Default::default()
             }),
             PlatformInput::MouseUp(MouseUpEvent {
                 position,
-                click_count: 1,
+                click_count: count,
                 ..Default::default()
             }),
         ] {
@@ -142,11 +150,10 @@ async fn click_suggestion(
 
 async fn recent_timestamp(
     terminal: &Entity<TerminalView>,
-    path: &std::path::Path,
     command: &str,
     cx: &mut AsyncWindowContext,
 ) -> anyhow::Result<String> {
-    show_suggestion(terminal, path, command, false, None, cx).await?;
+    show_suggestion(terminal, command, false, None, cx).await?;
     cx.update(|window, cx| {
         let stamp = cx
             .global::<CommandProbe>()
@@ -172,7 +179,6 @@ async fn recent_timestamp(
 
 async fn verify_command_clicks(
     terminal: &Entity<TerminalView>,
-    path: &std::path::Path,
     cx: &mut AsyncWindowContext,
 ) -> anyhow::Result<()> {
     const SAVED: &str = "echo relaysaved";
@@ -180,69 +186,66 @@ async fn verify_command_clicks(
     const TEMPLATE: &str = "echo {{value}}";
     // The guard recognizes the word shutdown, but cmd only echoes the word.
     const GUARDED: &str = "echo relayguard shutdown";
-    crate::write_json(
-        path,
-        &[
-            SAVED,
-            TEMPLATE,
-            GUARDED,
-            "echo relaybarrier",
-            "echo {{Name}}",
-        ],
-    )?;
+    let saved = [
+        SAVED,
+        TEMPLATE,
+        GUARDED,
+        "echo relaybarrier",
+        "echo {{Name}}",
+    ]
+    .map(String::from);
     let previous = cx.update(|_, cx| {
+        publish_snippets(saved.into(), cx);
         let view = terminal.read(cx);
         view.commands.history.remember(RECENT.to_owned(), false);
         view.production
     })?;
     for (command, saved, output) in [(SAVED, true, "relaysaved"), (RECENT, false, "relayrecent")] {
-        click_suggestion(terminal, path, command, saved, None, cx).await?;
+        click_suggestion(terminal, command, saved, None, cx).await?;
         wait_for_terminal(terminal, cx, "Click did not submit the command", |view| {
-            view.commands.editor.is_none() && at_end(view, ">") && output_lines(view, output) == 1
+            view.library.is_none() && at_end(view, ">") && output_lines(view, output) == 1
         })
         .await?;
     }
-    let first = recent_timestamp(terminal, path, RECENT, cx).await?;
+    let first = recent_timestamp(terminal, RECENT, cx).await?;
     // The displayed clock has one-second resolution.
     cx.background_executor()
         .timer(std::time::Duration::from_millis(1100))
         .await;
-    click_suggestion(terminal, path, RECENT, false, None, cx).await?;
+    click_suggestion(terminal, RECENT, false, None, cx).await?;
     wait_for_terminal(
         terminal,
         cx,
         "Repeated Recent command did not run",
         |view| {
-            view.commands.editor.is_none()
-                && at_end(view, ">")
-                && output_lines(view, "relayrecent") == 2
+            view.library.is_none() && at_end(view, ">") && output_lines(view, "relayrecent") == 2
         },
     )
     .await?;
-    let second = recent_timestamp(terminal, path, RECENT, cx).await?;
+    let second = recent_timestamp(terminal, RECENT, cx).await?;
     anyhow::ensure!(
         second > first,
         "Recent timestamp did not advance: {first} -> {second}"
     );
     println!("GPUI Recent command timestamp rendered and advanced after rerun");
-    click_suggestion(terminal, path, "echo {{Name}}", true, None, cx).await?;
+    click_suggestion(terminal, "echo {{Name}}", true, None, cx).await?;
     cx.update(|window, cx| {
         terminal.update(cx, |view, cx| {
             anyhow::ensure!(
-                view.commands.editor.is_some() && at_end(view, ">"),
+                view.library.is_some() && at_end(view, ">"),
                 "Named template was submitted without its parameters"
             );
             view.toggle_commands(window, cx);
             Ok::<_, anyhow::Error>(())
         })
     })??;
-    click_suggestion(terminal, path, TEMPLATE, true, None, cx).await?;
+    click_suggestion(terminal, TEMPLATE, true, None, cx).await?;
     cx.update(|window, cx| {
         let view = terminal.read(cx);
         let value = view
-            .commands
-            .value
+            .library
             .as_ref()
+            .and_then(|library| library.read(cx).smoke_parameter())
             .ok_or_else(|| anyhow::anyhow!("Template ran before a value was supplied"))?;
         anyhow::ensure!(
             value.focus_handle(cx).is_focused(window) && value.read(cx).value().is_empty(),
@@ -256,20 +259,25 @@ async fn verify_command_clicks(
     })??;
     // Synthetic keydowns do not reliably generate Windows text input for GPUI fields.
     cx.update(|window, cx| {
-        let value = terminal.read(cx).commands.value.as_ref().unwrap().clone();
+        let value = terminal
+            .read(cx)
+            .library
+            .as_ref()
+            .unwrap()
+            .read(cx)
+            .smoke_parameter()
+            .unwrap();
         value.update(cx, |field, cx| field.set_value("relaytemplate", window, cx));
     })?;
     crate::workspace_smoke::painted(cx).await?;
-    crate::connections_smoke::press(cx, &["enter"]).await?;
+    click_library_row(2, cx).await?;
     wait_for_terminal(terminal, cx, "Expanded template did not execute", |view| {
-        view.commands.editor.is_none()
-            && at_end(view, ">")
-            && output_lines(view, "relaytemplate") == 1
+        view.library.is_none() && at_end(view, ">") && output_lines(view, "relaytemplate") == 1
     })
     .await?;
     cx.update(|_, cx| terminal.update(cx, |view, _| view.production = true))?;
     for answer in [0, 1] {
-        click_suggestion(terminal, path, GUARDED, true, Some(answer), cx).await?;
+        click_suggestion(terminal, GUARDED, true, Some(answer), cx).await?;
         cx.update(|_, cx| {
             let probe = cx.global::<CommandProbe>();
             anyhow::ensure!(
@@ -280,7 +288,7 @@ async fn verify_command_clicks(
         })??;
         if answer == 0 {
             // A subsequent command is a FIFO barrier for the cancelled input.
-            click_suggestion(terminal, path, "echo relaybarrier", true, None, cx).await?;
+            click_suggestion(terminal, "echo relaybarrier", true, None, cx).await?;
             wait_for_terminal(
                 terminal,
                 cx,
@@ -1020,36 +1028,32 @@ impl TerminalView {
         .await?;
         let fixture = tempfile::tempdir()?;
         let path = fixture.path().join("snippets.json");
+        let saved_before = cx.update(|_, cx| saved_snippets(cx).to_vec())?;
+        let saved = save_snippets(&path, SnippetChange::Add("dir /b"))?;
+        anyhow::ensure!(saved == ["dir /b"]);
         let template = "echo {{value}}";
-        cx.update(|window, cx| {
-            terminal.update(cx, |view, cx| {
-                view.open_commands(Ok(path.clone()), window, cx);
-                view.edit_snippet("dir /b", false, cx);
-                view.edit_snippet(template, false, cx);
-                view.toggle_commands(window, cx);
-                view.open_commands(Ok(path.clone()), window, cx);
-                view.commands
-                    .editor
-                    .as_ref()
-                    .unwrap()
-                    .update(cx, |field, cx| field.set_value("ech", window, cx));
-                cx.notify();
-            })
-        })?;
-        crate::connections_smoke::press(cx, &["tab"]).await?;
+        let saved = save_snippets(&path, SnippetChange::Add(template))?;
+        cx.update(|_, cx| publish_snippets(saved, cx))?;
+        use crate::settings::command_library::TabSmoke;
         cx.update(|_, cx| {
-            let editor = terminal.read(cx).commands.editor.as_ref().unwrap();
+            cx.set_global(TabSmoke {
+                path: fixture.path().join("command-tabs.json"),
+                docker: Default::default(),
+            });
+        })?;
+        show_suggestion(terminal, template, true, None, cx).await?;
+        cx.update(|_, cx| {
             anyhow::ensure!(
-                editor.read(cx).value().as_str() == template,
-                "Tab did not complete saved snippet"
+                cx.global::<CommandProbe>().point.get().is_some(),
+                "Saved template missing from library search"
             );
             Ok::<_, anyhow::Error>(())
         })??;
         crate::connections_smoke::press(cx, &["escape"]).await?;
         cx.update(|_, cx| {
             anyhow::ensure!(
-                terminal.read(cx).commands.editor.is_none(),
-                "Escape did not close command panel"
+                terminal.read(cx).library.is_none(),
+                "Escape did not close the library"
             );
             Ok::<_, anyhow::Error>(())
         })??;
@@ -1111,13 +1115,6 @@ impl TerminalView {
             |view| at_end(view, ">"),
         )
         .await?;
-        use crate::settings::command_library::TabSmoke;
-        cx.update(|_, cx| {
-            cx.set_global(TabSmoke {
-                path: fixture.path().join("command-tabs.json"),
-                docker: Default::default(),
-            });
-        })?;
         cx.update(|window, cx| {
             terminal.update(cx, |view, cx| {
                 view.focus.focus(window, cx);
@@ -1217,9 +1214,12 @@ impl TerminalView {
             );
             Ok::<_, anyhow::Error>(())
         })??;
-        cx.update(|_, cx| cx.remove_global::<TabSmoke>())?;
         println!("GPUI floating command library opened and restored terminal focus on Escape");
-        verify_command_clicks(terminal, &path, cx).await?;
+        verify_command_clicks(terminal, cx).await?;
+        cx.update(|_, cx| {
+            publish_snippets(saved_before, cx);
+            cx.remove_global::<TabSmoke>();
+        })?;
         verify_wrapped_sso(terminal, cx).await?;
         verify_scrollback_and_link(terminal, cx).await?;
         Ok(())

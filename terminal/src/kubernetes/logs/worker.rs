@@ -45,14 +45,9 @@ impl Tail {
         let mut result = String::with_capacity(prefix.len() + self.text.len());
         result.push_str(prefix);
         let text = String::from_utf8_lossy(self.text.make_contiguous());
-        crate::kubernetes::append_clean_text(&mut result, &text, false);
+        crate::ui::append_clean_text(&mut result, &text, false);
         Some(result)
     }
-}
-
-pub(super) fn clean_chars(text: &str) -> impl Iterator<Item = char> + '_ {
-    text.chars()
-        .filter(|c| !c.is_control() || matches!(*c, '\n' | '\t'))
 }
 
 pub(super) enum Update {

@@ -22,3 +22,21 @@ fn fresh_profile_ignores_sibling_installation() -> io::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn failed_replacement_keeps_the_previous_file() -> gpui_kit::Result<()> {
+    use std::io::Write;
+    let fixture = tempfile::tempdir()?;
+    let path = fixture.path().join("profile");
+    fs::write(&path, "original")?;
+
+    let failure = super::replace_file(&path, |file| {
+        file.write_all(b"partial")?;
+        Err(io::Error::other("writer failed").into())
+    });
+
+    assert!(failure.is_err());
+    assert_eq!(fs::read(&path)?, b"original");
+    assert_eq!(fs::read_dir(fixture.path())?.count(), 1);
+    Ok(())
+}

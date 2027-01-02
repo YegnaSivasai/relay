@@ -1681,6 +1681,7 @@ fn x11_forwarding_crosses_the_windows_ssh_channel() -> Result<()> {
 #[ignore = "requires verified standalone Pageant via RELAY_TEST_PAGEANT_PROGRAM"]
 fn pageant_authentication_and_forwarding_on_windows() -> Result<()> {
     use russh::keys::agent::{AgentIdentity, client::AgentClient};
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
     let program = std::env::var_os("RELAY_TEST_PAGEANT_PROGRAM")
         .context("Set the standalone Pageant fixture path")?;
     let identity = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)?;
@@ -1698,7 +1699,7 @@ fn pageant_authentication_and_forwarding_on_windows() -> Result<()> {
             bail!("A Pageant-compatible agent is already running");
         }
         let child = tokio::process::Command::new(program)
-            .creation_flags(0x08000000)
+            .creation_flags(CREATE_NO_WINDOW)
             .kill_on_drop(true)
             .spawn()
             .context("Starting standalone Pageant fixture")?;

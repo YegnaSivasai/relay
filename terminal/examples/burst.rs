@@ -7,7 +7,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use terminal_core::{Session, Size};
+use terminal_core::{SearchPattern, Session, Size};
 
 const LINES: usize = 250_000;
 const MARKER: &str = "__RELAY_BENCH_END__";
@@ -40,7 +40,7 @@ fn main() -> Result<()> {
     if std::env::args().nth(1).as_deref() == Some("--ascii") {
         producer_args.push("--ascii".into());
     }
-    let session = Session::open(
+    let session = Session::open_with_transcript(
         executable
             .to_str()
             .context("Benchmark path must be UTF-8")?
@@ -49,6 +49,7 @@ fn main() -> Result<()> {
         std::env::current_dir()?.to_string_lossy().into_owned(),
         Size::checked(100, 28)?,
         25_000,
+        None,
         None,
     )?;
     let mut cells = Vec::new();
@@ -83,16 +84,19 @@ fn main() -> Result<()> {
                 if view.history_size != 25_000 {
                     bail!("Unexpected history size: {}", view.history_size);
                 }
-                if session.find_latest("INFO RECORD").is_none() {
+                let found_in_scrollback = |query| {
+                    SearchPattern::new(query, Default::default())
+                        .ok()
+                        .and_then(|pattern| session.search_scrollback(&pattern, || false, true))
+                        .is_some_and(|results| results.current().is_some())
+                };
+                if !found_in_scrollback("INFO RECORD") {
                     bail!("Case-insensitive history search missed a known record");
                 }
                 let mut scans = [0.0; 9];
                 for elapsed in &mut scans {
                     let started = Instant::now();
-                    if session
-                        .find_latest("missing scrollback benchmark pattern")
-                        .is_some()
-                    {
+                    if found_in_scrollback("missing scrollback benchmark pattern") {
                         bail!("Unexpected history match");
                     }
                     *elapsed = started.elapsed().as_secs_f64() * 1000.0;

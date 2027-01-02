@@ -1,4 +1,8 @@
-use std::{io, path::PathBuf};
+use std::{
+    fs::File,
+    io,
+    path::{Path, PathBuf},
+};
 
 pub fn directory() -> io::Result<PathBuf> {
     std::env::var_os("LOCALAPPDATA")
@@ -16,6 +20,21 @@ fn migrate_preferences(directory: &std::path::Path) {
     if let Err(error) = crate::preferences::migrate_preferences(directory) {
         eprintln!("Preference migration failed: {error}");
     }
+}
+
+pub(crate) fn replace_file(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> gpui_kit::Result<()>,
+) -> gpui_kit::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    write(file.as_file_mut())?;
+    file.as_file().sync_all()?;
+    file.persist(path)?;
+    Ok(())
 }
 
 #[cfg(test)]

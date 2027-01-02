@@ -24,6 +24,16 @@ pub(crate) struct LiveLogs {
     next_id: usize,
 }
 
+impl LiveLogs {
+    fn is_current_discovery(&self, id: EntityId, cancel: &Arc<AtomicBool>) -> bool {
+        self.id == id
+            && self
+                .load
+                .as_ref()
+                .is_some_and(|load| Arc::ptr_eq(&load.0, cancel))
+    }
+}
+
 struct Discovery(Arc<AtomicBool>);
 impl Drop for Discovery {
     fn drop(&mut self) {
@@ -82,12 +92,7 @@ impl Workspace {
             let namespace =
                 cx.new(|cx| InputState::new(window, cx).placeholder("Namespace (optional)"));
             let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter results"));
-            cx.subscribe(&filter, |_, _, event, cx| {
-                if matches!(event, InputEvent::Change) {
-                    cx.notify();
-                }
-            })
-            .detach();
+            ui::notify_on_input_change(&filter, cx);
             let id = namespace.entity_id();
             self.kube_logs = Some(LiveLogs {
                 namespace,
@@ -176,11 +181,10 @@ impl Workspace {
             let _workers = workers;
             while let Ok((context, result)) = receive.recv().await {
                 let _ = view.update(cx, |workspace, cx| {
-                    if let Some(logs) = workspace.kube_logs.as_mut().filter(|logs| logs.id == id)
-                        && logs
-                            .load
-                            .as_ref()
-                            .is_some_and(|load| Arc::ptr_eq(&load.0, &supervisor))
+                    if let Some(logs) = workspace
+                        .kube_logs
+                        .as_mut()
+                        .filter(|logs| logs.is_current_discovery(id, &supervisor))
                     {
                         match result {
                             Ok(mut pods) => {
@@ -201,11 +205,10 @@ impl Workspace {
                 });
             }
             let _ = view.update(cx, |workspace, cx| {
-                if let Some(logs) = workspace.kube_logs.as_mut().filter(|logs| logs.id == id)
-                    && logs
-                        .load
-                        .as_ref()
-                        .is_some_and(|load| Arc::ptr_eq(&load.0, &supervisor))
+                if let Some(logs) = workspace
+                    .kube_logs
+                    .as_mut()
+                    .filter(|logs| logs.is_current_discovery(id, &supervisor))
                 {
                     logs.load = None;
                     cx.notify();

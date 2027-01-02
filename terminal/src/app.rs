@@ -605,12 +605,7 @@ fn run_with_args(
                     }
                 });
                 workspace.update(cx, |_, cx| {
-                    cx.subscribe(&connection_search, |_, _, event, cx| {
-                        if matches!(event, InputEvent::Change) {
-                            cx.notify();
-                        }
-                    })
-                    .detach();
+                    ui::notify_on_input_change(&connection_search, cx);
                 });
                 #[cfg(all(test, windows))]
                 if let Some(benchmark) = benchmark {

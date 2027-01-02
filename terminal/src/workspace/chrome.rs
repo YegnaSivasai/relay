@@ -286,12 +286,8 @@ impl Workspace {
             let active = index == self.active;
             let terminal = tab
                 .terminal()
-                .and_then(|tab| {
-                    let dock = tab.dock.read(cx);
-                    terminal_target(dock, window, cx, tab.last_focus.as_ref())
-                        .and_then(|(_, id, _)| dock.panel(id))
-                })
-                .and_then(|panel| panel.view().downcast::<TerminalView>().ok());
+                .and_then(|tab| tab.target_view(window, cx))
+                .map(|(terminal, _)| terminal);
             let terminal = terminal.as_ref().map(|terminal| terminal.read(cx));
             let ssh_state = tab.terminal().and_then(|tab| tab.ssh_state(cx));
             let disconnected = terminal.is_some_and(TerminalView::is_disconnected)
@@ -594,6 +590,19 @@ impl Workspace {
                 .tooltip(label)
                 .accessibility_label(label)
         };
+        let titlebar_controls = |controls: Stateful<Div>, cx: &Context<Self>| {
+            controls
+                .occlude()
+                .capture_any_mouse_down(cx.listener(|workspace, _, window, cx| {
+                    workspace.remember_focus(window, cx);
+                }))
+                .h_full()
+                .flex()
+                .items_center()
+                .flex_none()
+                .gap(ui::space::XS)
+                .px(ui::space::XS)
+        };
         // The title bar owns the divider under both tabs and window controls.
         // Let the active tab cover its segment of the one-pixel border.
         TitleBar::new().h(px(32.)).pl_0().child(
@@ -620,16 +629,7 @@ impl Workspace {
                 .child(
                     connections_smoke::track(div(), "launcher", 1, cx)
                         .id("workspace-controls")
-                        .occlude()
-                        .capture_any_mouse_down(cx.listener(|workspace, _, window, cx| {
-                            workspace.remember_focus(window, cx);
-                        }))
-                        .h_full()
-                        .flex()
-                        .items_center()
-                        .flex_none()
-                        .gap(ui::space::XS)
-                        .px(ui::space::XS)
+                        .map(|controls| titlebar_controls(controls, cx))
                         .when(overflow, |controls| {
                             controls
                                 .child(
@@ -717,18 +717,7 @@ impl Workspace {
                         .window_control_area(WindowControlArea::Drag),
                 )
                 .child(
-                    div()
-                        .id("split-controls")
-                        .occlude()
-                        .capture_any_mouse_down(cx.listener(|workspace, _, window, cx| {
-                            workspace.remember_focus(window, cx);
-                        }))
-                        .h_full()
-                        .flex()
-                        .items_center()
-                        .flex_none()
-                        .gap(ui::space::XS)
-                        .px(ui::space::XS)
+                    titlebar_controls(div().id("split-controls"), cx)
                         .when(
                             crate::settings::tab::feature_enabled(
                                 crate::settings::tab::QUICK_SWITCHER,

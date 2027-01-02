@@ -1,5 +1,6 @@
 use crate::terminal_core::ssh::{CommandOutput, SshConnection};
 use crate::ui::RelayStyle as _;
+use crate::workspace::WorkspaceTool;
 use crate::*;
 
 pub(crate) fn seed_broadcast(panel: &mut Broadcast) {
@@ -75,16 +76,7 @@ impl Workspace {
     }
 
     pub(crate) fn toggle_broadcast(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(index) = self
-            .tabs
-            .iter()
-            .position(|tab| matches!(tab, WorkspaceTab::Broadcast(_)))
-        {
-            if index == self.active {
-                self.close_tab(index, window, cx);
-            } else {
-                self.select_tab(index, window, cx);
-            }
+        if WorkspaceTool::Broadcast.toggle_existing_tab(self, window, cx) {
             return;
         }
         {
@@ -406,19 +398,14 @@ fn format_result(result: anyhow::Result<CommandOutput>) -> (SharedString, Shared
             if output.truncated {
                 status.push_str(" - output capped");
             }
-            let clean = |bytes: &[u8]| {
-                String::from_utf8_lossy(bytes)
-                    .chars()
-                    .filter(|c| !c.is_control() || matches!(*c, '\n' | '\t'))
-                    .collect::<String>()
-            };
-            let mut text = clean(&output.stdout);
+            let mut text = String::with_capacity(output.stdout.len());
+            ui::append_clean_text(&mut text, &String::from_utf8_lossy(&output.stdout), false);
             if !output.stderr.is_empty() {
                 if !text.is_empty() {
                     text.push_str("\n\n");
                 }
                 text.push_str("stderr\n");
-                text.push_str(&clean(&output.stderr));
+                ui::append_clean_text(&mut text, &String::from_utf8_lossy(&output.stderr), false);
             }
             (status.into(), text.into())
         }

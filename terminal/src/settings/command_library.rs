@@ -5,7 +5,7 @@ use gpui_kit::component::Selectable;
 
 use super::command_catalog::{self as catalog, Entry, GROUPS, MY_COMMANDS};
 use crate::terminal_view::commands::{
-    change_saved_snippet, publish_snippets, saved_snippets, update_snippets,
+    SnippetChange, publish_snippets, save_snippets, saved_snippets,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -28,12 +28,9 @@ struct CommandTabs {
 
 impl Global for CommandTabs {}
 
-pub(crate) struct TabSmoke {
-    pub path: std::path::PathBuf,
-    pub docker: std::cell::Cell<Option<Point<Pixels>>>,
-}
-
-impl Global for TabSmoke {}
+#[path = "../../../tests/smoke/command_library.rs"]
+mod smoke;
+pub(crate) use smoke::TabSmoke;
 
 fn tab_path(cx: &App) -> gpui_kit::Result<std::path::PathBuf> {
     if let Some(fixture) = cx.try_global::<TabSmoke>() {
@@ -189,11 +186,7 @@ impl CommandTabs {
     }
 
     fn persist(&self, cx: &App) -> gpui_kit::Result<()> {
-        let path = tab_path(cx)?;
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        write_json(&path, self)
+        write_json(&tab_path(cx)?, self)
     }
 }
 
@@ -217,6 +210,43 @@ impl Render for TabDrag {
             .text_color(cx.theme().popover_foreground)
             .child(self.0.clone())
     }
+}
+
+// Snippets and tab assignments live in separate files. A tab write can fail
+// after the command has been committed, so report that outcome separately.
+fn save_command(
+    path: &std::path::Path,
+    original: Option<&str>,
+    template: &str,
+    section: Section,
+    tabs: &mut CommandTabs,
+    persist: impl FnOnce(&CommandTabs) -> gpui_kit::Result<()>,
+) -> gpui_kit::Result<(Vec<String>, Option<anyhow::Error>)> {
+    catalog::parameters(template)?;
+    let (saved, destination) = if let Some(original) = original {
+        let saved = save_snippets(
+            path,
+            SnippetChange::Edit {
+                original,
+                replacement: template,
+            },
+        )?;
+        (saved, tabs.assignments.remove(original))
+    } else {
+        let saved = save_snippets(path, SnippetChange::Add(template))?;
+        let destination = match section {
+            Section::Custom(index) => Some(index),
+            _ => None,
+        };
+        (saved, destination)
+    };
+    let tab_error = if let Some(index) = destination {
+        tabs.assignments.insert(template.to_owned(), index);
+        persist(tabs).err()
+    } else {
+        None
+    };
+    Ok((saved, tab_error))
 }
 
 enum Edit {
@@ -369,10 +399,6 @@ impl CommandLibrary {
         cx.notify();
     }
 
-    pub(crate) fn docker_selected(&self) -> bool {
-        self.section == Section::Group("Docker")
-    }
-
     fn select_tab(&mut self, section: Section, cx: &mut Context<Self>) {
         self.switch_section(section, cx);
         let mut tabs = cx.global::<CommandTabs>().clone();
@@ -478,7 +504,7 @@ impl CommandLibrary {
 
     fn delete(&mut self, command: &str, cx: &mut Context<Self>) {
         let result = preference_path("snippets.json")
-            .and_then(|path| change_saved_snippet(&path, command, None));
+            .and_then(|path| save_snippets(&path, SnippetChange::Delete(command)));
         match result {
             Ok(saved) => {
                 publish_snippets(saved, cx);
@@ -502,34 +528,32 @@ impl CommandLibrary {
 
     fn save(&mut self, template: &str, window: &mut Window, cx: &mut Context<Self>) {
         let template = template.trim();
-        let result = catalog::parameters(template).and_then(|_| {
-            let path = preference_path("snippets.json")?;
-            if let Some(Edit::Existing(original)) = &self.editing {
-                let saved = change_saved_snippet(&path, original, Some(template))?;
-                publish_snippets(saved, cx);
-                let mut tabs = cx.global::<CommandTabs>().clone();
-                if let Some(index) = tabs.assignments.remove(original) {
-                    tabs.assignments.insert(template.to_owned(), index);
-                    tabs.store(cx)?;
-                }
-            } else {
-                update_snippets(&path, template, false, cx)?;
-                if let Section::Custom(index) = self.section {
-                    let mut tabs = cx.global::<CommandTabs>().clone();
-                    tabs.assignments.insert(template.to_owned(), index);
-                    tabs.store(cx)?;
-                }
-            }
-            Ok(())
+        let mut tabs = cx.global::<CommandTabs>().clone();
+        let original = match &self.editing {
+            Some(Edit::Existing(command)) => Some(command.as_str()),
+            _ => None,
+        };
+        let result = preference_path("snippets.json").and_then(|path| {
+            save_command(&path, original, template, self.section, &mut tabs, |tabs| {
+                tabs.persist(cx)
+            })
         });
         match result {
-            Ok(()) => {
-                let section = cx.global::<CommandTabs>().section(template);
-                self.switch_section(section, cx);
-                self.search
-                    .update(cx, |input, cx| input.set_value("", window, cx));
-                self.focus_search(window, cx);
-                self.status = Some("Command saved".into());
+            Ok((saved, tab_error)) => {
+                publish_snippets(saved, cx);
+                let section = tabs.section(template);
+                cx.set_global(tabs);
+                if let Some(error) = tab_error {
+                    // The snippet is already on disk. Retry against its new name.
+                    self.editing = Some(Edit::Existing(template.to_owned()));
+                    self.status = Some(format!("Command saved. Tab assignment could not be saved: {error:#}. Save changes to retry.").into());
+                } else {
+                    self.switch_section(section, cx);
+                    self.search
+                        .update(cx, |input, cx| input.set_value("", window, cx));
+                    self.focus_search(window, cx);
+                    self.status = Some("Command saved".into());
+                }
             }
             Err(error) => self.status = Some(format!("{error:#}").into()),
         }
@@ -1026,10 +1050,19 @@ impl Render for CommandLibrary {
                                     .body_text(cx)
                                     .text_color(muted)
                                     .flex_none()
-                                    .child(caption),
+                                    .child(caption.clone()),
                             )
                             .when(!selected && index == 1, |row| {
                                 panel_layout::track(row, Part::CommandEntry, cx)
+                            })
+                            .map(|row| {
+                                crate::terminal_view::commands::smoke::track_suggestion(
+                                    row,
+                                    &entry.template,
+                                    !recent,
+                                    recent.then_some(&caption),
+                                    cx,
+                                )
                             })
                             .id(("command-library-entry", index))
                             .on_click(cx.listener(move |view, event: &ClickEvent, window, cx| {
@@ -1129,9 +1162,7 @@ impl Workspace {
         let origin = self.tool_returns.get(&current)?;
         let index = self.tabs.iter().position(|tab| tab.id() == *origin)?;
         let tab = self.tabs[index].terminal()?;
-        let dock = tab.dock.read(cx);
-        let (_, id, focus) = terminal_target(dock, window, cx, tab.last_focus.as_ref())?;
-        let terminal = dock.panel(id)?.view().downcast::<TerminalView>().ok()?;
+        let (terminal, focus) = tab.target_view(window, cx)?;
         Some((index, terminal, focus))
     }
 

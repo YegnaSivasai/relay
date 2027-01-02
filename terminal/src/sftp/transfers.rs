@@ -241,7 +241,7 @@ impl SftpBrowser {
         self.run_transfer(row, cx);
     }
 
-    fn retry_transfer(&mut self, id: usize, cx: &mut Context<Self>) {
+    pub(super) fn retry_transfer(&mut self, id: usize, cx: &mut Context<Self>) {
         if self.busy {
             return;
         }
@@ -264,7 +264,7 @@ impl SftpBrowser {
         self.run_transfer(row, cx);
     }
 
-    fn cancel_transfer(&self, id: usize, cx: &mut Context<Self>) {
+    pub(super) fn cancel_transfer(&self, id: usize, cx: &mut Context<Self>) {
         if let Some(row) = self.transfers.recent.front().filter(|row| row.id == id)
             && let State::Running(progress) = &row.state
         {
@@ -393,7 +393,12 @@ impl SftpBrowser {
         cx.notify();
     }
 
-    fn jump_to_destination(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn jump_to_destination(
+        &mut self,
+        id: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(row) = self.transfers.recent.iter().find(|row| row.id == id) else {
             return;
         };
@@ -642,17 +647,5 @@ impl SftpBrowser {
     pub(super) fn fixture_transfer(&self) -> Option<(usize, &'static str, &str)> {
         let row = self.transfers.recent.front()?;
         Some((row.id, row.state.label(), &row.snapshot.file))
-    }
-
-    pub(super) fn fixture_cancel(&self, id: usize, cx: &mut Context<Self>) {
-        self.cancel_transfer(id, cx);
-    }
-
-    pub(super) fn fixture_retry(&mut self, id: usize, cx: &mut Context<Self>) {
-        self.retry_transfer(id, cx);
-    }
-
-    pub(super) fn fixture_jump(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.jump_to_destination(id, window, cx);
     }
 }

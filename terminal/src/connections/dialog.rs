@@ -94,10 +94,8 @@ fn divider(drag: ConnectionDividerDrag, cx: &mut Context<Workspace>) -> impl Int
         .on_key_down(cx.listener({
             let drag = drag.clone();
             move |workspace, event: &KeyDownEvent, _, cx| {
-                let delta = match event.keystroke.key.as_str() {
-                    "left" => -px(16.),
-                    "right" => px(16.),
-                    _ => return,
+                let Some(delta) = ui::horizontal_resize_delta(event.keystroke.key.as_str()) else {
+                    return;
                 };
                 drag.resize(workspace, delta);
                 drag.save_width(workspace);

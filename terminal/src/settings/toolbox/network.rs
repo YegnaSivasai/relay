@@ -1,11 +1,18 @@
 use anyhow::{Context, Result, ensure};
 use std::{
-    io::{Read, Write},
+    io::Read,
     net::IpAddr,
     os::windows::process::CommandExt,
     path::PathBuf,
     process::{Command, Stdio},
+    time::Duration,
 };
+
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    sync::oneshot,
+};
+use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 pub(super) const METHODS: [&str; 7] = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
 const OUTPUT_LIMIT: u64 = 128 * 1024;
@@ -40,11 +47,15 @@ pub(super) fn diagnostic_args(host: &str, trace: bool) -> Result<Vec<String>> {
         .collect())
 }
 
-pub(super) fn diagnostic(host: &str, trace: bool) -> Result<String> {
+pub(super) fn diagnostic(
+    host: &str,
+    trace: bool,
+    cancel: Option<oneshot::Receiver<()>>,
+) -> Result<String> {
     let args = diagnostic_args(host, trace)?;
     let mut command = system_command(if trace { "tracert.exe" } else { "ping.exe" })?;
     command.args(args);
-    capture(command, None)
+    capture(command, None, cancel)
 }
 
 pub(super) struct Request {
@@ -155,10 +166,10 @@ impl Request {
         config
     }
 
-    pub(super) fn send(&self) -> Result<String> {
+    pub(super) fn send(&self, cancel: Option<oneshot::Receiver<()>>) -> Result<String> {
         let mut command = system_command("curl.exe")?;
         command.args(["-q", "--config", "-"]);
-        capture(command, Some(&self.config()))
+        capture(command, Some(&self.config()), cancel)
     }
 }
 
@@ -181,48 +192,72 @@ fn append_option(config: &mut String, key: &str, value: &str) {
 pub(in crate::settings) fn system_command(name: &str) -> Result<Command> {
     let root = std::env::var_os("SystemRoot").context("Windows system directory is unavailable")?;
     let mut command = Command::new(PathBuf::from(root).join("System32").join(name));
-    command.creation_flags(0x08000000);
+    command.creation_flags(CREATE_NO_WINDOW);
     Ok(command)
 }
 
-pub(in crate::settings) fn capture(mut command: Command, input: Option<&str>) -> Result<String> {
+pub(in crate::settings) fn capture(
+    command: Command,
+    input: Option<&str>,
+    cancel: Option<oneshot::Receiver<()>>,
+) -> Result<String> {
+    // Leave room for all traceroute probes and DNS lookup.
+    capture_with_timeout(command, input, cancel, Duration::from_secs(60))
+}
+
+pub(super) fn capture_with_timeout(
+    mut command: Command,
+    input: Option<&str>,
+    cancel: Option<oneshot::Receiver<()>>,
+    limit: Duration,
+) -> Result<String> {
     let mut errors = tempfile::tempfile()?;
-    let mut child = command
+    command
         .stdin(if input.is_some() {
             Stdio::piped()
         } else {
             Stdio::null()
         })
         .stdout(Stdio::piped())
-        .stderr(errors.try_clone()?)
-        .spawn()
-        .context("Could not launch the Windows utility")?;
-    let result = (|| -> Result<Vec<u8>> {
-        if let Some(input) = input {
-            child
-                .stdin
-                .take()
-                .context("Missing utility input")?
-                .write_all(input.as_bytes())?;
+        .stderr(errors.try_clone()?);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let (status, output) = runtime.block_on(async {
+        let mut child = tokio::process::Command::from(command)
+            .kill_on_drop(true)
+            .spawn()
+            .context("Could not launch the Windows utility")?;
+        let mut stdin = child.stdin.take();
+        let stdout = child.stdout.take().context("Missing utility output")?;
+        let write = async move {
+            if let Some(input) = input {
+                stdin.as_mut().context("Missing utility input")?.write_all(input.as_bytes()).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let read = async move {
+            let mut output = Vec::new();
+            stdout.take(OUTPUT_LIMIT + 1).read_to_end(&mut output).await?;
+            ensure!(output.len() as u64 <= OUTPUT_LIMIT, "Utility output exceeded 128 KiB");
+            Ok::<_, anyhow::Error>(output)
+        };
+        let cancelled = async {
+            match cancel {
+                Some(signal) => { let _ = signal.await; }
+                None => std::future::pending().await,
+            }
+        };
+        let result = tokio::select! {
+            _ = cancelled => Err(anyhow::anyhow!("Cancelled")),
+            _ = tokio::time::sleep(limit) => Err(anyhow::anyhow!("Utility timed out after {} seconds", limit.as_secs())),
+            result = async { tokio::try_join!(write, read, async { Ok::<_, anyhow::Error>(child.wait().await?) }) } => result,
+        };
+        if result.is_err() {
+            let _ = child.kill().await;
         }
-        let mut output = Vec::new();
-        child
-            .stdout
-            .take()
-            .context("Missing utility output")?
-            .take(OUTPUT_LIMIT + 1)
-            .read_to_end(&mut output)?;
-        ensure!(
-            output.len() as u64 <= OUTPUT_LIMIT,
-            "Utility output exceeded 128 KiB"
-        );
-        Ok(output)
-    })();
-    if result.is_err() {
-        let _ = child.kill();
-    }
-    let status = child.wait()?;
-    let output = result?;
+        result.map(|(_, output, status)| (status, output))
+    })?;
     std::io::Seek::rewind(&mut errors)?;
     let mut stderr = Vec::new();
     errors.take(4096).read_to_end(&mut stderr)?;

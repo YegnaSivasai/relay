@@ -74,12 +74,7 @@ fn discover(scope: &Scope) -> anyhow::Result<Vec<Resource>> {
     let (success, output, stderr) =
         kubernetes::capture(&mut command, Duration::from_secs(15), || false)?;
     if !success {
-        let detail: String = String::from_utf8_lossy(&stderr)
-            .trim()
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(300)
-            .collect();
+        let detail = kubernetes::discovery_error_detail(&stderr, 300);
         anyhow::bail!("Could not list {resource}. {detail}");
     }
     parse_resources(&output)

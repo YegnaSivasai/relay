@@ -142,7 +142,7 @@ fn toolbox_request_config_escapes_each_value_once_and_preserves_header_order() {
 #[ignore = "requires Windows ICMP access for ping and tracert"]
 fn toolbox_windows_diagnostics_return_loopback_output() -> anyhow::Result<()> {
     for trace in [false, true] {
-        let output = super::network::diagnostic("127.0.0.1", trace)?;
+        let output = super::network::diagnostic("127.0.0.1", trace, None)?;
         assert!(output.contains("127.0.0.1"), "{output}");
     }
     Ok(())
@@ -189,10 +189,49 @@ fn toolbox_http_request_returns_loopback_response() -> anyhow::Result<()> {
         )?;
         Ok(())
     });
-    let response = super::network::Request::new("GET", &url, "", "", false)?.send();
+    let response = super::network::Request::new("GET", &url, "", "", false)?.send(None);
     server.join().expect("HTTP fixture panicked")?;
     let response = response?;
     assert!(response.starts_with("HTTP/1.1 200 OK"));
     assert!(response.ends_with("relay fixture"));
+    Ok(())
+}
+
+#[test]
+fn utility_cancel_and_timeout_stop_a_stalled_process() -> anyhow::Result<()> {
+    use super::network::{capture_with_timeout, system_command};
+    use std::time::{Duration, Instant};
+    let sleeper = || -> anyhow::Result<_> {
+        let mut child = system_command(r"WindowsPowerShell\v1.0\powershell.exe")?;
+        child.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Start-Sleep -Seconds 30",
+        ]);
+        Ok(child)
+    };
+    let start = Instant::now();
+    let timeout =
+        capture_with_timeout(sleeper()?, None, None, Duration::from_millis(150)).unwrap_err();
+    assert!(timeout.to_string().contains("timed out"), "{timeout}");
+    let (cancel, signal) = tokio::sync::oneshot::channel();
+    let worker = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(150));
+        let _ = cancel.send(());
+    });
+    let cancelled = capture_with_timeout(
+        sleeper()?,
+        Some(&"x".repeat(128 * 1024)),
+        Some(signal),
+        Duration::from_secs(10),
+    )
+    .unwrap_err();
+    worker.join().unwrap();
+    assert_eq!(cancelled.to_string(), "Cancelled");
+    assert!(start.elapsed() < Duration::from_secs(10));
+    let mut next = system_command("cmd.exe")?;
+    next.args(["/d", "/c", "echo ready"]);
+    assert_eq!(super::network::capture(next, None, None)?.trim(), "ready");
     Ok(())
 }

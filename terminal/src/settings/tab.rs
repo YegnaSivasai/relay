@@ -9,6 +9,7 @@ use super::{
 use crate::appearance::TerminalTheme;
 use crate::panel_layout::{self, Part};
 use crate::ui::RelayStyle as _;
+use crate::workspace::{WorkspaceTool, quick_switcher::SwitcherAction};
 use crate::*;
 use gpui_kit::base::Selectable as _;
 
@@ -17,17 +18,13 @@ pub(crate) mod smoke;
 
 pub(crate) const ABOUT_ICON_SIZE: Pixels = px(64.);
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Category {
-    #[default]
     General,
     Ssh,
     CommandLibrary,
-    Broadcast,
-    SshTunnels,
+    Launch(WorkspaceTool),
     Kubernetes,
-    KubernetesDashboard,
-    KubernetesForwards,
     Tool(Tool),
     About,
 }
@@ -54,25 +51,31 @@ impl Category {
     fn section_label(self) -> &'static str {
         match self {
             Self::Tool(_) => "Utilities",
-            Self::Broadcast | Self::SshTunnels => "SSH",
-            Self::KubernetesDashboard | Self::KubernetesForwards => "Kubernetes",
+            Self::Launch(WorkspaceTool::Broadcast | WorkspaceTool::Tunnels) => "SSH",
+            Self::Launch(WorkspaceTool::Kubernetes | WorkspaceTool::KubernetesForwards) => {
+                "Kubernetes"
+            }
             entry => entry.label(),
         }
     }
 
-    fn label(self) -> &'static str {
+    const fn label(self) -> &'static str {
         match self {
             Self::General => "General",
             Self::Ssh => "SSH",
             Self::CommandLibrary => "Command library",
-            Self::Broadcast => "Broadcast",
-            Self::SshTunnels => "Tunnels",
+            Self::Launch(WorkspaceTool::Broadcast) => "Broadcast",
+            Self::Launch(WorkspaceTool::Tunnels) => "Tunnels",
             Self::Kubernetes => "Kubernetes",
-            Self::KubernetesDashboard => "Dashboard",
-            Self::KubernetesForwards => "Port forwarding",
+            Self::Launch(WorkspaceTool::Kubernetes) => "Dashboard",
+            Self::Launch(WorkspaceTool::KubernetesForwards) => "Port forwarding",
             Self::Tool(tool) => tool.label(),
             Self::About => "About Relay",
         }
+    }
+
+    const fn search_entry(self, keywords: &'static str) -> (Self, &'static str, &'static str) {
+        (self, self.label(), keywords)
     }
 }
 
@@ -189,47 +192,17 @@ const OPTIONS: &[(Category, &str, &str)] = &[
         "SSH auto-reconnect",
         "ssh keepalive keep-alive interval keep alive idle timeout attempts retries missed probes",
     ),
-    (
-        Category::CommandLibrary,
-        "Command library",
-        "saved recent snippets templates docker git linux windows shell",
-    ),
-    (Category::Broadcast, "Broadcast", "send command"),
-    (
-        Category::Tool(Tool::Network),
-        Tool::Network.label(),
-        "host diagnostics latency route",
-    ),
-    (
-        Category::Tool(Tool::Subnet),
-        Tool::Subnet.label(),
-        "ipv4 cidr netmask network",
-    ),
-    (
-        Category::Tool(Tool::Api),
-        Tool::Api.label(),
-        "http https curl request",
-    ),
-    (
-        Category::Tool(Tool::Cron),
-        Tool::Cron.label(),
-        "crontab schedule next runs",
-    ),
-    (
-        Category::SshTunnels,
-        "Tunnels",
-        "port forwards remote host local port",
-    ),
-    (
-        Category::KubernetesDashboard,
-        "Dashboard",
-        "k8s open dashboard clusters kubectl",
-    ),
-    (
-        Category::KubernetesForwards,
-        "Port forwarding",
-        "k8s port forwards service local port",
-    ),
+    Category::CommandLibrary
+        .search_entry("saved recent snippets templates docker git linux windows shell"),
+    Category::Launch(WorkspaceTool::Broadcast).search_entry("send command"),
+    Category::Tool(Tool::Network).search_entry("host diagnostics latency route"),
+    Category::Tool(Tool::Subnet).search_entry("ipv4 cidr netmask network"),
+    Category::Tool(Tool::Api).search_entry("http https curl request"),
+    Category::Tool(Tool::Cron).search_entry("crontab schedule next runs"),
+    Category::Launch(WorkspaceTool::Tunnels).search_entry("port forwards remote host local port"),
+    Category::Launch(WorkspaceTool::Kubernetes).search_entry("k8s open dashboard clusters kubectl"),
+    Category::Launch(WorkspaceTool::KubernetesForwards)
+        .search_entry("k8s port forwards service local port"),
     (
         Category::General,
         "Record new sessions",
@@ -252,7 +225,15 @@ fn matching_options(query: &str) -> impl Iterator<Item = (Category, &'static str
         std::sync::LazyLock::new(|| {
             OPTIONS
                 .iter()
-                .map(|&(category, label, keywords)| {
+                .copied()
+                .chain(SwitcherAction::ALL.map(|action| {
+                    (
+                        Category::General,
+                        action.title(),
+                        "features quick tab switcher",
+                    )
+                }))
+                .map(|(category, label, keywords)| {
                     let mut text = format!("{} {label} {keywords}", category.section_label());
                     if category == Category::General && label == "Theme" {
                         for theme in TerminalTheme::ALL {
@@ -340,19 +321,11 @@ struct SwitcherFeatures(std::collections::BTreeSet<String>);
 impl Global for SwitcherFeatures {}
 
 const FEATURES_FILE: &str = "quick-switcher.json";
-const SWITCHER_ITEMS: &[(&str, &str)] = &[
-    ("commands", "Open command library"),
-    ("kubernetes", "Open Kubernetes dashboard"),
-    ("kubernetes-forwards", "Open Kubernetes port forwarding"),
-    ("save", "Save workspace"),
-    ("ssh-broadcast", "Open SSH broadcast"),
-    ("ssh-tunnels", "Open SSH tunnels"),
-];
 
 pub(crate) fn smoke_features(cx: &mut App) {
-    let mut keys: std::collections::BTreeSet<String> = SWITCHER_ITEMS
-        .iter()
-        .map(|(key, _)| key.to_string())
+    let mut keys: std::collections::BTreeSet<String> = SwitcherAction::ALL
+        .into_iter()
+        .map(|action| action.key().to_owned())
         .collect();
     keys.insert(QUICK_SWITCHER.into());
     cx.set_global(SwitcherFeatures(keys));
@@ -386,9 +359,7 @@ fn set_feature(key: &str, enabled: bool, cx: &mut App) -> gpui_kit::Result<()> {
 }
 
 fn save_preference(file: &str, value: &impl serde::Serialize) -> gpui_kit::Result<()> {
-    let directory = storage::directory()?;
-    std::fs::create_dir_all(&directory)?;
-    write_json(&directory.join(file), value)
+    write_json(&preference_path(file)?, value)
 }
 
 fn profile_notice(tab: &Entity<SettingsTab>, cx: &App) -> Div {
@@ -943,10 +914,7 @@ impl Workspace {
         let search = tab.read(cx).search.clone();
         search.update(cx, |input, cx| input.set_value("", window, cx));
         match category {
-            Category::Broadcast => self.toggle_broadcast(window, cx),
-            Category::SshTunnels => self.toggle_forwards(false, window, cx),
-            Category::KubernetesDashboard => self.open_kubernetes(window, cx),
-            Category::KubernetesForwards => self.toggle_forwards(true, window, cx),
+            Category::Launch(tool) => tool.open(self, window, cx),
             _ => tab.update(cx, |state, cx| {
                 if let Category::Tool(tool) = category {
                     state
@@ -969,21 +937,10 @@ impl Workspace {
 
     pub(crate) fn open_command_library(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get(self.active).and_then(WorkspaceTab::terminal) else {
-            self.open_settings(window, cx);
-            if let Some(WorkspaceTab::Settings(tab)) = self.tabs.get(self.active) {
-                let tab = tab.clone();
-                self.select_settings_entry(&tab, Category::CommandLibrary, None, window, cx);
-            }
+            self.open_settings_page(Category::CommandLibrary, window, cx);
             return;
         };
-        let dock = tab.dock.read(cx);
-        let Some((_, id, _)) = terminal_target(dock, window, cx, tab.last_focus.as_ref()) else {
-            return;
-        };
-        let Some(terminal) = dock
-            .panel(id)
-            .and_then(|panel| panel.view().downcast::<TerminalView>().ok())
-        else {
+        let Some((terminal, _)) = tab.target_view(window, cx) else {
             return;
         };
         let workspace = cx.entity().downgrade();
@@ -993,10 +950,23 @@ impl Workspace {
     }
 
     pub(crate) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(index) = self
-            .tabs
-            .iter()
-            .position(|tab| matches!(tab, WorkspaceTab::Settings(_)))
+        self.open_settings_page(Category::General, window, cx);
+    }
+
+    fn open_settings_page(
+        &mut self,
+        category: Category,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((index, tab)) =
+            self.tabs
+                .iter()
+                .enumerate()
+                .find_map(|(index, tab)| match tab {
+                    WorkspaceTab::Settings(tab) => Some((index, tab.clone())),
+                    _ => None,
+                })
         {
             if let Some(current) = self.tabs.get(self.active)
                 && current.terminal().is_some()
@@ -1005,10 +975,7 @@ impl Workspace {
                     .insert(self.tabs[index].id(), current.id());
             }
             self.select_tab(index, window, cx);
-            if let WorkspaceTab::Settings(tab) = &self.tabs[index] {
-                let tab = tab.clone();
-                self.select_settings_entry(&tab, Category::General, None, window, cx);
-            }
+            self.select_settings_entry(&tab, category, None, window, cx);
             return;
         }
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search settings"));
@@ -1018,7 +985,7 @@ impl Workspace {
             search: search.clone(),
             toolbox: cx.new(|cx| Toolbox::new(window, cx)),
             command_library: cx.new(|cx| CommandLibrary::new(workspace, window, cx)),
-            category: Category::default(),
+            category,
             updates: UpdateStatus::default(),
             focus: cx.focus_handle(),
             motion: cx.new(TabMotionSliders::new),
@@ -1290,11 +1257,11 @@ impl Workspace {
                         Category::Kubernetes => ui::preference_stack().children(
                             [
                                 (
-                                    Category::KubernetesDashboard,
+                                    Category::Launch(WorkspaceTool::Kubernetes),
                                     "Browse clusters and inspect workloads.",
                                 ),
                                 (
-                                    Category::KubernetesForwards,
+                                    Category::Launch(WorkspaceTool::KubernetesForwards),
                                     "Forward a local port to a pod, service, or deployment.",
                                 ),
                             ]
@@ -1317,10 +1284,7 @@ impl Workspace {
                                 )
                             }),
                         ),
-                        Category::Broadcast
-                        | Category::SshTunnels
-                        | Category::KubernetesDashboard
-                        | Category::KubernetesForwards => {
+                        Category::Launch(_) => {
                             unreachable!("Tools open in workspace tabs")
                         }
                         Category::CommandLibrary => div()
@@ -1415,17 +1379,20 @@ impl Workspace {
         if category != Category::Ssh {
             return heading;
         }
-        let actions = [Category::Broadcast, Category::SshTunnels]
-            .into_iter()
-            .map(|entry| {
-                let tab = tab.clone();
-                ui::button(entry.label())
-                    .outline()
-                    .label(entry.label())
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        view.select_settings_entry(&tab, entry, None, window, cx);
-                    }))
-            });
+        let actions = [
+            Category::Launch(WorkspaceTool::Broadcast),
+            Category::Launch(WorkspaceTool::Tunnels),
+        ]
+        .into_iter()
+        .map(|entry| {
+            let tab = tab.clone();
+            ui::button(entry.label())
+                .outline()
+                .label(entry.label())
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    view.select_settings_entry(&tab, entry, None, window, cx);
+                }))
+        });
         ui::page_header(cx)
             .child(heading)
             .child(ui::toolbar(cx).children(actions))
@@ -1623,19 +1590,31 @@ impl Workspace {
                 ),
                 cx,
             ))
-            .when(feature_enabled(QUICK_SWITCHER, cx), |panel| {
-                panel.children(SWITCHER_ITEMS.iter().map(|&(key, label)| {
-                    preference(
-                        tab,
-                        label,
-                        "Include in the quick tab switcher.",
-                        toggle(label, feature_enabled(key, cx), move |enabled, cx| {
-                            set_feature(key, enabled, cx)
-                        }),
-                        cx,
-                    )
-                }))
-            })
+            .children(
+                SwitcherAction::ALL
+                    .into_iter()
+                    .filter(|action| {
+                        feature_enabled(QUICK_SWITCHER, cx)
+                            || tab.read(cx).jump == Some(action.title())
+                    })
+                    .map(|action| {
+                        let key = action.key();
+                        let label = action.title();
+                        preference(
+                            tab,
+                            label,
+                            if feature_enabled(QUICK_SWITCHER, cx) {
+                                "Include in the quick tab switcher."
+                            } else {
+                                "Enable the quick tab switcher above to use this action."
+                            },
+                            toggle(label, feature_enabled(key, cx), move |enabled, cx| {
+                                set_feature(key, enabled, cx)
+                            }),
+                            cx,
+                        )
+                    }),
+            )
             .child(
                 div()
                     .pt(ui::space::SM)

@@ -262,11 +262,18 @@ pub(crate) async fn verify_search(
     tab: &Entity<SettingsTab>,
     cx: &mut AsyncWindowContext,
 ) -> anyhow::Result<()> {
+    for action in SwitcherAction::ALL {
+        let query = action.title().to_lowercase();
+        anyhow::ensure!(
+            matching_options(&query).any(|item| item == (Category::General, action.title())),
+            "Missing switcher setting: {query}"
+        );
+    }
     for entry in [
-        Category::Broadcast,
-        Category::SshTunnels,
-        Category::KubernetesDashboard,
-        Category::KubernetesForwards,
+        Category::Launch(WorkspaceTool::Broadcast),
+        Category::Launch(WorkspaceTool::Tunnels),
+        Category::Launch(WorkspaceTool::Kubernetes),
+        Category::Launch(WorkspaceTool::KubernetesForwards),
     ] {
         let query = format!("{} {}", entry.section_label(), entry.label()).to_lowercase();
         anyhow::ensure!(
@@ -276,6 +283,7 @@ pub(crate) async fn verify_search(
     }
     for (query, category, label) in [
         ("ssh & cloud", Category::Ssh, "Saved connections"),
+        ("save workspace", Category::General, "Save workspace"),
         ("jump host", Category::Ssh, "Saved connections"),
         ("version", Category::About, "Version"),
         ("appearance midnight ink", Category::General, "Theme"),

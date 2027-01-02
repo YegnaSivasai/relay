@@ -1,18 +1,11 @@
 use super::*;
 use crate::terminal_core::Viewport;
-use gpui_kit::component::Disableable;
 
 #[derive(Default)]
 pub(super) struct Commands {
-    editor: Option<Entity<InputState>>,
-    path: Option<std::path::PathBuf>,
-    keys: Option<Subscription>,
-    value: Option<Entity<InputState>>,
     pub(super) inline: Option<Inline>,
     pending: Option<Submitted>,
     pub(super) history: crate::command_history::History,
-    saved: Vec<String>,
-    message: Option<SharedString>,
 }
 
 pub(super) fn production(name: &str) -> bool {
@@ -53,23 +46,7 @@ pub(super) fn single_line(text: &str) -> bool {
     !text.trim().is_empty() && !text.chars().any(char::is_control)
 }
 
-const VARIABLE: &str = "{{value}}";
 const MAX_COMMAND: usize = 64 * 1024;
-
-fn expand(template: &str, value: &str) -> Option<String> {
-    if !single_line(template) || template.len() > MAX_COMMAND {
-        return None;
-    }
-    let count = template.matches(VARIABLE).count();
-    if count == 0 {
-        return Some(template.to_owned());
-    }
-    let fixed = template.len() - count * VARIABLE.len();
-    if value.len() > (MAX_COMMAND - fixed) / count || !single_line(value) {
-        return None;
-    }
-    Some(template.replace(VARIABLE, value))
-}
 
 struct Snippets(Vec<String>);
 impl Global for Snippets {}
@@ -83,60 +60,60 @@ pub(crate) fn valid_snippet(command: &str) -> bool {
     command.len() <= MAX_COMMAND && single_line(command)
 }
 
-pub(crate) fn update_snippets(
-    path: &std::path::Path,
-    command: &str,
-    remove: bool,
-    cx: &mut App,
-) -> gpui_kit::Result<Vec<String>> {
-    let mut saved: Vec<String> = crate::read_json(path)?;
-    saved.retain(|item| item != command);
-    if !remove {
-        saved.insert(0, command.to_owned());
-    }
-    write_snippets(path, &saved)?;
-    cx.set_global(Snippets(saved.clone()));
-    Ok(saved)
+pub(crate) enum SnippetChange<'a> {
+    Add(&'a str),
+    Edit {
+        original: &'a str,
+        replacement: &'a str,
+    },
+    Delete(&'a str),
 }
 
-pub(crate) fn change_saved_snippet(
+pub(crate) fn save_snippets(
     path: &std::path::Path,
-    original: &str,
-    replacement: Option<&str>,
+    change: SnippetChange<'_>,
 ) -> gpui_kit::Result<Vec<String>> {
     let mut saved: Vec<String> = crate::read_json(path)?;
-    let Some(index) = saved.iter().position(|item| item == original) else {
-        anyhow::bail!("This command is no longer saved");
-    };
-    if let Some(replacement) = replacement {
-        anyhow::ensure!(
-            valid_snippet(replacement),
-            "Enter a valid single-line command"
-        );
-        if replacement == original {
-            return Ok(saved);
+    match change {
+        SnippetChange::Add(command) => {
+            saved.retain(|item| item != command);
+            saved.insert(0, command.to_owned());
         }
-        anyhow::ensure!(
-            !saved.iter().any(|item| item == replacement),
-            "That command is already in My commands"
-        );
-        saved[index] = replacement.to_owned();
-    } else {
-        saved.retain(|item| item != original);
+        SnippetChange::Edit {
+            original,
+            replacement,
+        } => {
+            let Some(index) = saved.iter().position(|item| item == original) else {
+                anyhow::bail!("This command is no longer saved");
+            };
+            anyhow::ensure!(
+                valid_snippet(replacement),
+                "Enter a valid single-line command"
+            );
+            if replacement == original {
+                return Ok(saved);
+            }
+            anyhow::ensure!(
+                !saved.iter().any(|item| item == replacement),
+                "That command is already in My commands"
+            );
+            saved[index] = replacement.to_owned();
+        }
+        SnippetChange::Delete(original) => {
+            let before = saved.len();
+            saved.retain(|item| item != original);
+            anyhow::ensure!(saved.len() < before, "This command is no longer saved");
+        }
     }
-    write_snippets(path, &saved)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    crate::write_json(path, &saved)?;
     Ok(saved)
 }
 
 pub(crate) fn publish_snippets(saved: Vec<String>, cx: &mut App) {
     cx.set_global(Snippets(saved));
-}
-
-fn write_snippets(path: &std::path::Path, saved: &[String]) -> gpui_kit::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    crate::write_json(path, &saved)
 }
 
 pub(crate) fn load_snippets(cx: &mut App) {
@@ -301,9 +278,6 @@ impl Commands {
     }
 
     pub(super) fn expect_echo(&self, frame: &Frame, text: &str) -> Option<Inline> {
-        if self.editor.is_some() {
-            return None;
-        }
         let view = frame.viewport?;
         if view.display_offset != 0 || view.ended || view.mode.contains(TermMode::ALT_SCREEN) {
             return None;
@@ -494,23 +468,6 @@ impl Commands {
             );
         }
     }
-
-    fn matches<'a>(
-        &'a self,
-        prefix: &'a str,
-        recent: &'a [String],
-    ) -> impl Iterator<Item = (&'a String, bool)> {
-        self.saved
-            .iter()
-            .filter(move |s| s.starts_with(prefix))
-            .map(|s| (s, true))
-            .chain(
-                recent
-                    .iter()
-                    .filter(move |s| s.starts_with(prefix) && !self.saved.contains(s))
-                    .map(|s| (s, false)),
-            )
-    }
 }
 
 impl TerminalView {
@@ -585,320 +542,10 @@ impl TerminalView {
         self.commands.inline = None;
         if self.library.is_some() {
             self.dismiss_command_library(window, cx);
-        } else if self.commands.editor.take().is_some() {
-            self.commands.path = None;
-            self.commands.keys = None;
-            self.commands.saved = Vec::new();
-            self.commands.value = None;
-            self.commands.message = None;
-            self.focus.focus(window, cx);
         } else {
             window.dispatch_action(Box::new(crate::OpenCommandLibrary), cx);
         }
         cx.notify();
-    }
-
-    fn run_panel_command(&mut self, template: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.accepts_library_command() {
-            self.commands.message = Some("Return to a connected shell to run a command.".into());
-            cx.notify();
-            return;
-        }
-        let (Some(editor), Some(value)) = (&self.commands.editor, &self.commands.value) else {
-            return;
-        };
-        let variable = template.contains(VARIABLE);
-        let named = template.split(VARIABLE).any(|part| part.contains("{{"));
-        if named || variable {
-            if editor.read(cx).value().as_str() != template {
-                editor.update(cx, |input, cx| {
-                    input.set_value(template.to_owned(), window, cx)
-                });
-                value.update(cx, |input, cx| input.set_value("", window, cx));
-            }
-            if named {
-                cx.notify();
-                return;
-            }
-            value.focus_handle(cx).focus(window, cx);
-        }
-        let Some(command) = expand(template, &value.read(cx).value()) else {
-            cx.notify();
-            return;
-        };
-        let text = format!("{command}\r");
-        if self.production && risky(&command) {
-            self.toggle_commands(window, cx);
-            self.confirm_input(text, window, cx);
-            return;
-        }
-        self.send(text, cx);
-        if self.status.is_none() {
-            self.commands.history.remember(template.to_owned(), false);
-            self.toggle_commands(window, cx);
-        }
-    }
-
-    fn open_commands(
-        &mut self,
-        path: gpui_kit::Result<std::path::PathBuf>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let editor = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Command or template with {{value}}")
-        });
-        let value = cx.new(|cx| InputState::new(window, cx).placeholder("Value"));
-        for field in [&editor, &value] {
-            cx.subscribe(field, |view, _, event, cx| {
-                if matches!(event, InputEvent::Change) {
-                    view.commands.message = None;
-                    cx.notify();
-                }
-            })
-            .detach();
-        }
-        self.commands.message = None;
-        match path.and_then(|p| {
-            let saved = crate::read_json(&p)?;
-            self.commands.path = Some(p);
-            Ok(saved)
-        }) {
-            Ok(saved) => self.commands.saved = saved,
-            Err(error) => self.commands.message = Some(error.to_string().into()),
-        }
-        let target = window.window_handle();
-        let owner = cx.weak_entity();
-        let primary = editor.focus_handle(cx);
-        let secondary = value.focus_handle(cx);
-        self.commands.keys = Some(cx.intercept_keystrokes(move |event, window, cx| {
-            let key = &event.keystroke;
-            if window.window_handle() != target
-                || key.modifiers != Modifiers::default()
-                || !matches!(key.key.as_str(), "tab" | "escape" | "enter")
-                || !(primary.is_focused(window) || secondary.is_focused(window))
-            {
-                return;
-            }
-            let _ = owner.update(cx, |view, cx| {
-                if key.key == "escape" {
-                    view.toggle_commands(window, cx);
-                    cx.stop_propagation();
-                } else if key.key == "enter" {
-                    if let Some(editor) = &view.commands.editor {
-                        let template = editor.read(cx).value();
-                        view.run_panel_command(&template, window, cx);
-                    }
-                    cx.stop_propagation();
-                } else if primary.is_focused(window)
-                    && let Some(editor) = &view.commands.editor
-                {
-                    let prefix = editor.read(cx).value();
-                    if !prefix.is_empty()
-                        && let Some((item, _)) = view
-                            .commands
-                            .matches(&prefix, &view.commands.history.read().entries)
-                            .next()
-                        && item.as_str() != prefix.as_ref()
-                    {
-                        editor.update(cx, |input, cx| input.set_value(item.clone(), window, cx));
-                        cx.stop_propagation();
-                    }
-                }
-            });
-        }));
-        editor.focus_handle(cx).focus(window, cx);
-        self.commands.editor = Some(editor);
-        self.commands.value = Some(value);
-    }
-
-    fn edit_snippet(&mut self, command: &str, remove: bool, cx: &mut Context<Self>) {
-        let Some(p) = self.commands.path.as_ref() else {
-            return;
-        };
-        let result = update_snippets(p, command, remove, cx).map(|saved| {
-            self.commands.saved = saved;
-        });
-        self.commands.message = Some(match result {
-            Ok(()) if remove => {
-                self.commands.history.read().remove(command);
-                "Snippet removed".into()
-            }
-            Ok(()) => "Saved locally in plain text".into(),
-            Err(error) => error.to_string().into(),
-        });
-        cx.notify();
-    }
-
-    pub(super) fn command_panel(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        let editor = self.commands.editor.as_ref()?;
-        let value = self.commands.value.as_ref()?;
-        let template = editor.read(cx).value().to_string();
-        let variable = template.contains(VARIABLE);
-        let named_parameters = template.split(VARIABLE).any(|part| part.contains("{{"));
-        let replacement = value.read(cx).value();
-        let command = (!named_parameters)
-            .then(|| expand(&template, &replacement))
-            .flatten();
-        let warning = self.production && command.as_deref().is_some_and(risky);
-        let saved = self.commands.saved.contains(&template);
-        let save = template.clone();
-        let state = self.commands.history.read();
-        let mut panel = div()
-            .id("command-panel")
-            .occlude()
-            .absolute()
-            .top(ui::space::SM)
-            .left(ui::space::SM)
-            .right(ui::space::SM)
-            .max_h(relative(0.9))
-            .overflow_y_scroll()
-            .p(ui::space::SM)
-            .rounded(ui::tokens::PANEL_RADIUS)
-            .bg(cx.theme().popover)
-            .text_color(cx.theme().popover_foreground)
-            .body_text(cx)
-            .shadow_lg()
-            .child(
-                div()
-                    .flex()
-                    .gap(ui::space::XS)
-                    .items_center()
-                    .child(div().flex_1().min_w_0().child(ui::input(editor)))
-                    .child(
-                        ui::button("save-snippet")
-                            .ghost()
-                            .label(if saved { "Remove" } else { "Save" })
-                            .tooltip("Snippets are saved in plain text. Never save secrets.")
-                            .disabled(
-                                self.commands.path.is_none()
-                                    || (!saved
-                                        && (!single_line(&save) || save.len() > MAX_COMMAND)),
-                            )
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                view.edit_snippet(&save, saved, cx)
-                            })),
-                    )
-                    .child(
-                        ui::button("close-commands")
-                            .xsmall()
-                            .ghost()
-                            .icon(Icon::default().path("icons/close.svg"))
-                            .on_click(
-                                cx.listener(|view, _, window, cx| view.toggle_commands(window, cx)),
-                            ),
-                    ),
-            )
-            .when(variable && !named_parameters, |panel| {
-                panel.child(ui::input(value))
-            })
-            .when(named_parameters, |panel| {
-                panel.child("Fill in named parameters in Settings → Command library.")
-            })
-            .when(warning, |panel| {
-                panel.child(
-                    div()
-                        .text_color(cx.theme().danger)
-                        .child("PROD - Check this destructive command before running it"),
-                )
-            })
-            .when_some(self.commands.message.clone(), |panel, message| {
-                panel.child(
-                    div()
-                        .mt(ui::space::SM)
-                        .caption_text()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(message),
-                )
-            });
-        let prefix = editor.read(cx).value();
-        panel = panel.child(
-            div()
-                .flex()
-                .items_center()
-                .justify_end()
-                .when(state.failed, |row| {
-                    row.child(
-                        div()
-                            .caption_text()
-                            .text_color(cx.theme().danger)
-                            .child("History storage unavailable"),
-                    )
-                })
-                .child(
-                    ui::button("clear-command-history")
-                        .xsmall()
-                        .ghost()
-                        .label("Clear history")
-                        .tooltip("Clear recent commands for this connection only")
-                        .on_click(cx.listener(|view, _, _, cx| {
-                            view.commands.history.clear();
-                            view.commands.pending = None;
-                            view.commands.inline = None;
-                            cx.notify();
-                        })),
-                ),
-        );
-        let mut section = None;
-        for (index, (item, is_saved)) in self
-            .commands
-            .matches(&prefix, &state.entries)
-            .take(8)
-            .enumerate()
-        {
-            if section != Some(is_saved) {
-                section = Some(is_saved);
-                panel = panel.child(
-                    div()
-                        .mt(ui::space::SM)
-                        .px(ui::space::XS)
-                        .caption_text()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(if is_saved { "Saved" } else { "Recent" }),
-                );
-            }
-            let item = item.clone();
-            panel = panel.child(
-                smoke::track_suggestion(div(), &item, is_saved, state.timestamp(&item), cx)
-                    .id(("suggestion", index))
-                    .flex()
-                    .items_center()
-                    .px(ui::space::XS)
-                    .py(ui::space::XS)
-                    .cursor_pointer()
-                    .hover(|style| style.bg(cx.theme().muted))
-                    .child(div().flex_1().min_w_0().truncate().child(item.clone()))
-                    .when_some(state.timestamp(&item), |row, timestamp| {
-                        row.child(
-                            div()
-                                .flex_none()
-                                .ml(ui::space::SM)
-                                .caption_text()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(timestamp.clone()),
-                        )
-                    })
-                    .when(is_saved, |row| {
-                        let command = item.clone();
-                        row.child(
-                            ui::button(("remove-saved-command", index))
-                                .xsmall()
-                                .ghost()
-                                .label("Remove")
-                                .tooltip("Remove from saved commands")
-                                .on_click(cx.listener(move |view, _, _, cx| {
-                                    cx.stop_propagation();
-                                    view.edit_snippet(&command, true, cx);
-                                })),
-                        )
-                    })
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        cx.stop_propagation();
-                        view.run_panel_command(&item, window, cx);
-                    })),
-            );
-        }
-        Some(panel)
     }
 }
 
@@ -991,4 +638,4 @@ fn row_prefix_http(prefix: &[DisplayCell]) -> bool {
 mod tests;
 
 #[path = "../../../tests/smoke/commands.rs"]
-pub(super) mod smoke;
+pub(crate) mod smoke;

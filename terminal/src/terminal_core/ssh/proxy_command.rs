@@ -98,7 +98,7 @@ impl ProxyCommand {
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         #[cfg(windows)]
-        command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
         let mut child = command
             .spawn()
             .context("Launching ProxyCommand executable")?;

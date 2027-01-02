@@ -91,6 +91,19 @@ fn original_fire_preference_loads_as_fast_line() {
 }
 
 #[test]
+fn tab_navigation_accepts_shift_and_leaves_other_shortcuts_alone() {
+    let is_navigation = |key| crate::ui::is_tab_navigation_key(&Keystroke::parse(key).unwrap());
+    assert!(is_navigation("tab"));
+    assert!(is_navigation("shift-tab"));
+    for key in ["ctrl-tab", "alt-tab", "enter"] {
+        assert!(!is_navigation(key));
+    }
+    let mut windows_tab = Keystroke::parse("tab").unwrap();
+    windows_tab.modifiers.platform = true;
+    assert!(!crate::ui::is_tab_navigation_key(&windows_tab));
+}
+
+#[test]
 fn workspace_keys_route_actions_by_focus_context() {
     let mut keymap = Keymap::default();
     keymap.add_bindings(workspace_key_bindings());

@@ -115,12 +115,7 @@ impl TabMotionSliders {
             .path
             .clone()
             .map_or_else(|| preference_path(PREFERENCE), Ok)
-            .and_then(|path| {
-                if let Some(parent) = path.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                write_json(&path, &settings)
-            });
+            .and_then(|path| write_json(&path, &settings));
         self.save_error = result
             .err()
             .map(|error| format!("Could not save tab animation settings: {error}"));

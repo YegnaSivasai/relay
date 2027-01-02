@@ -1133,7 +1133,7 @@ fn run_fixture(download: bool, embedded: bool) -> anyhow::Result<()> {
                                 && state == "Transferring"
                                 && file.ends_with("/nested.txt")
                             {
-                                browser.update(cx, |view, cx| view.fixture_cancel(id, cx));
+                                browser.update(cx, |view, cx| view.cancel_transfer(id, cx));
                                 cancelled = true;
                                 return false;
                             }
@@ -1155,7 +1155,7 @@ fn run_fixture(download: bool, embedded: bool) -> anyhow::Result<()> {
                                     return false;
                                 }
                                 drop(files);
-                                browser.update(cx, |view, cx| view.fixture_retry(id, cx));
+                                browser.update(cx, |view, cx| view.retry_transfer(id, cx));
                                 retried = true;
                                 return false;
                             }
@@ -1187,8 +1187,9 @@ fn run_fixture(download: bool, embedded: bool) -> anyhow::Result<()> {
                                     false
                                 }
                                 1 if directory.as_deref() == Some("/home/fixture") => {
-                                    browser
-                                        .update(cx, |view, cx| view.fixture_jump(id, window, cx));
+                                    browser.update(cx, |view, cx| {
+                                        view.jump_to_destination(id, window, cx)
+                                    });
                                     jump_stage = 2;
                                     false
                                 }

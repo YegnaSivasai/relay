@@ -1,14 +1,11 @@
 //! Dashboard tab setup, kubeconfig selection, and context discovery.
 
+use crate::workspace::WorkspaceTool;
 use crate::*;
 
 impl Workspace {
     pub(crate) fn open_kubernetes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(index) = self
-            .tabs
-            .iter()
-            .position(|tab| matches!(tab, WorkspaceTab::Kubernetes(_)))
-        {
+        if let Some(index) = WorkspaceTool::Kubernetes.tab_index(self) {
             self.select_tab(index, window, cx);
             return;
         }
@@ -26,12 +23,7 @@ impl Workspace {
     ) -> WorkspaceTab {
         if self.kubernetes_filter.is_none() {
             let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter clusters"));
-            cx.subscribe(&filter, |_, _, event, cx| {
-                if matches!(event, InputEvent::Change) {
-                    cx.notify();
-                }
-            })
-            .detach();
+            ui::notify_on_input_change(&filter, cx);
             self.kubernetes_filter = Some(filter);
         }
         let input = self.kubernetes_input.get_or_insert_with(|| {
@@ -62,13 +54,9 @@ impl Workspace {
             let target = window.window_handle();
             self._kubernetes_command_keys =
                 Some(cx.intercept_keystrokes(move |event, window, cx| {
-                    let mods = event.keystroke.modifiers;
                     if window.window_handle() == target
-                        && event.keystroke.key == "tab"
-                        && !mods.control
-                        && !mods.alt
-                        && !mods.platform
-                        && !mods.shift
+                        && ui::is_tab_navigation_key(&event.keystroke)
+                        && !event.keystroke.modifiers.shift
                         && focus.is_focused(window)
                         && let Some(command) = command.upgrade()
                         && let Some(suggestion) =

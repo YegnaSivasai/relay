@@ -36,6 +36,24 @@ fn login_field(editor: &LoginEditor, label: &'static str, index: usize, cx: &App
 }
 
 impl Workspace {
+    fn login_advanced_button(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        cx: &Context<Self>,
+    ) -> Button {
+        ui::button(id)
+            .track_focus(&self.profiles_advanced_focus)
+            .ghost()
+            .label(label)
+            .on_click(cx.listener(|view, _, _, cx| {
+                if let Some(editor) = &mut view.login_editor {
+                    editor.advanced = !editor.advanced;
+                    cx.notify();
+                }
+            }))
+    }
+
     fn ec2_key_form(&self, editor: &LoginEditor, cx: &mut Context<Self>) -> impl IntoElement {
         let username = editor.fields[2].clone();
         let selected = username.read(cx).value().to_string();
@@ -113,22 +131,15 @@ impl Workspace {
                 "Unlock the selected private key.",
                 &editor.passphrase,
             ))
-            .child(
-                ui::button("ec2-advanced")
-                    .track_focus(&self.profiles_advanced_focus)
-                    .ghost()
-                    .label(if editor.advanced {
-                        "▾ Advanced"
-                    } else {
-                        "▸ Advanced"
-                    })
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        if let Some(editor) = &mut view.login_editor {
-                            editor.advanced = !editor.advanced;
-                            cx.notify();
-                        }
-                    })),
-            );
+            .child(self.login_advanced_button(
+                "ec2-advanced",
+                if editor.advanced {
+                    "▾ Advanced"
+                } else {
+                    "▸ Advanced"
+                },
+                cx,
+            ));
         if editor.advanced {
             form = form.child(ui::setting_row(
                 cx,
@@ -429,22 +440,15 @@ cx,
 ui::preference_control(ui::input(&editor.password).aria_label("SSH password")),
 ));
             }
-            drawer = drawer.child(
-                ui::button("ssh-login-advanced")
-                    .track_focus(&self.profiles_advanced_focus)
-                    .ghost()
-                    .label(if editor.advanced {
-                        "Hide advanced settings"
-                    } else {
-                        "Advanced settings"
-                    })
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        if let Some(editor) = &mut view.login_editor {
-                            editor.advanced = !editor.advanced;
-                            cx.notify();
-                        }
-                    })),
-            );
+            drawer = drawer.child(self.login_advanced_button(
+                "ssh-login-advanced",
+                if editor.advanced {
+                    "Hide advanced settings"
+                } else {
+                    "Advanced settings"
+                },
+                cx,
+            ));
             if editor.advanced {
                 drawer = drawer.child(login_field(editor, LOGIN_FIELDS[4], 4, cx));
                 if editor.has_existing_private_key() {

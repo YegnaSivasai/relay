@@ -263,9 +263,6 @@ pub(crate) fn save_settings_sidebar_width(
     path: &std::path::Path,
     width: Pixels,
 ) -> gpui_kit::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     write_json(path, &f32::from(width))
 }
 
@@ -306,20 +303,13 @@ pub(crate) fn write_json(
 }
 
 fn atomic_write(path: &Path, state: &impl serde::Serialize) -> gpui_kit::Result<()> {
-    let parent = path
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| std::path::Path::new("."));
-    let mut file = tempfile::NamedTempFile::new_in(parent)?;
-    {
+    storage::replace_file(path, |file| {
         use std::io::{BufWriter, Write};
-        let mut writer = BufWriter::new(file.as_file_mut());
+        let mut writer = BufWriter::new(file);
         serde_json::to_writer_pretty(&mut writer, state)?;
         writer.flush()?;
-    }
-    file.as_file().sync_all()?;
-    file.persist(path)?;
-    Ok(())
+        Ok(())
+    })
 }
 
 #[cfg(test)]

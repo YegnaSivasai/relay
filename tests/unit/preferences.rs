@@ -128,3 +128,26 @@ fn recovery_preserves_damage_and_rejects_invalid_or_stale_backups() -> gpui_kit:
     }
     Ok(())
 }
+
+#[test]
+fn first_preference_write_creates_the_profile_and_uses_the_expected_document()
+-> gpui_kit::Result<()> {
+    let root = tempfile::tempdir()?;
+    for (name, document) in [
+        ("command-tabs.json", "state.json"),
+        ("wave-settings.json", "settings.json"),
+        (super::SETTINGS_SIDEBAR_PREFERENCE, "state.json"),
+        ("quick-switcher.json", "settings.json"),
+    ] {
+        let directory = root.path().join(name).join("profile");
+        let path = directory.join(name);
+        write_json(&path, &42)?;
+        assert_eq!(read_json::<u32>(&path)?, 42);
+        assert_eq!(
+            load_document(&directory.join(document))?[name.trim_end_matches(".json")],
+            json!(42)
+        );
+        assert!(!path.exists());
+    }
+    Ok(())
+}

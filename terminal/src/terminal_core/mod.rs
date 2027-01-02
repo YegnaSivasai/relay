@@ -292,17 +292,6 @@ fn native_error(error: impl std::fmt::Display) -> anyhow::Error {
     anyhow!(error.to_string())
 }
 impl Session {
-    pub fn open(
-        executable: String,
-        args: Vec<String>,
-        cwd: String,
-        size: Size,
-        history: u32,
-        environment: Option<HashMap<String, String>>,
-    ) -> Result<Self> {
-        Self::open_with_transcript(executable, args, cwd, size, history, environment, None)
-    }
-
     pub fn open_with_transcript(
         executable: String,
         args: Vec<String>,
