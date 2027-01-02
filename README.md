@@ -6,11 +6,11 @@ Relay uses ConPTY on Windows x64 and supports local shells, SSH connections, and
 
 ## Run the Windows release
 
-Download the Windows executable for your processor (x64 or ARM64) from the [Relay releases page](https://github.com/YegnaSivasai/relay/releases) and open it. Use **Settings > Connections** to add an SSH login.
+Download the Windows executable for your processor (x64 or ARM64) from the [Relay releases page](https://github.com/YegnaSivasai/relay/releases) and open it. Use **Settings > SSH** to add an SSH login.
 
 ### Open a folder from File Explorer
 
-In Relay, select **Settings > Windows integration > Open with Relay in File Explorer** to enable the context menu for your Windows account. You can do this from the downloaded executable without administrator privileges.
+In Relay, select **Settings > General > Open with Relay in File Explorer** to enable the context menu for your Windows account. You can do this from the downloaded executable without administrator privileges.
 
 Right-click a folder or an empty area inside it to open a local shell there. In Windows 11, the entry is under **Show more options**. Select the setting again to remove the entry. If you move the executable, open it from its new location and enable the setting again.
 
