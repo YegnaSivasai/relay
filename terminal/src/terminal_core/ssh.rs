@@ -17,7 +17,7 @@ use tokio::{
     io::copy_bidirectional,
     net::TcpStream,
     runtime::Runtime,
-    sync::{Semaphore, watch},
+    sync::{OwnedSemaphorePermit, Semaphore, watch},
     time::timeout,
 };
 
@@ -48,6 +48,9 @@ pub use outbound::{OutboundProxy, ProxyAuthentication, ProxyKind};
 pub use proxy_command::ProxyCommand;
 use session_forwarding::SessionForwarding;
 pub use session_forwarding::X11Options;
+
+#[cfg(test)]
+pub(crate) use tests::loopback_keys;
 
 #[cfg(test)]
 #[path = "../../../tests/unit/ssh.rs"]
@@ -133,6 +136,36 @@ struct Handler {
     capacity: Arc<Semaphore>,
 }
 
+impl Handler {
+    fn forwarding_permit(&self, enabled: bool) -> Result<OwnedSemaphorePermit, ChannelOpenFailure> {
+        if !self.session_forwarding.active() || !enabled || *self.cancellation.borrow() {
+            return Err(ChannelOpenFailure::AdministrativelyProhibited);
+        }
+        self.capacity
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| ChannelOpenFailure::ResourceShortage)
+    }
+
+    async fn accept_forwarding(
+        &self,
+        enabled: bool,
+        reply: client::ChannelOpenHandle,
+    ) -> Option<(OwnedSemaphorePermit, watch::Receiver<bool>)> {
+        match self.forwarding_permit(enabled) {
+            Ok(permit) => {
+                let cancel = self.cancellation.clone();
+                reply.accept().await;
+                Some((permit, cancel))
+            }
+            Err(reason) => {
+                reply.reject(reason).await;
+                None
+            }
+        }
+    }
+}
+
 impl client::Handler for Handler {
     type Error = anyhow::Error;
 
@@ -150,19 +183,10 @@ impl client::Handler for Handler {
         _: &mut client::Session,
     ) -> Result<()> {
         let config = &self.session_forwarding;
-        if !config.active() || !config.agent || *self.cancellation.borrow() {
-            reply
-                .reject(ChannelOpenFailure::AdministrativelyProhibited)
-                .await;
-            return Ok(());
-        }
-        let Ok(permit) = self.capacity.clone().try_acquire_owned() else {
-            reply.reject(ChannelOpenFailure::ResourceShortage).await;
+        let Some((permit, mut cancel)) = self.accept_forwarding(config.agent, reply).await else {
             return Ok(());
         };
-        let mut cancel = self.cancellation.clone();
         let pageant = config.pageant;
-        reply.accept().await;
         tokio::spawn(async move {
             let _permit = permit;
             tokio::select! {
@@ -182,18 +206,10 @@ impl client::Handler for Handler {
         _: &mut client::Session,
     ) -> Result<()> {
         let config = self.session_forwarding.clone();
-        if !config.active() || config.x11.is_none() || *self.cancellation.borrow() {
-            reply
-                .reject(ChannelOpenFailure::AdministrativelyProhibited)
-                .await;
-            return Ok(());
-        }
-        let Ok(permit) = self.capacity.clone().try_acquire_owned() else {
-            reply.reject(ChannelOpenFailure::ResourceShortage).await;
+        let Some((permit, mut cancel)) = self.accept_forwarding(config.x11.is_some(), reply).await
+        else {
             return Ok(());
         };
-        let mut cancel = self.cancellation.clone();
-        reply.accept().await;
         tokio::spawn(async move {
             let _permit = permit;
             if let Some(x11) = &config.x11 {
@@ -961,10 +977,17 @@ impl SshConnection {
         Ok(SftpSession::new(channel.into_stream()).await?)
     }
 
-    async fn transfer_session(&self, progress: &TransferProgress) -> Result<SftpSession> {
-        progress
+    async fn with_transfer_session(
+        &self,
+        progress: &TransferProgress,
+        transfer: impl AsyncFnOnce(&SftpSession) -> Result<u64>,
+    ) -> Result<u64> {
+        let session = progress
             .interruptible(async { timeout(DEADLINE, self.sftp()).await? })
-            .await
+            .await?;
+        let result = transfer(&session).await;
+        let _ = timeout(Duration::from_secs(2), session.close()).await;
+        result
     }
 
     pub fn download_directory_with_progress(
@@ -975,11 +998,10 @@ impl SshConnection {
         progress: &TransferProgress,
     ) -> Result<u64> {
         runtime()?.block_on(async {
-            let session = self.transfer_session(progress).await?;
-            let result =
-                sftp_transfer::download_tree(&session, parent, name, local, progress).await;
-            let _ = timeout(Duration::from_secs(2), session.close()).await;
-            result
+            self.with_transfer_session(progress, async |session| {
+                sftp_transfer::download_tree(session, parent, name, local, progress).await
+            })
+            .await
         })
     }
 
@@ -990,14 +1012,11 @@ impl SshConnection {
         progress: &TransferProgress,
     ) -> Result<u64> {
         runtime()?.block_on(async {
-            let session = self.transfer_session(progress).await?;
-            let result = async {
-                let directory = transfer_directory(&session, directory, progress).await?;
-                sftp_transfer::upload_tree(&session, source, &directory, progress).await
-            }
-            .await;
-            let _ = timeout(Duration::from_secs(2), session.close()).await;
-            result
+            self.with_transfer_session(progress, async |session| {
+                let directory = transfer_directory(session, directory, progress).await?;
+                sftp_transfer::upload_tree(session, source, &directory, progress).await
+            })
+            .await
         })
     }
 
@@ -1008,8 +1027,7 @@ impl SshConnection {
         progress: &TransferProgress,
     ) -> Result<u64> {
         runtime()?.block_on(async {
-            let sftp = self.transfer_session(progress).await?;
-            let result = async {
+            self.with_transfer_session(progress, async |sftp| {
                 let size = progress
                     .interruptible(async {
                         Ok(sftp
@@ -1020,7 +1038,7 @@ impl SshConnection {
                     })
                     .await?;
                 sftp_transfer::download_file(
-                    &sftp,
+                    sftp,
                     &remote,
                     size,
                     &destination,
@@ -1028,10 +1046,8 @@ impl SshConnection {
                     progress,
                 )
                 .await
-            }
-            .await;
-            let _ = timeout(Duration::from_secs(2), sftp.close()).await;
-            result
+            })
+            .await
         })
     }
 
@@ -1048,12 +1064,11 @@ impl SshConnection {
         runtime()?.block_on(async {
             progress.check_cancelled()?;
             let source = tokio::fs::File::open(source).await?;
-            let sftp = self.transfer_session(progress).await?;
-            let result = async {
-                let directory = transfer_directory(&sftp, directory, progress).await?;
+            self.with_transfer_session(progress, async |sftp| {
+                let directory = transfer_directory(sftp, directory, progress).await?;
                 let remote = remote_child(&directory, file_name)?;
                 sftp_transfer::upload_file(
-                    &sftp,
+                    sftp,
                     &directory,
                     &remote,
                     source,
@@ -1061,10 +1076,8 @@ impl SshConnection {
                     progress,
                 )
                 .await
-            }
-            .await;
-            let _ = timeout(Duration::from_secs(2), sftp.close()).await;
-            result
+            })
+            .await
         })
     }
 }

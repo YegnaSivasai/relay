@@ -1,6 +1,55 @@
 use super::*;
 use crate::panel_layout;
 
+pub(crate) fn click_at(
+    window: &mut Window,
+    cx: &mut App,
+    position: Point<Pixels>,
+    click_count: usize,
+) {
+    for event in [
+        PlatformInput::MouseDown(MouseDownEvent {
+            position,
+            click_count,
+            ..Default::default()
+        }),
+        PlatformInput::MouseUp(MouseUpEvent {
+            position,
+            click_count,
+            ..Default::default()
+        }),
+    ] {
+        window.dispatch_event(event, cx);
+    }
+}
+
+pub(crate) fn key_down(window: &mut Window, cx: &mut App, keystroke: Keystroke) {
+    window.dispatch_event(
+        PlatformInput::KeyDown(KeyDownEvent {
+            keystroke,
+            is_held: false,
+            prefer_character_input: false,
+        }),
+        cx,
+    );
+}
+
+pub(crate) fn track_control<P: Global>(
+    element: Div,
+    child: usize,
+    cx: &App,
+    record: impl Fn(&P, Option<Bounds<Pixels>>) + 'static,
+) -> Div {
+    if !cx.has_global::<P>() {
+        return element;
+    }
+    element.on_children_prepainted(move |bounds, _, cx| {
+        if let Some(probe) = cx.try_global::<P>() {
+            record(probe, bounds.get(child).copied());
+        }
+    })
+}
+
 #[cfg(windows)]
 #[path = "screen.rs"]
 mod screen;

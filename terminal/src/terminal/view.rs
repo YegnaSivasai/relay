@@ -709,14 +709,7 @@ impl TerminalView {
                                         browser.shell_directory_changed(path, cx)
                                     });
                                 }
-                                // A pending dirty frame already covers this output burst.
-                                // Hidden panes do not render, so avoid repeatedly waking them.
-                                if !view.snapshot_dirty {
-                                    view.snapshot_dirty = true;
-                                    if view.snapshot_task.is_none() {
-                                        cx.notify();
-                                    }
-                                }
+                                view.mark_snapshot_dirty(cx);
                             })
                             .is_err()
                         {
@@ -749,14 +742,7 @@ impl TerminalView {
                     while scrolled.recv().await.is_ok() {
                         if view
                             .update(cx, |view, cx| {
-                                // A pending dirty frame already covers this output burst.
-                                // Hidden panes do not render, so avoid repeatedly waking them.
-                                if !view.snapshot_dirty {
-                                    view.snapshot_dirty = true;
-                                    if view.snapshot_task.is_none() {
-                                        cx.notify();
-                                    }
-                                }
+                                view.mark_snapshot_dirty(cx);
                             })
                             .is_err()
                         {
@@ -1088,6 +1074,16 @@ impl TerminalView {
             self.request_snapshot(cx);
         }
         cx.notify();
+    }
+
+    fn mark_snapshot_dirty(&mut self, cx: &mut Context<Self>) {
+        // Hidden panes stay dirty until rendered. An in-flight snapshot already schedules a redraw.
+        if !self.snapshot_dirty {
+            self.snapshot_dirty = true;
+            if self.snapshot_task.is_none() {
+                cx.notify();
+            }
+        }
     }
 
     fn request_snapshot(&mut self, cx: &mut Context<Self>) {
@@ -1454,7 +1450,7 @@ impl TerminalView {
         });
         let focus = state.focus_handle(cx);
         self.readout = Some(state);
-        window.on_next_frame(move |window, cx| focus.focus(window, cx));
+        ui::focus_next_frame(window, focus);
         cx.notify();
     }
 
@@ -2797,8 +2793,7 @@ impl Render for TerminalView {
                                         start_x: Cell::new(px(0.)),
                                     },
                                     |drag, _, window, cx| {
-                                        drag.start_x.set(window.mouse_position().x);
-                                        cx.new(|_| drag.clone())
+                                        ui::start_horizontal_drag(drag, &drag.start_x, window, cx)
                                     },
                                 ),
                         ),

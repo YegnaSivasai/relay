@@ -439,6 +439,21 @@ impl Workspace {
         cx.notify();
     }
 
+    fn append_tab(&mut self, tab: WorkspaceTab, cx: &App) {
+        self.tabs.push(tab);
+        self.new_tab_ripple = appearance::TabAnimation::motion_allowed(cx).then(Instant::now);
+    }
+
+    pub(crate) fn append_and_select_tab(
+        &mut self,
+        tab: WorkspaceTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.append_tab(tab, cx);
+        self.select_tab(self.tabs.len() - 1, window, cx);
+    }
+
     /// Adds a broadcast or forwarding tab next to the others and switches to it.
     pub(crate) fn open_tool_tab(
         &mut self,
@@ -449,9 +464,7 @@ impl Workspace {
         if let Some(current) = self.tabs.get(self.active) {
             self.tool_returns.insert(tab.id(), current.id());
         }
-        self.tabs.push(tab);
-        self.new_tab_ripple = appearance::TabAnimation::motion_allowed(cx).then(Instant::now);
-        self.select_tab(self.tabs.len() - 1, window, cx);
+        self.append_and_select_tab(tab, window, cx);
     }
 
     pub(crate) fn move_tab(
@@ -729,13 +742,15 @@ impl Workspace {
         dock.update(cx, |dock, cx| dock.set_center(layout, window, cx));
         self.close_active_health(cx);
         self.active = self.tabs.len();
-        self.tabs.push(WorkspaceTab::Terminal(Box::new(TerminalTab {
-            dock,
-            profile,
-            last_focus: Some(focus.clone()),
-            organization: TabOrganization::default(),
-        })));
-        self.new_tab_ripple = appearance::TabAnimation::motion_allowed(cx).then(Instant::now);
+        self.append_tab(
+            WorkspaceTab::Terminal(Box::new(TerminalTab {
+                dock,
+                profile,
+                last_focus: Some(focus.clone()),
+                organization: TabOrganization::default(),
+            })),
+            cx,
+        );
         self.reveal_active_tab();
         focus.focus(window, cx);
         cx.notify();

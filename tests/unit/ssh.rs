@@ -1,5 +1,13 @@
 use super::*;
 
+pub(crate) fn loopback_keys(path: &Path) -> Result<(PrivateKey, PrivateKey, String)> {
+    let host = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)?;
+    let pin = host.public_key().fingerprint(HashAlg::Sha256).to_string();
+    let identity = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)?;
+    std::fs::write(path, identity.to_openssh(Default::default())?.as_bytes())?;
+    Ok((host, identity, pin))
+}
+
 #[test]
 fn ssh_pool_reuses_live_slots_and_bounds_expired_entries() {
     let mut pool = ConnectionPool::default();
@@ -722,18 +730,9 @@ impl SftpHandler for FileServer {
 
 #[test]
 fn loopback_ssh_shell_forwards_and_sftp() -> Result<()> {
-    let identity = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)?;
-    let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)?;
-    let fingerprint = host_key
-        .public_key()
-        .fingerprint(HashAlg::Sha256)
-        .to_string();
     let directory = tempfile::tempdir()?;
     let identity_path = directory.path().join("identity");
-    std::fs::write(
-        &identity_path,
-        identity.to_openssh(Default::default())?.as_bytes(),
-    )?;
+    let (host_key, identity, fingerprint) = loopback_keys(&identity_path)?;
     let files = Arc::new(Mutex::new(HashMap::from([(
         "/files/demo.txt".into(),
         b"fixture".to_vec(),
@@ -1451,6 +1450,49 @@ fn loopback_ssh_shell_forwards_and_sftp() -> Result<()> {
         thread::sleep(Duration::from_millis(5));
     }
     server.abort();
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn forwarding_checks_permissions_and_cancellation_before_capacity() -> Result<()> {
+    let (cancel, cancellation) = watch::channel(false);
+    let handler = Handler {
+        session_forwarding: SessionForwarding::new(&loopback_options(
+            22,
+            String::new(),
+            PathBuf::new(),
+        ))?,
+        trust: HostTrust::Pin(String::new()),
+        host_prompts: None,
+        remote: forwarding::RemoteRoutes::default(),
+        cancellation,
+        capacity: Arc::new(Semaphore::new(1)),
+    };
+    let denied = || {
+        assert!(matches!(
+            handler.forwarding_permit(true),
+            Err(ChannelOpenFailure::AdministrativelyProhibited)
+        ))
+    };
+    denied();
+    handler
+        .session_forwarding
+        .requested
+        .store(true, std::sync::atomic::Ordering::Release);
+    assert!(matches!(
+        handler.forwarding_permit(false),
+        Err(ChannelOpenFailure::AdministrativelyProhibited)
+    ));
+    let permit = handler.forwarding_permit(true).unwrap();
+    assert!(matches!(
+        handler.forwarding_permit(true),
+        Err(ChannelOpenFailure::ResourceShortage)
+    ));
+    cancel.send(true)?;
+    denied();
+    drop(permit);
+    assert_eq!(handler.capacity.available_permits(), 1);
     Ok(())
 }
 

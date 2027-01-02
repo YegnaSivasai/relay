@@ -129,20 +129,7 @@ async fn click_library_row(count: usize, cx: &mut AsyncWindowContext) -> anyhow:
             .point
             .get()
             .ok_or_else(|| anyhow::anyhow!("Missing command library row"))?;
-        for event in [
-            PlatformInput::MouseDown(MouseDownEvent {
-                position,
-                click_count: count,
-                ..Default::default()
-            }),
-            PlatformInput::MouseUp(MouseUpEvent {
-                position,
-                click_count: count,
-                ..Default::default()
-            }),
-        ] {
-            window.dispatch_event(event, cx);
-        }
+        crate::workspace_smoke::click_at(window, cx, position, count);
         Ok::<_, anyhow::Error>(())
     })??;
     crate::workspace_smoke::painted(cx).await
@@ -1137,20 +1124,7 @@ impl TerminalView {
                 .docker
                 .get()
                 .ok_or_else(|| anyhow::anyhow!("Docker tab not painted"))?;
-            for event in [
-                PlatformInput::MouseDown(MouseDownEvent {
-                    position,
-                    click_count: 1,
-                    ..Default::default()
-                }),
-                PlatformInput::MouseUp(MouseUpEvent {
-                    position,
-                    click_count: 1,
-                    ..Default::default()
-                }),
-            ] {
-                window.dispatch_event(event, cx);
-            }
+            crate::workspace_smoke::click_at(window, cx, position, 1);
             Ok::<_, anyhow::Error>(())
         })??;
         crate::workspace_smoke::painted(cx).await?;
@@ -1165,14 +1139,7 @@ impl TerminalView {
                     .docker_selected(),
                 "Docker tab click failed"
             );
-            window.dispatch_event(
-                PlatformInput::KeyDown(KeyDownEvent {
-                    keystroke: Keystroke::parse("escape").unwrap(),
-                    is_held: false,
-                    prefer_character_input: false,
-                }),
-                cx,
-            );
+            crate::workspace_smoke::key_down(window, cx, Keystroke::parse("escape").unwrap());
             Ok::<_, anyhow::Error>(())
         })??;
         crate::workspace_smoke::painted(cx).await?;
@@ -1303,14 +1270,7 @@ fn type_letters(
             if key != "enter" {
                 keystroke.key_char = Some(key.to_owned());
             }
-            window.dispatch_event(
-                PlatformInput::KeyDown(KeyDownEvent {
-                    keystroke,
-                    is_held: false,
-                    prefer_character_input: false,
-                }),
-                cx,
-            );
+            crate::workspace_smoke::key_down(window, cx, keystroke);
         }
     })
 }
