@@ -2603,9 +2603,6 @@ impl Render for TerminalView {
                         .children(handles),
                 );
         }
-        if let Some(panel) = self.command_panel(cx) {
-            pane = pane.child(panel);
-        }
         let root = crate::workspace_smoke::track_terminal(div(), cx.entity_id(), cx);
         let focused = self.contains_pane_focus(window, cx) || self.pane_menu_open;
         pane_smoke::record_focus(cx.entity_id(), focused, cx);

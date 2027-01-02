@@ -67,7 +67,7 @@ pub(super) fn check() -> Result<Option<Update>> {
         "Accept: application/vnd.github+json",
         "https://api.github.com/repos/YegnaSivasai/relay/releases/latest",
     ]);
-    let response = capture(command, None)?;
+    let response = capture(command, None, None)?;
     compare(&response, installed_version(), architecture())
 }
 

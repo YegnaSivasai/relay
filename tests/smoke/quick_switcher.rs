@@ -72,8 +72,15 @@ pub(crate) async fn verify(
     workspace_smoke::painted(cx).await?;
     open(cx).await?;
     search(cx, "open command library").await?;
+    cx.update(|_, cx| crate::panel_layout::begin(cx))?;
     connections_smoke::press(cx, &["enter"]).await?;
     workspace_smoke::painted(cx).await?;
+    cx.update(|_, cx| {
+        crate::panel_layout::require(
+            cx,
+            crate::panel_layout::Part::SettingsPage("Command library"),
+        )
+    })??;
     anyhow::ensure!(
         cx.update(|window, cx| !window.has_active_dialog(cx))?,
         "Command library missing from Settings switcher"

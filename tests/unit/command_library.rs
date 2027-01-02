@@ -152,3 +152,15 @@ fn command_search_reuses_buffer_without_leaking_previous_matches() {
         1
     );
 }
+
+#[test]
+fn library_repeated_parameters_respect_the_expanded_command_limit() {
+    assert_eq!(
+        expand("echo {{value}} {{value}}", |_| Some("a")).unwrap(),
+        "echo a a"
+    );
+    let template = "{{value}}".repeat(500);
+    let value = "x".repeat(200);
+    assert!(expand(&template, |_| Some(&value)).is_err());
+    assert!(expand("echo {{value}}", |_| Some("foo\nbar")).is_err());
+}

@@ -15,7 +15,7 @@ enum Destination {
 }
 
 #[derive(Clone, Copy)]
-enum SwitcherAction {
+pub(crate) enum SwitcherAction {
     CommandLibrary,
     Kubernetes,
     SaveWorkspace,
@@ -25,7 +25,7 @@ enum SwitcherAction {
 }
 
 impl SwitcherAction {
-    const ALL: [Self; 6] = [
+    pub(crate) const ALL: [Self; 6] = [
         Self::CommandLibrary,
         Self::Kubernetes,
         Self::KubernetesForwards,
@@ -34,7 +34,7 @@ impl SwitcherAction {
         Self::Tunnels,
     ];
 
-    fn key(self) -> &'static str {
+    pub(crate) fn key(self) -> &'static str {
         match self {
             Self::CommandLibrary => "commands",
             Self::Kubernetes => "kubernetes",
@@ -64,38 +64,32 @@ impl SwitcherAction {
         }
     }
 
+    pub(crate) fn title(self) -> &'static str {
+        match self {
+            Self::CommandLibrary => "Open command library",
+            Self::Kubernetes => "Open Kubernetes dashboard",
+            Self::KubernetesForwards => "Open Kubernetes port forwarding",
+            Self::Broadcast => "Open SSH broadcast",
+            Self::Tunnels => "Open SSH tunnels",
+            Self::SaveWorkspace => "Save workspace",
+        }
+    }
+
     fn entry(self) -> Entry {
-        let (title, keywords, icon) = match self {
-            Self::CommandLibrary => (
-                "Open command library",
-                "snippets history",
-                IconName::BookOpen,
-            ),
-            Self::Kubernetes => (
-                "Open Kubernetes dashboard",
-                "kubectl clusters",
-                IconName::LayoutDashboard,
-            ),
-            Self::KubernetesForwards => (
-                "Open Kubernetes port forwarding",
-                "kubectl service pod forwards",
-                IconName::LayoutDashboard,
-            ),
-            Self::Broadcast => (
-                "Open SSH broadcast",
-                "broadcasting send command",
-                IconName::HardDrive,
-            ),
+        let (keywords, icon) = match self {
+            Self::CommandLibrary => ("snippets history", IconName::BookOpen),
+            Self::Kubernetes => ("kubectl clusters", IconName::LayoutDashboard),
+            Self::KubernetesForwards => ("kubectl service pod forwards", IconName::LayoutDashboard),
+            Self::Broadcast => ("broadcasting send command", IconName::HardDrive),
             Self::Tunnels => (
-                "Open SSH tunnels",
                 "tunneling port forwarding local remote socks",
                 IconName::HardDrive,
             ),
-            Self::SaveWorkspace => ("Save workspace", "layout", IconName::HardDrive),
+            Self::SaveWorkspace => ("layout", IconName::HardDrive),
         };
         Entry::new(
             Destination::Action(self),
-            title,
+            self.title(),
             "Action",
             keywords,
             Icon::new(icon),

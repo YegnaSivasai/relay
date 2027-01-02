@@ -40,7 +40,7 @@ pub(super) struct Toolbox {
     schedule: Entity<InputState>,
     command: Entity<InputState>,
     results: HashMap<Tool, SharedString>,
-    pending: Option<Tool>,
+    pending: Option<(Tool, Option<tokio::sync::oneshot::Sender<()>>)>,
 }
 
 impl Toolbox {
@@ -96,15 +96,16 @@ impl Toolbox {
     fn start(
         &mut self,
         tool: Tool,
-        run: impl FnOnce() -> anyhow::Result<String> + Send + 'static,
+        run: impl FnOnce(tokio::sync::oneshot::Receiver<()>) -> anyhow::Result<String> + Send + 'static,
         cx: &mut Context<Self>,
     ) {
         if self.pending.is_some() {
             return;
         }
-        self.pending = Some(tool);
+        let (cancel, signal) = tokio::sync::oneshot::channel();
+        self.pending = Some((tool, Some(cancel)));
         self.results.remove(&tool);
-        let work = cx.background_executor().spawn(async move { run() });
+        let work = cx.background_executor().spawn(async move { run(signal) });
         cx.spawn(async move |toolbox, cx| {
             let result = work.await;
             let _ = toolbox.update(cx, |toolbox, cx| {
@@ -155,7 +156,7 @@ impl Toolbox {
                             let host = view.host.read(cx).value();
                             view.start(
                                 Tool::Network,
-                                move || network::diagnostic(&host, trace),
+                                move |cancel| network::diagnostic(&host, trace, Some(cancel)),
                                 cx,
                             );
                         }))
@@ -262,7 +263,11 @@ impl Toolbox {
                             .label("Send")
                             .disabled(self.pending.is_some())
                             .on_click(cx.listener(|view, _, _, cx| match view.request(cx) {
-                                Ok(request) => view.start(Tool::Api, move || request.send(), cx),
+                                Ok(request) => view.start(
+                                    Tool::Api,
+                                    move |cancel| request.send(Some(cancel)),
+                                    cx,
+                                ),
                                 Err(error) => view.result(Tool::Api, Err(error), cx),
                             })),
                     )
@@ -371,8 +376,25 @@ impl Render for Toolbox {
                 Part::SettingsStack(self.tool.label()),
                 cx,
             ))
-            .when(self.pending == Some(self.tool), |panel| {
-                panel.child(ui::helper(cx).child("Running…"))
+            .when_some(self.pending.as_ref(), |panel, (tool, cancel)| {
+                panel.child(
+                    ui::toolbar(cx)
+                        .child(ui::helper(cx).child(format!("Running {}…", tool.label())))
+                        .child(
+                            ui::button("cancel-tool")
+                                .outline()
+                                .label("Cancel")
+                                .disabled(cancel.is_none())
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    if let Some((_, cancel)) = &mut view.pending
+                                        && let Some(cancel) = cancel.take()
+                                    {
+                                        let _ = cancel.send(());
+                                        cx.notify();
+                                    }
+                                })),
+                        ),
+                )
             })
             .when_some(self.results.get(&self.tool).cloned(), |panel, result| {
                 let copied = result.clone();

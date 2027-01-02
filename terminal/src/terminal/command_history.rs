@@ -207,11 +207,6 @@ impl State {
     pub fn timestamp(&self, command: &str) -> Option<&String> {
         self.timestamps.get(command)
     }
-
-    pub fn remove(&mut self, command: &str) {
-        self.entries.retain(|s| s != command);
-        self.timestamps.remove(command);
-    }
 }
 
 enum Action {

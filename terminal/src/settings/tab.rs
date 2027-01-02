@@ -9,6 +9,7 @@ use super::{
 use crate::appearance::TerminalTheme;
 use crate::panel_layout::{self, Part};
 use crate::ui::RelayStyle as _;
+use crate::workspace::quick_switcher::SwitcherAction;
 use crate::*;
 use gpui_kit::base::Selectable as _;
 
@@ -17,9 +18,8 @@ pub(crate) mod smoke;
 
 pub(crate) const ABOUT_ICON_SIZE: Pixels = px(64.);
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Category {
-    #[default]
     General,
     Ssh,
     CommandLibrary,
@@ -60,7 +60,7 @@ impl Category {
         }
     }
 
-    fn label(self) -> &'static str {
+    const fn label(self) -> &'static str {
         match self {
             Self::General => "General",
             Self::Ssh => "SSH",
@@ -73,6 +73,10 @@ impl Category {
             Self::Tool(tool) => tool.label(),
             Self::About => "About Relay",
         }
+    }
+
+    const fn search_entry(self, keywords: &'static str) -> (Self, &'static str, &'static str) {
+        (self, self.label(), keywords)
     }
 }
 
@@ -189,47 +193,16 @@ const OPTIONS: &[(Category, &str, &str)] = &[
         "SSH auto-reconnect",
         "ssh keepalive keep-alive interval keep alive idle timeout attempts retries missed probes",
     ),
-    (
-        Category::CommandLibrary,
-        "Command library",
-        "saved recent snippets templates docker git linux windows shell",
-    ),
-    (Category::Broadcast, "Broadcast", "send command"),
-    (
-        Category::Tool(Tool::Network),
-        Tool::Network.label(),
-        "host diagnostics latency route",
-    ),
-    (
-        Category::Tool(Tool::Subnet),
-        Tool::Subnet.label(),
-        "ipv4 cidr netmask network",
-    ),
-    (
-        Category::Tool(Tool::Api),
-        Tool::Api.label(),
-        "http https curl request",
-    ),
-    (
-        Category::Tool(Tool::Cron),
-        Tool::Cron.label(),
-        "crontab schedule next runs",
-    ),
-    (
-        Category::SshTunnels,
-        "Tunnels",
-        "port forwards remote host local port",
-    ),
-    (
-        Category::KubernetesDashboard,
-        "Dashboard",
-        "k8s open dashboard clusters kubectl",
-    ),
-    (
-        Category::KubernetesForwards,
-        "Port forwarding",
-        "k8s port forwards service local port",
-    ),
+    Category::CommandLibrary
+        .search_entry("saved recent snippets templates docker git linux windows shell"),
+    Category::Broadcast.search_entry("send command"),
+    Category::Tool(Tool::Network).search_entry("host diagnostics latency route"),
+    Category::Tool(Tool::Subnet).search_entry("ipv4 cidr netmask network"),
+    Category::Tool(Tool::Api).search_entry("http https curl request"),
+    Category::Tool(Tool::Cron).search_entry("crontab schedule next runs"),
+    Category::SshTunnels.search_entry("port forwards remote host local port"),
+    Category::KubernetesDashboard.search_entry("k8s open dashboard clusters kubectl"),
+    Category::KubernetesForwards.search_entry("k8s port forwards service local port"),
     (
         Category::General,
         "Record new sessions",
@@ -252,7 +225,15 @@ fn matching_options(query: &str) -> impl Iterator<Item = (Category, &'static str
         std::sync::LazyLock::new(|| {
             OPTIONS
                 .iter()
-                .map(|&(category, label, keywords)| {
+                .copied()
+                .chain(SwitcherAction::ALL.map(|action| {
+                    (
+                        Category::General,
+                        action.title(),
+                        "features quick tab switcher",
+                    )
+                }))
+                .map(|(category, label, keywords)| {
                     let mut text = format!("{} {label} {keywords}", category.section_label());
                     if category == Category::General && label == "Theme" {
                         for theme in TerminalTheme::ALL {
@@ -340,19 +321,11 @@ struct SwitcherFeatures(std::collections::BTreeSet<String>);
 impl Global for SwitcherFeatures {}
 
 const FEATURES_FILE: &str = "quick-switcher.json";
-const SWITCHER_ITEMS: &[(&str, &str)] = &[
-    ("commands", "Open command library"),
-    ("kubernetes", "Open Kubernetes dashboard"),
-    ("kubernetes-forwards", "Open Kubernetes port forwarding"),
-    ("save", "Save workspace"),
-    ("ssh-broadcast", "Open SSH broadcast"),
-    ("ssh-tunnels", "Open SSH tunnels"),
-];
 
 pub(crate) fn smoke_features(cx: &mut App) {
-    let mut keys: std::collections::BTreeSet<String> = SWITCHER_ITEMS
-        .iter()
-        .map(|(key, _)| key.to_string())
+    let mut keys: std::collections::BTreeSet<String> = SwitcherAction::ALL
+        .into_iter()
+        .map(|action| action.key().to_owned())
         .collect();
     keys.insert(QUICK_SWITCHER.into());
     cx.set_global(SwitcherFeatures(keys));
@@ -969,11 +942,7 @@ impl Workspace {
 
     pub(crate) fn open_command_library(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get(self.active).and_then(WorkspaceTab::terminal) else {
-            self.open_settings(window, cx);
-            if let Some(WorkspaceTab::Settings(tab)) = self.tabs.get(self.active) {
-                let tab = tab.clone();
-                self.select_settings_entry(&tab, Category::CommandLibrary, None, window, cx);
-            }
+            self.open_settings_page(Category::CommandLibrary, window, cx);
             return;
         };
         let dock = tab.dock.read(cx);
@@ -993,10 +962,23 @@ impl Workspace {
     }
 
     pub(crate) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(index) = self
-            .tabs
-            .iter()
-            .position(|tab| matches!(tab, WorkspaceTab::Settings(_)))
+        self.open_settings_page(Category::General, window, cx);
+    }
+
+    fn open_settings_page(
+        &mut self,
+        category: Category,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((index, tab)) =
+            self.tabs
+                .iter()
+                .enumerate()
+                .find_map(|(index, tab)| match tab {
+                    WorkspaceTab::Settings(tab) => Some((index, tab.clone())),
+                    _ => None,
+                })
         {
             if let Some(current) = self.tabs.get(self.active)
                 && current.terminal().is_some()
@@ -1005,10 +987,7 @@ impl Workspace {
                     .insert(self.tabs[index].id(), current.id());
             }
             self.select_tab(index, window, cx);
-            if let WorkspaceTab::Settings(tab) = &self.tabs[index] {
-                let tab = tab.clone();
-                self.select_settings_entry(&tab, Category::General, None, window, cx);
-            }
+            self.select_settings_entry(&tab, category, None, window, cx);
             return;
         }
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search settings"));
@@ -1018,7 +997,7 @@ impl Workspace {
             search: search.clone(),
             toolbox: cx.new(|cx| Toolbox::new(window, cx)),
             command_library: cx.new(|cx| CommandLibrary::new(workspace, window, cx)),
-            category: Category::default(),
+            category,
             updates: UpdateStatus::default(),
             focus: cx.focus_handle(),
             motion: cx.new(TabMotionSliders::new),
@@ -1623,19 +1602,31 @@ impl Workspace {
                 ),
                 cx,
             ))
-            .when(feature_enabled(QUICK_SWITCHER, cx), |panel| {
-                panel.children(SWITCHER_ITEMS.iter().map(|&(key, label)| {
-                    preference(
-                        tab,
-                        label,
-                        "Include in the quick tab switcher.",
-                        toggle(label, feature_enabled(key, cx), move |enabled, cx| {
-                            set_feature(key, enabled, cx)
-                        }),
-                        cx,
-                    )
-                }))
-            })
+            .children(
+                SwitcherAction::ALL
+                    .into_iter()
+                    .filter(|action| {
+                        feature_enabled(QUICK_SWITCHER, cx)
+                            || tab.read(cx).jump == Some(action.title())
+                    })
+                    .map(|action| {
+                        let key = action.key();
+                        let label = action.title();
+                        preference(
+                            tab,
+                            label,
+                            if feature_enabled(QUICK_SWITCHER, cx) {
+                                "Include in the quick tab switcher."
+                            } else {
+                                "Enable the quick tab switcher above to use this action."
+                            },
+                            toggle(label, feature_enabled(key, cx), move |enabled, cx| {
+                                set_feature(key, enabled, cx)
+                            }),
+                            cx,
+                        )
+                    }),
+            )
             .child(
                 div()
                     .pt(ui::space::SM)

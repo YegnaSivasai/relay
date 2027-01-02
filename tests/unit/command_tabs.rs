@@ -77,3 +77,35 @@ fn last_library_tab_survives_reopen_and_follows_custom_tab_changes() {
     restored.delete(0).unwrap();
     assert!(restored.restored_section(true) == Section::Saved);
 }
+
+#[test]
+fn saved_command_can_retry_a_failed_tab_assignment() -> anyhow::Result<()> {
+    use super::save_command;
+    let folder = tempfile::tempdir()?;
+    let path = folder.path().join("snippets.json");
+    let tab_path = folder.path().join("tabs.json");
+    let mut tabs = CommandTabs::default();
+    let section = tabs.create("Fixtures")?;
+    for (original, template) in [(None, "echo first"), (Some("echo first"), "echo second")] {
+        let (saved, warning) = save_command(&path, original, template, section, &mut tabs, |_| {
+            anyhow::bail!("Fixture tab write failed")
+        })?;
+        assert!(warning.is_some());
+        assert_eq!(saved, [template]);
+        assert!(tabs.section(template) == section);
+        let (retried, warning) = save_command(
+            &path,
+            Some(template),
+            template,
+            section,
+            &mut tabs,
+            |state| crate::write_json(&tab_path, state),
+        )?;
+        assert!(warning.is_none());
+        assert_eq!(retried, saved);
+        let restored: CommandTabs = crate::read_json(&tab_path)?;
+        assert_eq!(restored.assignments.len(), 1);
+        assert!(restored.section(template) == section);
+    }
+    Ok(())
+}

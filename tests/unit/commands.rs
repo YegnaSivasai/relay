@@ -38,22 +38,21 @@ fn snippet_requires_one_printable_line() {
 }
 
 #[test]
-fn completions_prioritize_saved_and_bound_history() {
-    let mut commands = Commands::default();
+fn inline_completion_follows_recent_history_order_and_bounds_history() {
+    let commands = Commands::default();
     for i in 0..50 {
         commands.history.remember(format!("echo {i}"), false);
     }
     commands.history.remember("echo 45".into(), false);
     assert_eq!(commands.history.read().entries.len(), 30);
     assert_eq!(commands.history.read().entries[0], "echo 45");
-    commands.saved.push("echo 46".into());
     let state = commands.history.read();
-    let matches = commands
-        .matches("echo 4", &state.entries)
-        .collect::<Vec<_>>();
-    assert_eq!(matches.len(), 10);
-    assert_eq!(matches[0].0, "echo 46");
-    assert!(matches[0].1);
+    let saved = ["echo 46".to_owned()];
+    let recent = state.entries.iter().chain(&saved);
+    assert_eq!(
+        super::completion(recent, "echo 4", 40).as_deref(),
+        Some("5")
+    );
 }
 
 #[test]
@@ -93,17 +92,6 @@ fn highlights_log_tokens_without_rewriting_text_or_custom_colors() {
         row.iter().map(|cell| cell.character).collect::<String>(),
         text
     );
-}
-
-#[test]
-fn templates_expand_literally_and_reject_oversized_or_multiline_values() {
-    assert_eq!(
-        super::expand("echo {{value}} {{value}}", "a").as_deref(),
-        Some("echo a a")
-    );
-    assert!(super::expand("echo {{value}}", "").is_none());
-    assert!(super::expand("echo {{value}}", "foo\nbar").is_none());
-    assert!(super::expand("{{value}}".repeat(500).as_str(), &"x".repeat(500)).is_none());
 }
 
 #[test]
@@ -199,29 +187,6 @@ fn learning_only_starts_at_empty_shell_prompts() {
             .collect::<Vec<_>>();
         assert_eq!(super::at_prompt(&cells, text.len()), expected);
     }
-}
-
-#[test]
-fn command_history_prefix_matches_keep_saved_priority_and_skip_duplicates() {
-    let mut commands = Commands::default();
-    commands
-        .saved
-        .extend(["git status".to_owned(), "echo unrelated".to_owned()]);
-    let recent = ["git log", "echo unrelated", "git status", "git diff"].map(String::from);
-    let results: Vec<_> = commands
-        .matches("git ", &recent)
-        .map(|(command, saved)| (command.as_str(), saved))
-        .collect();
-    assert_eq!(
-        results,
-        [
-            ("git status", true),
-            ("git log", false),
-            ("git diff", false)
-        ]
-    );
-    assert_eq!(commands.matches("", &recent).count(), 4);
-    assert!(commands.matches("missing", &recent).next().is_none());
 }
 
 #[test]
