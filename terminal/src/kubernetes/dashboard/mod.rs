@@ -87,6 +87,19 @@ impl Render for KubernetesColumnDrag {
 }
 
 impl KubernetesRun {
+    fn record_column_widths(
+        &self,
+        bounds: &[Bounds<Pixels>],
+        collapsed: &HashSet<String>,
+        widths: &mut HashMap<String, Pixels>,
+    ) {
+        for (row, bounds) in self.rows.iter().zip(bounds) {
+            if !collapsed.contains(&row.context) {
+                widths.insert(row.context.clone(), bounds.size.width);
+            }
+        }
+    }
+
     pub(super) fn check_progress(&self) -> (usize, usize) {
         let finished = self
             .rows

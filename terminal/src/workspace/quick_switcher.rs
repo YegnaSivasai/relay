@@ -1,5 +1,6 @@
 //! Search and open existing workspace destinations from one dialog.
 
+use super::WorkspaceTool;
 use crate::ui::RelayStyle as _;
 use crate::*;
 use gpui_kit::component::{
@@ -17,30 +18,27 @@ enum Destination {
 #[derive(Clone, Copy)]
 pub(crate) enum SwitcherAction {
     CommandLibrary,
-    Kubernetes,
+    Open(WorkspaceTool),
     SaveWorkspace,
-    KubernetesForwards,
-    Broadcast,
-    Tunnels,
 }
 
 impl SwitcherAction {
     pub(crate) const ALL: [Self; 6] = [
         Self::CommandLibrary,
-        Self::Kubernetes,
-        Self::KubernetesForwards,
+        Self::Open(WorkspaceTool::Kubernetes),
+        Self::Open(WorkspaceTool::KubernetesForwards),
         Self::SaveWorkspace,
-        Self::Broadcast,
-        Self::Tunnels,
+        Self::Open(WorkspaceTool::Broadcast),
+        Self::Open(WorkspaceTool::Tunnels),
     ];
 
     pub(crate) fn key(self) -> &'static str {
         match self {
             Self::CommandLibrary => "commands",
-            Self::Kubernetes => "kubernetes",
-            Self::KubernetesForwards => "kubernetes-forwards",
-            Self::Broadcast => "ssh-broadcast",
-            Self::Tunnels => "ssh-tunnels",
+            Self::Open(WorkspaceTool::Kubernetes) => "kubernetes",
+            Self::Open(WorkspaceTool::KubernetesForwards) => "kubernetes-forwards",
+            Self::Open(WorkspaceTool::Broadcast) => "ssh-broadcast",
+            Self::Open(WorkspaceTool::Tunnels) => "ssh-tunnels",
             Self::SaveWorkspace => "save",
         }
     }
@@ -48,29 +46,19 @@ impl SwitcherAction {
     fn available(self, workspace: &Workspace) -> bool {
         match self {
             Self::SaveWorkspace => workspace.layout_path.is_some() && !workspace.saving,
-            Self::CommandLibrary | Self::Kubernetes => true,
+            Self::CommandLibrary | Self::Open(WorkspaceTool::Kubernetes) => true,
             // These commands toggle tabs. Offer only the tab once it exists.
-            Self::Broadcast => !workspace
-                .tabs
-                .iter()
-                .any(|tab| matches!(tab, WorkspaceTab::Broadcast(_))),
-            Self::KubernetesForwards | Self::Tunnels => {
-                let kube = matches!(self, Self::KubernetesForwards);
-                !workspace
-                    .tabs
-                    .iter()
-                    .any(|tab| matches!(tab, WorkspaceTab::Forwards(_, kind) if *kind == kube))
-            }
+            Self::Open(tool) => tool.tab_index(workspace).is_none(),
         }
     }
 
     pub(crate) fn title(self) -> &'static str {
         match self {
             Self::CommandLibrary => "Open command library",
-            Self::Kubernetes => "Open Kubernetes dashboard",
-            Self::KubernetesForwards => "Open Kubernetes port forwarding",
-            Self::Broadcast => "Open SSH broadcast",
-            Self::Tunnels => "Open SSH tunnels",
+            Self::Open(WorkspaceTool::Kubernetes) => "Open Kubernetes dashboard",
+            Self::Open(WorkspaceTool::KubernetesForwards) => "Open Kubernetes port forwarding",
+            Self::Open(WorkspaceTool::Broadcast) => "Open SSH broadcast",
+            Self::Open(WorkspaceTool::Tunnels) => "Open SSH tunnels",
             Self::SaveWorkspace => "Save workspace",
         }
     }
@@ -78,10 +66,16 @@ impl SwitcherAction {
     fn entry(self) -> Entry {
         let (keywords, icon) = match self {
             Self::CommandLibrary => ("snippets history", IconName::BookOpen),
-            Self::Kubernetes => ("kubectl clusters", IconName::LayoutDashboard),
-            Self::KubernetesForwards => ("kubectl service pod forwards", IconName::LayoutDashboard),
-            Self::Broadcast => ("broadcasting send command", IconName::HardDrive),
-            Self::Tunnels => (
+            Self::Open(WorkspaceTool::Kubernetes) => {
+                ("kubectl clusters", IconName::LayoutDashboard)
+            }
+            Self::Open(WorkspaceTool::KubernetesForwards) => {
+                ("kubectl service pod forwards", IconName::LayoutDashboard)
+            }
+            Self::Open(WorkspaceTool::Broadcast) => {
+                ("broadcasting send command", IconName::HardDrive)
+            }
+            Self::Open(WorkspaceTool::Tunnels) => (
                 "tunneling port forwarding local remote socks",
                 IconName::HardDrive,
             ),
@@ -98,11 +92,8 @@ impl SwitcherAction {
 
     fn run(self, workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
         match self {
+            Self::Open(tool) => tool.open(workspace, window, cx),
             Self::CommandLibrary => workspace.open_command_library(window, cx),
-            Self::Kubernetes => workspace.open_kubernetes(window, cx),
-            Self::KubernetesForwards => workspace.toggle_forwards(true, window, cx),
-            Self::Broadcast => workspace.toggle_broadcast(window, cx),
-            Self::Tunnels => workspace.toggle_forwards(false, window, cx),
             Self::SaveWorkspace => workspace.save(cx),
         }
     }

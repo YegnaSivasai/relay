@@ -1,6 +1,7 @@
 use crate::panel_layout::{self, Part};
 use crate::terminal_core::ssh::SshConnection;
 use crate::ui::RelayStyle as _;
+use crate::workspace::WorkspaceTool;
 use crate::*;
 use anyhow::Context as _;
 use std::{
@@ -149,16 +150,12 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(index) = self
-            .tabs
-            .iter()
-            .position(|tab| matches!(tab, WorkspaceTab::Forwards(_, kind) if *kind == kube))
-        {
-            if index == self.active {
-                self.close_tab(index, window, cx);
-            } else {
-                self.select_tab(index, window, cx);
-            }
+        let tool = if kube {
+            WorkspaceTool::KubernetesForwards
+        } else {
+            WorkspaceTool::Tunnels
+        };
+        if tool.toggle_existing_tab(self, window, cx) {
             return;
         }
         if kube && self.kubernetes_contexts.is_none() && self.kubernetes_load.is_none() {

@@ -148,7 +148,7 @@ fn local_session_scaling_benchmark() -> Result<()> {
         let start = Instant::now();
         let sessions = (0..count)
             .map(|_| {
-                Session::open(
+                Session::open_with_transcript(
                     "cmd.exe".into(),
                     ["/d", "/q", "/k", "echo RELAY_READY"]
                         .map(String::from)
@@ -156,6 +156,7 @@ fn local_session_scaling_benchmark() -> Result<()> {
                     cwd.clone(),
                     size,
                     5000,
+                    None,
                     None,
                 )
             })

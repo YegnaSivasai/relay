@@ -602,60 +602,63 @@ impl TerminalView {
                     log_notice,
                 ));
             }
-            if let Transport::Serial { port, baud_rate } = &profile.transport {
-                let session = Session::open_serial_with_transcript(
-                    port,
-                    *baud_rate,
-                    size,
-                    profile.scrollback,
-                    transcript,
-                )?;
-                session.set_palette(palette);
-                return gpui_kit::Result::<_>::Ok((Arc::new(session), None, None, log_notice));
-            }
-            if let Transport::Telnet { host, port } = &profile.transport {
-                let session = Session::open_telnet_with_transcript(
-                    host,
-                    *port,
-                    size,
-                    profile.scrollback,
-                    transcript,
-                )?;
-                session.set_palette(palette);
-                return gpui_kit::Result::<_>::Ok((Arc::new(session), None, None, log_notice));
-            }
-            let (shell, args) = profile.command()?;
-            let cwd = match profile.cwd {
-                Some(directory) => directory,
-                None => std::env::current_dir()?,
-            };
-            let mut env: std::collections::HashMap<_, _> = std::env::vars_os()
-                .filter_map(|(key, value)| {
-                    Some((key.into_string().ok()?, value.into_string().ok()?))
-                })
-                .collect();
-            env.extend([
-                ("TERM".to_string(), "xterm-256color".to_string()),
-                ("COLORTERM".to_string(), "truecolor".to_string()),
-                ("TERM_PROGRAM".to_string(), "Relay".to_string()),
-            ]);
-            for (key, value) in profile.env {
-                if cfg!(windows) {
-                    env.retain(|name, _| !name.eq_ignore_ascii_case(&key));
+            let (session, emit_smoke_marker) = match &profile.transport {
+                Transport::Serial { port, baud_rate } => (
+                    Session::open_serial_with_transcript(
+                        port,
+                        *baud_rate,
+                        size,
+                        profile.scrollback,
+                        transcript,
+                    )?,
+                    false,
+                ),
+                Transport::Telnet { host, port } => (
+                    Session::open_telnet_with_transcript(
+                        host,
+                        *port,
+                        size,
+                        profile.scrollback,
+                        transcript,
+                    )?,
+                    false,
+                ),
+                _ => {
+                    let (shell, args) = profile.command()?;
+                    let cwd = match profile.cwd {
+                        Some(directory) => directory,
+                        None => std::env::current_dir()?,
+                    };
+                    let mut env: std::collections::HashMap<_, _> = std::env::vars_os()
+                        .filter_map(|(key, value)| {
+                            Some((key.into_string().ok()?, value.into_string().ok()?))
+                        })
+                        .collect();
+                    env.extend([
+                        ("TERM".to_string(), "xterm-256color".to_string()),
+                        ("COLORTERM".to_string(), "truecolor".to_string()),
+                        ("TERM_PROGRAM".to_string(), "Relay".to_string()),
+                    ]);
+                    for (key, value) in profile.env {
+                        if cfg!(windows) {
+                            env.retain(|name, _| !name.eq_ignore_ascii_case(&key));
+                        }
+                        env.insert(key, value);
+                    }
+                    let session = Session::open_with_transcript(
+                        shell,
+                        args,
+                        cwd.to_string_lossy().into_owned(),
+                        size,
+                        profile.scrollback,
+                        Some(env),
+                        transcript,
+                    )?;
+                    (session, smoke)
                 }
-                env.insert(key, value);
-            }
-            let session = Session::open_with_transcript(
-                shell,
-                args,
-                cwd.to_string_lossy().into_owned(),
-                size,
-                profile.scrollback,
-                Some(env),
-                transcript,
-            )?;
+            };
             session.set_palette(palette);
-            if smoke {
+            if emit_smoke_marker {
                 session.input(format!("echo {}\r", crate::terminal_element::SMOKE_MARKER))?;
             }
             gpui_kit::Result::<_>::Ok((Arc::new(session), None, None, log_notice))
@@ -2763,13 +2766,13 @@ impl Render for TerminalView {
                                 .focus_visible(|style| style.bg(cx.theme().ring))
                                 .on_key_down(cx.listener(
                                     move |view, event: &KeyDownEvent, _, cx| {
-                                        let delta = match event.keystroke.key.as_str() {
-                                            "left" => px(16.),
-                                            "right" => -px(16.),
-                                            _ => return,
+                                        let Some(delta) = ui::horizontal_resize_delta(
+                                            event.keystroke.key.as_str(),
+                                        ) else {
+                                            return;
                                         };
                                         cx.stop_propagation();
-                                        let next = (width + delta).clamp(min_width, max_width);
+                                        let next = (width - delta).clamp(min_width, max_width);
                                         ui::update_if_changed(&mut view.sftp_width, next, || {
                                             cx.notify()
                                         });

@@ -1,7 +1,6 @@
 //! Pod discovery and the scoped command for a selected container.
 
-use super::worker::clean_chars;
-use crate::kubernetes;
+use crate::{kubernetes, ui::clean_output_chars};
 use std::{
     process::Command,
     sync::atomic::{AtomicBool, Ordering},
@@ -110,7 +109,7 @@ pub(super) fn discover(
     anyhow::ensure!(
         success,
         "{}",
-        clean_chars(&String::from_utf8_lossy(&stderr))
+        clean_output_chars(&String::from_utf8_lossy(&stderr))
             .take(300)
             .collect::<String>()
     );

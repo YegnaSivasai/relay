@@ -1029,10 +1029,10 @@ impl TerminalView {
         let fixture = tempfile::tempdir()?;
         let path = fixture.path().join("snippets.json");
         let saved_before = cx.update(|_, cx| saved_snippets(cx).to_vec())?;
-        let saved = add_snippet(&path, "dir /b")?;
+        let saved = save_snippets(&path, SnippetChange::Add("dir /b"))?;
         anyhow::ensure!(saved == ["dir /b"]);
         let template = "echo {{value}}";
-        let saved = add_snippet(&path, template)?;
+        let saved = save_snippets(&path, SnippetChange::Add(template))?;
         cx.update(|_, cx| publish_snippets(saved, cx))?;
         use crate::settings::command_library::TabSmoke;
         cx.update(|_, cx| {

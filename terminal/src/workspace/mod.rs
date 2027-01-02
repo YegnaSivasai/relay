@@ -2,6 +2,59 @@
 
 use crate::*;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WorkspaceTool {
+    Kubernetes,
+    KubernetesForwards,
+    Broadcast,
+    Tunnels,
+}
+
+impl WorkspaceTool {
+    pub(crate) fn tab_index(self, workspace: &Workspace) -> Option<usize> {
+        workspace.tabs.iter().position(|tab| {
+            matches!(
+                (self, tab),
+                (Self::Kubernetes, WorkspaceTab::Kubernetes(_))
+                    | (Self::Broadcast, WorkspaceTab::Broadcast(_))
+                    | (Self::KubernetesForwards, WorkspaceTab::Forwards(_, true))
+                    | (Self::Tunnels, WorkspaceTab::Forwards(_, false))
+            )
+        })
+    }
+
+    pub(crate) fn toggle_existing_tab(
+        self,
+        workspace: &mut Workspace,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) -> bool {
+        let Some(index) = self.tab_index(workspace) else {
+            return false;
+        };
+        if index == workspace.active {
+            workspace.close_tab(index, window, cx);
+        } else {
+            workspace.select_tab(index, window, cx);
+        }
+        true
+    }
+
+    pub(crate) fn open(
+        self,
+        workspace: &mut Workspace,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
+        match self {
+            Self::Kubernetes => workspace.open_kubernetes(window, cx),
+            Self::KubernetesForwards => workspace.toggle_forwards(true, window, cx),
+            Self::Broadcast => workspace.toggle_broadcast(window, cx),
+            Self::Tunnels => workspace.toggle_forwards(false, window, cx),
+        }
+    }
+}
+
 pub(crate) struct Workspace {
     pub(crate) broadcast: Option<broadcast::Broadcast>,
     pub(crate) forwards: Option<forwards::Manager>,

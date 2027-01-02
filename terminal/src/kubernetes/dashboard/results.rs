@@ -45,10 +45,8 @@ impl Workspace {
             .tab_index(0)
             .focus_visible(move |style| style.bg(ring))
             .on_key_down(cx.listener(move |workspace, event: &KeyDownEvent, _, cx| {
-                let delta = match event.keystroke.key.as_str() {
-                    "left" => -px(16.),
-                    "right" => px(16.),
-                    _ => return,
+                let Some(delta) = ui::horizontal_resize_delta(event.keystroke.key.as_str()) else {
+                    return;
                 };
                 let Some(run) = &workspace.kubernetes_run else {
                     return;
@@ -60,16 +58,11 @@ impl Workspace {
                 let Some(column) = bounds.get(index) else {
                     return;
                 };
-                for (item, rect) in run.rows.iter().zip(bounds.iter()) {
-                    if !workspace
-                        .kubernetes_collapsed_contexts
-                        .contains(&item.context)
-                    {
-                        workspace
-                            .kubernetes_column_widths
-                            .insert(item.context.clone(), rect.size.width);
-                    }
-                }
+                run.record_column_widths(
+                    &bounds,
+                    &workspace.kubernetes_collapsed_contexts,
+                    &mut workspace.kubernetes_column_widths,
+                );
                 workspace.kubernetes_column_widths.insert(
                     row.context.clone(),
                     (column.size.width + delta).max(MIN_KUBERNETES_COLUMN_WIDTH),

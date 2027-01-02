@@ -1606,7 +1606,7 @@ async fn check_panel_keyboard(
     workspace: &Entity<Workspace>,
     cx: &mut AsyncWindowContext,
 ) -> anyhow::Result<()> {
-    let terminal_focus = cx.update(|window, cx| {
+    let (terminal_id, terminal_focus) = cx.update(|window, cx| {
         workspace.update(cx, |view, cx| {
             let index = view
                 .tabs
@@ -1614,9 +1614,10 @@ async fn check_panel_keyboard(
                 .position(|tab| tab.terminal().is_some())
                 .ok_or_else(|| anyhow::anyhow!("No terminal tab in keyboard fixture"))?;
             view.select_tab(index, window, cx);
-            window
+            let focus = window
                 .focused(cx)
-                .ok_or_else(|| anyhow::anyhow!("Terminal did not receive focus"))
+                .ok_or_else(|| anyhow::anyhow!("Terminal did not receive focus"))?;
+            Ok::<_, anyhow::Error>((view.tabs[index].id(), focus))
         })
     })??;
     connections_smoke::press(cx, &["f6"]).await?;
@@ -1661,8 +1662,13 @@ async fn check_panel_keyboard(
         anyhow::ensure!(
             cx.update(|_, cx| {
                 let view = workspace.read(cx);
+                let requested_tool = match (&view.tabs[view.active], forwarding) {
+                    (WorkspaceTab::Forwards(_, actual), Some(expected)) => *actual == expected,
+                    (WorkspaceTab::Broadcast(_), None) => true,
+                    _ => false,
+                };
                 view.tabs.len() == tab_count + 1
-                    && view.tabs[view.active].is_tool()
+                    && requested_tool
                     && view.snapshot(cx).tabs.len() == tab_count
             })?,
             "Workspace tool did not open as a transient tab"
@@ -1689,7 +1695,9 @@ async fn check_panel_keyboard(
         anyhow::ensure!(
             cx.update(|window, cx| {
                 let view = workspace.read(cx);
-                !view.tabs[view.active].is_tool() && terminal_focus.is_focused(window)
+                view.tabs.len() == tab_count
+                    && view.tabs[view.active].id() == terminal_id
+                    && terminal_focus.is_focused(window)
             })?,
             "Escape did not close the workspace tool and restore terminal focus"
         );

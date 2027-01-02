@@ -12,6 +12,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     sync::oneshot,
 };
+use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 pub(super) const METHODS: [&str; 7] = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
 const OUTPUT_LIMIT: u64 = 128 * 1024;
@@ -191,7 +192,7 @@ fn append_option(config: &mut String, key: &str, value: &str) {
 pub(in crate::settings) fn system_command(name: &str) -> Result<Command> {
     let root = std::env::var_os("SystemRoot").context("Windows system directory is unavailable")?;
     let mut command = Command::new(PathBuf::from(root).join("System32").join(name));
-    command.creation_flags(0x08000000);
+    command.creation_flags(CREATE_NO_WINDOW);
     Ok(command)
 }
 

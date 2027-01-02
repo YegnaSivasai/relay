@@ -26,10 +26,8 @@ impl Workspace {
             .tab_index(0)
             .focus_visible(|style| style.bg(cx.theme().ring))
             .on_key_down(cx.listener(move |workspace, event: &KeyDownEvent, _, cx| {
-                let delta = match event.keystroke.key.as_str() {
-                    "left" => -px(16.),
-                    "right" => px(16.),
-                    _ => return,
+                let Some(delta) = ui::horizontal_resize_delta(event.keystroke.key.as_str()) else {
+                    return;
                 };
                 workspace.kubernetes_sidebar_width = (width + delta).clamp(min_width, max_width);
                 cx.stop_propagation();
@@ -91,14 +89,11 @@ impl Workspace {
                             let Some(column) = bounds.get(drag.index) else {
                                 return;
                             };
-                            for (item, rect) in run.rows.iter().zip(bounds.iter()) {
-                                if !workspace
-                                    .kubernetes_collapsed_contexts
-                                    .contains(&item.context)
-                                {
-                                    widths.insert(item.context.clone(), rect.size.width);
-                                }
-                            }
+                            run.record_column_widths(
+                                &bounds,
+                                &workspace.kubernetes_collapsed_contexts,
+                                widths,
+                            );
                             drag.initial_width.set(Some(column.size.width));
                             column.size.width
                         }

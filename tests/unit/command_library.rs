@@ -72,18 +72,25 @@ fn command_library_encodes_local_powershell_commands_without_argument_splitting(
 
 #[test]
 fn command_library_edits_and_deletes_saved_commands_on_disk() {
-    use crate::terminal_view::commands::change_saved_snippet;
+    use crate::terminal_view::commands::{SnippetChange, save_snippets};
 
     let folder = tempfile::tempdir().unwrap();
     let path = folder.path().join("snippets.json");
     crate::write_json(&path, &vec!["Get-Date", "whoami", "git status"]).unwrap();
 
-    let edited = change_saved_snippet(&path, "whoami", Some("hostname")).unwrap();
+    let edited = save_snippets(
+        &path,
+        SnippetChange::Edit {
+            original: "whoami",
+            replacement: "hostname",
+        },
+    )
+    .unwrap();
     assert_eq!(edited, ["Get-Date", "hostname", "git status"]);
     let on_disk: Vec<String> = crate::read_json(&path).unwrap();
     assert_eq!(on_disk, edited);
 
-    let remaining = change_saved_snippet(&path, "hostname", None).unwrap();
+    let remaining = save_snippets(&path, SnippetChange::Delete("hostname")).unwrap();
     assert_eq!(remaining, ["Get-Date", "git status"]);
     let on_disk: Vec<String> = crate::read_json(&path).unwrap();
     assert_eq!(on_disk, remaining);
@@ -91,18 +98,43 @@ fn command_library_edits_and_deletes_saved_commands_on_disk() {
 
 #[test]
 fn command_library_keeps_saved_commands_when_an_edit_is_rejected() {
-    use crate::terminal_view::commands::change_saved_snippet;
+    use crate::terminal_view::commands::{SnippetChange, save_snippets};
 
     let folder = tempfile::tempdir().unwrap();
     let path = folder.path().join("snippets.json");
     let original = vec!["Get-Date", "whoami"];
     crate::write_json(&path, &original).unwrap();
 
-    assert!(change_saved_snippet(&path, "whoami", Some("Get-Date")).is_err());
-    assert!(change_saved_snippet(&path, "whoami", Some("hostname\nwhoami")).is_err());
-    assert!(change_saved_snippet(&path, "missing", None).is_err());
+    assert!(
+        save_snippets(
+            &path,
+            SnippetChange::Edit {
+                original: "whoami",
+                replacement: "Get-Date"
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        save_snippets(
+            &path,
+            SnippetChange::Edit {
+                original: "whoami",
+                replacement: "hostname\nwhoami"
+            }
+        )
+        .is_err()
+    );
+    assert!(save_snippets(&path, SnippetChange::Delete("missing")).is_err());
     assert_eq!(
-        change_saved_snippet(&path, "whoami", Some("whoami")).unwrap(),
+        save_snippets(
+            &path,
+            SnippetChange::Edit {
+                original: "whoami",
+                replacement: "whoami"
+            }
+        )
+        .unwrap(),
         original
     );
     assert_eq!(crate::read_json::<Vec<String>>(&path).unwrap(), original);
@@ -163,4 +195,19 @@ fn library_repeated_parameters_respect_the_expanded_command_limit() {
     let value = "x".repeat(200);
     assert!(expand(&template, |_| Some(&value)).is_err());
     assert!(expand("echo {{value}}", |_| Some("foo\nbar")).is_err());
+}
+
+#[test]
+fn adding_snippets_promotes_duplicates_and_creates_missing_folders() -> anyhow::Result<()> {
+    use crate::terminal_view::commands::{SnippetChange, save_snippets};
+    let folder = tempfile::tempdir()?;
+    let path = folder.path().join("profile").join("snippets.json");
+    for command in ["echo first", "echo second", "echo first"] {
+        save_snippets(&path, SnippetChange::Add(command))?;
+    }
+    assert_eq!(
+        crate::read_json::<Vec<String>>(&path)?,
+        ["echo first", "echo second"]
+    );
+    Ok(())
 }

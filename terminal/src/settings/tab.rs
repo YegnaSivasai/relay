@@ -9,7 +9,7 @@ use super::{
 use crate::appearance::TerminalTheme;
 use crate::panel_layout::{self, Part};
 use crate::ui::RelayStyle as _;
-use crate::workspace::quick_switcher::SwitcherAction;
+use crate::workspace::{WorkspaceTool, quick_switcher::SwitcherAction};
 use crate::*;
 use gpui_kit::base::Selectable as _;
 
@@ -23,11 +23,8 @@ enum Category {
     General,
     Ssh,
     CommandLibrary,
-    Broadcast,
-    SshTunnels,
+    Launch(WorkspaceTool),
     Kubernetes,
-    KubernetesDashboard,
-    KubernetesForwards,
     Tool(Tool),
     About,
 }
@@ -54,8 +51,10 @@ impl Category {
     fn section_label(self) -> &'static str {
         match self {
             Self::Tool(_) => "Utilities",
-            Self::Broadcast | Self::SshTunnels => "SSH",
-            Self::KubernetesDashboard | Self::KubernetesForwards => "Kubernetes",
+            Self::Launch(WorkspaceTool::Broadcast | WorkspaceTool::Tunnels) => "SSH",
+            Self::Launch(WorkspaceTool::Kubernetes | WorkspaceTool::KubernetesForwards) => {
+                "Kubernetes"
+            }
             entry => entry.label(),
         }
     }
@@ -65,11 +64,11 @@ impl Category {
             Self::General => "General",
             Self::Ssh => "SSH",
             Self::CommandLibrary => "Command library",
-            Self::Broadcast => "Broadcast",
-            Self::SshTunnels => "Tunnels",
+            Self::Launch(WorkspaceTool::Broadcast) => "Broadcast",
+            Self::Launch(WorkspaceTool::Tunnels) => "Tunnels",
             Self::Kubernetes => "Kubernetes",
-            Self::KubernetesDashboard => "Dashboard",
-            Self::KubernetesForwards => "Port forwarding",
+            Self::Launch(WorkspaceTool::Kubernetes) => "Dashboard",
+            Self::Launch(WorkspaceTool::KubernetesForwards) => "Port forwarding",
             Self::Tool(tool) => tool.label(),
             Self::About => "About Relay",
         }
@@ -195,14 +194,15 @@ const OPTIONS: &[(Category, &str, &str)] = &[
     ),
     Category::CommandLibrary
         .search_entry("saved recent snippets templates docker git linux windows shell"),
-    Category::Broadcast.search_entry("send command"),
+    Category::Launch(WorkspaceTool::Broadcast).search_entry("send command"),
     Category::Tool(Tool::Network).search_entry("host diagnostics latency route"),
     Category::Tool(Tool::Subnet).search_entry("ipv4 cidr netmask network"),
     Category::Tool(Tool::Api).search_entry("http https curl request"),
     Category::Tool(Tool::Cron).search_entry("crontab schedule next runs"),
-    Category::SshTunnels.search_entry("port forwards remote host local port"),
-    Category::KubernetesDashboard.search_entry("k8s open dashboard clusters kubectl"),
-    Category::KubernetesForwards.search_entry("k8s port forwards service local port"),
+    Category::Launch(WorkspaceTool::Tunnels).search_entry("port forwards remote host local port"),
+    Category::Launch(WorkspaceTool::Kubernetes).search_entry("k8s open dashboard clusters kubectl"),
+    Category::Launch(WorkspaceTool::KubernetesForwards)
+        .search_entry("k8s port forwards service local port"),
     (
         Category::General,
         "Record new sessions",
@@ -359,9 +359,7 @@ fn set_feature(key: &str, enabled: bool, cx: &mut App) -> gpui_kit::Result<()> {
 }
 
 fn save_preference(file: &str, value: &impl serde::Serialize) -> gpui_kit::Result<()> {
-    let directory = storage::directory()?;
-    std::fs::create_dir_all(&directory)?;
-    write_json(&directory.join(file), value)
+    write_json(&preference_path(file)?, value)
 }
 
 fn profile_notice(tab: &Entity<SettingsTab>, cx: &App) -> Div {
@@ -916,10 +914,7 @@ impl Workspace {
         let search = tab.read(cx).search.clone();
         search.update(cx, |input, cx| input.set_value("", window, cx));
         match category {
-            Category::Broadcast => self.toggle_broadcast(window, cx),
-            Category::SshTunnels => self.toggle_forwards(false, window, cx),
-            Category::KubernetesDashboard => self.open_kubernetes(window, cx),
-            Category::KubernetesForwards => self.toggle_forwards(true, window, cx),
+            Category::Launch(tool) => tool.open(self, window, cx),
             _ => tab.update(cx, |state, cx| {
                 if let Category::Tool(tool) = category {
                     state
@@ -945,14 +940,7 @@ impl Workspace {
             self.open_settings_page(Category::CommandLibrary, window, cx);
             return;
         };
-        let dock = tab.dock.read(cx);
-        let Some((_, id, _)) = terminal_target(dock, window, cx, tab.last_focus.as_ref()) else {
-            return;
-        };
-        let Some(terminal) = dock
-            .panel(id)
-            .and_then(|panel| panel.view().downcast::<TerminalView>().ok())
-        else {
+        let Some((terminal, _)) = tab.target_view(window, cx) else {
             return;
         };
         let workspace = cx.entity().downgrade();
@@ -1269,11 +1257,11 @@ impl Workspace {
                         Category::Kubernetes => ui::preference_stack().children(
                             [
                                 (
-                                    Category::KubernetesDashboard,
+                                    Category::Launch(WorkspaceTool::Kubernetes),
                                     "Browse clusters and inspect workloads.",
                                 ),
                                 (
-                                    Category::KubernetesForwards,
+                                    Category::Launch(WorkspaceTool::KubernetesForwards),
                                     "Forward a local port to a pod, service, or deployment.",
                                 ),
                             ]
@@ -1296,10 +1284,7 @@ impl Workspace {
                                 )
                             }),
                         ),
-                        Category::Broadcast
-                        | Category::SshTunnels
-                        | Category::KubernetesDashboard
-                        | Category::KubernetesForwards => {
+                        Category::Launch(_) => {
                             unreachable!("Tools open in workspace tabs")
                         }
                         Category::CommandLibrary => div()
@@ -1394,17 +1379,20 @@ impl Workspace {
         if category != Category::Ssh {
             return heading;
         }
-        let actions = [Category::Broadcast, Category::SshTunnels]
-            .into_iter()
-            .map(|entry| {
-                let tab = tab.clone();
-                ui::button(entry.label())
-                    .outline()
-                    .label(entry.label())
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        view.select_settings_entry(&tab, entry, None, window, cx);
-                    }))
-            });
+        let actions = [
+            Category::Launch(WorkspaceTool::Broadcast),
+            Category::Launch(WorkspaceTool::Tunnels),
+        ]
+        .into_iter()
+        .map(|entry| {
+            let tab = tab.clone();
+            ui::button(entry.label())
+                .outline()
+                .label(entry.label())
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    view.select_settings_entry(&tab, entry, None, window, cx);
+                }))
+        });
         ui::page_header(cx)
             .child(heading)
             .child(ui::toolbar(cx).children(actions))

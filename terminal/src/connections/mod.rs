@@ -133,18 +133,16 @@ impl Workspace {
             let workspace = cx.entity().downgrade();
             let target = window.window_handle();
             self._profiles_keys = Some(cx.intercept_keystrokes(move |event, window, cx| {
-                let mods = event.keystroke.modifiers;
-                if window.window_handle() == target
-                    && event.keystroke.key == "tab"
-                    && !mods.control
-                    && !mods.alt
-                    && !mods.platform
-                {
+                if window.window_handle() == target && ui::is_tab_navigation_key(&event.keystroke) {
                     let _ = workspace.update(cx, |workspace, cx| {
                         if workspace.profiles_open
                             && workspace.profiles_focus.contains_focused(window, cx)
                         {
-                            workspace.step_profile_focus(mods.shift, window, cx);
+                            workspace.step_profile_focus(
+                                event.keystroke.modifiers.shift,
+                                window,
+                                cx,
+                            );
                             cx.stop_propagation();
                         }
                     });

@@ -5,7 +5,7 @@ use gpui_kit::component::Selectable;
 
 use super::command_catalog::{self as catalog, Entry, GROUPS, MY_COMMANDS};
 use crate::terminal_view::commands::{
-    add_snippet, change_saved_snippet, publish_snippets, saved_snippets,
+    SnippetChange, publish_snippets, save_snippets, saved_snippets,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -28,12 +28,9 @@ struct CommandTabs {
 
 impl Global for CommandTabs {}
 
-pub(crate) struct TabSmoke {
-    pub path: std::path::PathBuf,
-    pub docker: std::cell::Cell<Option<Point<Pixels>>>,
-}
-
-impl Global for TabSmoke {}
+#[path = "../../../tests/smoke/command_library.rs"]
+mod smoke;
+pub(crate) use smoke::TabSmoke;
 
 fn tab_path(cx: &App) -> gpui_kit::Result<std::path::PathBuf> {
     if let Some(fixture) = cx.try_global::<TabSmoke>() {
@@ -189,11 +186,7 @@ impl CommandTabs {
     }
 
     fn persist(&self, cx: &App) -> gpui_kit::Result<()> {
-        let path = tab_path(cx)?;
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        write_json(&path, self)
+        write_json(&tab_path(cx)?, self)
     }
 }
 
@@ -231,10 +224,16 @@ fn save_command(
 ) -> gpui_kit::Result<(Vec<String>, Option<anyhow::Error>)> {
     catalog::parameters(template)?;
     let (saved, destination) = if let Some(original) = original {
-        let saved = change_saved_snippet(path, original, Some(template))?;
+        let saved = save_snippets(
+            path,
+            SnippetChange::Edit {
+                original,
+                replacement: template,
+            },
+        )?;
         (saved, tabs.assignments.remove(original))
     } else {
-        let saved = add_snippet(path, template)?;
+        let saved = save_snippets(path, SnippetChange::Add(template))?;
         let destination = match section {
             Section::Custom(index) => Some(index),
             _ => None,
@@ -400,34 +399,6 @@ impl CommandLibrary {
         cx.notify();
     }
 
-    pub(crate) fn docker_selected(&self) -> bool {
-        self.section == Section::Group("Docker")
-    }
-
-    pub(crate) fn smoke_search(
-        &mut self,
-        saved: bool,
-        query: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.switch_section(
-            if saved {
-                Section::Saved
-            } else {
-                Section::Recent
-            },
-            cx,
-        );
-        self.search.update(cx, |input, cx| {
-            input.set_value(query.to_owned(), window, cx)
-        });
-    }
-
-    pub(crate) fn smoke_parameter(&self) -> Option<Entity<InputState>> {
-        self.fields.first().map(|(_, input)| input.clone())
-    }
-
     fn select_tab(&mut self, section: Section, cx: &mut Context<Self>) {
         self.switch_section(section, cx);
         let mut tabs = cx.global::<CommandTabs>().clone();
@@ -533,7 +504,7 @@ impl CommandLibrary {
 
     fn delete(&mut self, command: &str, cx: &mut Context<Self>) {
         let result = preference_path("snippets.json")
-            .and_then(|path| change_saved_snippet(&path, command, None));
+            .and_then(|path| save_snippets(&path, SnippetChange::Delete(command)));
         match result {
             Ok(saved) => {
                 publish_snippets(saved, cx);
@@ -1191,9 +1162,7 @@ impl Workspace {
         let origin = self.tool_returns.get(&current)?;
         let index = self.tabs.iter().position(|tab| tab.id() == *origin)?;
         let tab = self.tabs[index].terminal()?;
-        let dock = tab.dock.read(cx);
-        let (_, id, focus) = terminal_target(dock, window, cx, tab.last_focus.as_ref())?;
-        let terminal = dock.panel(id)?.view().downcast::<TerminalView>().ok()?;
+        let (terminal, focus) = tab.target_view(window, cx)?;
         Some((index, terminal, focus))
     }
 

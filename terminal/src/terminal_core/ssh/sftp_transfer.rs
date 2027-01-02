@@ -496,13 +496,10 @@ pub fn local_name(name: &str) -> Result<&str> {
 async fn local_kind(path: &Path) -> Result<bool> {
     let metadata = fs::symlink_metadata(path).await?;
     #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        ensure!(
-            metadata.file_attributes() & 0x400 == 0,
-            "Folder upload cannot follow Windows reparse points"
-        );
-    }
+    ensure!(
+        !super::is_reparse_point(&metadata),
+        "Folder upload cannot follow Windows reparse points"
+    );
     ensure!(
         metadata.is_dir() || metadata.is_file(),
         "Folder upload requires regular files and directories"

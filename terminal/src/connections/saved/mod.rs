@@ -259,11 +259,11 @@ impl SavedLogins {
             .parent()
             .ok_or_else(|| io::Error::other("Invalid saved login path"))?;
         std::fs::create_dir_all(directory)?;
-        let mut file = tempfile::NamedTempFile::new_in(directory)?;
-        use io::Write;
-        file.write_all(toml::to_string_pretty(&updated)?.as_bytes())?;
-        file.as_file().sync_all()?;
-        file.persist(path)?;
+        crate::storage::replace_file(&path, |file| {
+            use io::Write;
+            file.write_all(toml::to_string_pretty(&updated)?.as_bytes())?;
+            Ok(())
+        })?;
         *self = updated;
         Ok(())
     }

@@ -39,9 +39,19 @@ pub(crate) fn command(executable: &str, kubeconfig: Option<&str>) -> Command {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000);
+        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+        command.creation_flags(CREATE_NO_WINDOW);
     }
     command
+}
+
+pub(crate) fn discovery_error_detail(stderr: &[u8], limit: usize) -> String {
+    String::from_utf8_lossy(stderr)
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(limit)
+        .collect()
 }
 
 pub(crate) fn contexts(executable: &str, kubeconfig: Option<&str>) -> Result<Vec<String>> {
@@ -57,12 +67,7 @@ pub(crate) fn contexts(executable: &str, kubeconfig: Option<&str>) -> Result<Vec
     )
     .with_context(|| format!("Could not load contexts with {executable}"))?;
     if !success {
-        let detail: String = String::from_utf8_lossy(&stderr)
-            .trim()
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(400)
-            .collect();
+        let detail = discovery_error_detail(&stderr, 400);
         bail!("kubectl could not read the kubeconfig. {detail}");
     }
     let names = String::from_utf8(stdout).context("kubectl returned invalid UTF-8")?;
@@ -176,7 +181,7 @@ pub(super) fn command_output(stdout: &str, stderr: &str) -> String {
             if !output.is_empty() && !output.ends_with('\n') {
                 output.push('\n');
             }
-            super::append_clean_text(&mut output, text, true);
+            crate::ui::append_clean_text(&mut output, text, true);
         }
     }
     output

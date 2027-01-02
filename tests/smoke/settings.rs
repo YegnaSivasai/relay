@@ -270,10 +270,10 @@ pub(crate) async fn verify_search(
         );
     }
     for entry in [
-        Category::Broadcast,
-        Category::SshTunnels,
-        Category::KubernetesDashboard,
-        Category::KubernetesForwards,
+        Category::Launch(WorkspaceTool::Broadcast),
+        Category::Launch(WorkspaceTool::Tunnels),
+        Category::Launch(WorkspaceTool::Kubernetes),
+        Category::Launch(WorkspaceTool::KubernetesForwards),
     ] {
         let query = format!("{} {}", entry.section_label(), entry.label()).to_lowercase();
         anyhow::ensure!(

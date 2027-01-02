@@ -45,14 +45,6 @@ impl WorkspaceTab {
     pub(crate) fn is_pinned(&self) -> bool {
         self.terminal().is_some_and(|tab| tab.organization.pinned)
     }
-
-    /// Tool tabs hold live state in the workspace and are not saved in a layout.
-    pub(crate) fn is_tool(&self) -> bool {
-        matches!(
-            self,
-            Self::Broadcast(_) | Self::Forwards(..) | Self::Settings(_)
-        )
-    }
 }
 
 pub(crate) struct TerminalTab {
@@ -63,6 +55,17 @@ pub(crate) struct TerminalTab {
 }
 
 impl TerminalTab {
+    pub(crate) fn target_view(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> Option<(Entity<TerminalView>, FocusHandle)> {
+        let dock = self.dock.read(cx);
+        let (_, id, focus) = terminal_target(dock, window, cx, self.last_focus.as_ref())?;
+        let view = dock.panel(id)?.view().downcast::<TerminalView>().ok()?;
+        Some((view, focus))
+    }
+
     pub(super) fn ssh_state(&self, cx: &App) -> Option<terminal_view::SshTabState> {
         let dock = self.dock.read(cx);
         dock.layout(DockPlacement::Center)?
@@ -292,11 +295,7 @@ impl Workspace {
                 .ok_or_else(|| anyhow::anyhow!("Terminal tab has no dock layout"))?;
             let dock = new_dock(window, cx);
             dock.update(cx, |dock, cx| dock.load(layout, window, cx))?;
-            let profile = self
-                .profiles
-                .profiles
-                .iter()
-                .chain(&self.saved_logins.profiles)
+            let profile = connection_profiles(&self.profiles, &self.saved_logins)
                 .chain(quick_shells())
                 .find(|p| p.id == tab.profile)
                 .cloned()
@@ -681,12 +680,7 @@ impl Workspace {
                 terminal_target(tab.dock.read(cx), window, cx, tab.last_focus.as_ref())
         {
             let mut profile = profile;
-            profile.resolve_route(
-                self.profiles
-                    .profiles
-                    .iter()
-                    .chain(&self.saved_logins.profiles),
-            );
+            profile.resolve_route(connection_profiles(&self.profiles, &self.saved_logins));
             let terminal = cx.new(|cx| TerminalView::new(profile, false, window, cx));
             let focus = terminal.focus_handle(cx);
             let panel = PanelId::from(terminal.entity_id());
@@ -728,12 +722,7 @@ impl Workspace {
         self.remember_focus(window, cx);
         let dock = new_dock(window, cx);
         let mut profile = profile;
-        profile.resolve_route(
-            self.profiles
-                .profiles
-                .iter()
-                .chain(&self.saved_logins.profiles),
-        );
+        profile.resolve_route(connection_profiles(&self.profiles, &self.saved_logins));
         let terminal = cx.new(|cx| TerminalView::new(profile.clone(), smoke, window, cx));
         let focus = terminal.focus_handle(cx);
         let layout = DockLayout::tabs().panel_view(panel_handle(terminal), cx);
@@ -751,6 +740,13 @@ impl Workspace {
         focus.focus(window, cx);
         cx.notify();
     }
+}
+
+fn connection_profiles<'a>(
+    configured: &'a Profiles,
+    saved: &'a SavedLogins,
+) -> impl Iterator<Item = &'a Profile> + Clone {
+    configured.profiles.iter().chain(&saved.profiles)
 }
 
 fn clean_tab_title(title: &str) -> Option<String> {

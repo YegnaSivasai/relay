@@ -60,52 +60,60 @@ pub(crate) fn valid_snippet(command: &str) -> bool {
     command.len() <= MAX_COMMAND && single_line(command)
 }
 
-pub(crate) fn add_snippet(path: &std::path::Path, command: &str) -> gpui_kit::Result<Vec<String>> {
-    let mut saved: Vec<String> = crate::read_json(path)?;
-    saved.retain(|item| item != command);
-    saved.insert(0, command.to_owned());
-    write_snippets(path, &saved)?;
-    Ok(saved)
+pub(crate) enum SnippetChange<'a> {
+    Add(&'a str),
+    Edit {
+        original: &'a str,
+        replacement: &'a str,
+    },
+    Delete(&'a str),
 }
 
-pub(crate) fn change_saved_snippet(
+pub(crate) fn save_snippets(
     path: &std::path::Path,
-    original: &str,
-    replacement: Option<&str>,
+    change: SnippetChange<'_>,
 ) -> gpui_kit::Result<Vec<String>> {
     let mut saved: Vec<String> = crate::read_json(path)?;
-    let Some(index) = saved.iter().position(|item| item == original) else {
-        anyhow::bail!("This command is no longer saved");
-    };
-    if let Some(replacement) = replacement {
-        anyhow::ensure!(
-            valid_snippet(replacement),
-            "Enter a valid single-line command"
-        );
-        if replacement == original {
-            return Ok(saved);
+    match change {
+        SnippetChange::Add(command) => {
+            saved.retain(|item| item != command);
+            saved.insert(0, command.to_owned());
         }
-        anyhow::ensure!(
-            !saved.iter().any(|item| item == replacement),
-            "That command is already in My commands"
-        );
-        saved[index] = replacement.to_owned();
-    } else {
-        saved.retain(|item| item != original);
+        SnippetChange::Edit {
+            original,
+            replacement,
+        } => {
+            let Some(index) = saved.iter().position(|item| item == original) else {
+                anyhow::bail!("This command is no longer saved");
+            };
+            anyhow::ensure!(
+                valid_snippet(replacement),
+                "Enter a valid single-line command"
+            );
+            if replacement == original {
+                return Ok(saved);
+            }
+            anyhow::ensure!(
+                !saved.iter().any(|item| item == replacement),
+                "That command is already in My commands"
+            );
+            saved[index] = replacement.to_owned();
+        }
+        SnippetChange::Delete(original) => {
+            let before = saved.len();
+            saved.retain(|item| item != original);
+            anyhow::ensure!(saved.len() < before, "This command is no longer saved");
+        }
     }
-    write_snippets(path, &saved)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    crate::write_json(path, &saved)?;
     Ok(saved)
 }
 
 pub(crate) fn publish_snippets(saved: Vec<String>, cx: &mut App) {
     cx.set_global(Snippets(saved));
-}
-
-fn write_snippets(path: &std::path::Path, saved: &[String]) -> gpui_kit::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    crate::write_json(path, &saved)
 }
 
 pub(crate) fn load_snippets(cx: &mut App) {

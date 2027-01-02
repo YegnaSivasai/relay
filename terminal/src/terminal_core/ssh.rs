@@ -1082,6 +1082,14 @@ async fn transfer_directory(
         .await
 }
 
+#[cfg(windows)]
+pub(crate) fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
 fn remote_child(parent: &str, name: &str) -> Result<String> {
     ensure!(
         !parent.is_empty()

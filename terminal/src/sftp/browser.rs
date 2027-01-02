@@ -686,13 +686,10 @@ fn upload_path(
 ) -> gpui_kit::Result<u64> {
     let metadata = std::fs::symlink_metadata(source)?;
     #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        anyhow::ensure!(
-            metadata.file_attributes() & 0x400 == 0,
-            "Cannot upload a Windows reparse point"
-        );
-    }
+    anyhow::ensure!(
+        !crate::terminal_core::ssh::is_reparse_point(&metadata),
+        "Cannot upload a Windows reparse point"
+    );
     if metadata.is_dir() {
         connection.upload_directory_with_progress(source, remote, progress)
     } else {

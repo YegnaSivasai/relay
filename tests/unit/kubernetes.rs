@@ -327,3 +327,17 @@ fn kubectl_output_preserves_utf8_and_removes_control_characters() {
     );
     assert_eq!(super::command_output("\0", "visible"), "visible");
 }
+
+#[test]
+fn discovery_diagnostics_cap_cleaned_unicode_characters() {
+    let mut stderr = b" \t\r\n\xff\0".to_vec();
+    stderr.extend("\u{754c}".repeat(405).as_bytes());
+    stderr.extend(b" \r\n");
+    for limit in [300, 400] {
+        assert_eq!(
+            super::discovery_error_detail(&stderr, limit),
+            format!("\u{fffd}{}", "\u{754c}".repeat(limit - 1)),
+        );
+    }
+    assert_eq!(super::discovery_error_detail(b" \ra\tb\r\n", 300), "ab");
+}
